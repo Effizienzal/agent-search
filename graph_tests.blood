@@ -1,0 +1,355 @@
+namespace agent_search
+
+fn g_run(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_graph(move o, root)?
+}
+
+fn g_cap_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn g_cap_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn g_cap_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+fn g_setup_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/src")?
+    std.sys.Fs.make_dir_all("/repo/lib")?
+    std.sys.Fs.write("/repo/src/session.ts", std.bytes.of_str(
+        "export interface Session { id: string }\nexport function validateSession(s: Session): boolean {\n  return checkExpiry(s.id);\n}\nexport function checkExpiry(id: string): boolean {\n  return id.length > 0;\n}\nexport class AuthService {\n  validate(s: Session): boolean {\n    return validateSession(s);\n  }\n}\n"
+    ))?
+    std.sys.Fs.write("/repo/src/middleware.ts", std.bytes.of_str(
+        "import { validateSession } from \"./session\";\nexport function authMiddleware(req: any) {\n  return validateSession(req.session);\n}\n"
+    ))?
+    std.sys.Fs.write("/repo/src/app.ts", std.bytes.of_str(
+        "import { authMiddleware } from \"./middleware\";\nimport { AuthService } from \"./session\";\nexport function handle(req: any) {\n  if (!authMiddleware(req)) return false;\n  const svc: AuthService = new AuthService();\n  return svc.validate(req.session);\n}\n"
+    ))?
+    std.sys.Fs.write("/repo/lib/pyutil.py", std.bytes.of_str(
+        "class Base:\n    pass\n\nclass Worker(Base):\n    def run(self):\n        return helper()\n\ndef helper():\n    return 1\n"
+    ))?
+    std.sys.Fs.write("/repo/lib/notes.md", std.bytes.of_str("# notes\nhello\n"))?
+}
+
+test "graph index status symbol callers callees impact imports hierarchy path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        g_setup_repo()?
+        let rc = g_run(["graph", "index", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = g_cap_out()?
+        assert out.contains("\"type\":\"graph_index\"")
+        assert out.contains("\"op\":\"index\"")
+        assert out.contains("\"files_indexed\":5")
+        assert out.contains("\"generation\":1")
+        g_cap_clear()
+        let rc2 = g_run(["graph", "status", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let s = g_cap_out()?
+        assert s.contains("\"type\":\"graph_status\"")
+        assert s.contains("\"schema_version\":1")
+        assert s.contains("\"typescript\":3")
+        assert s.contains("\"python\":1")
+        assert s.contains("\"stale\":0")
+        g_cap_clear()
+        let rc3 = g_run(["graph", "symbol", "validateSession", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let sym = g_cap_out()?
+        assert sym.contains("\"type\":\"graph_symbol\"")
+        assert sym.contains("src/session.ts#validateSession@2:17")
+        assert sym.contains("\"callers\":2")
+        g_cap_clear()
+        let rc4 = g_run(["graph", "callers", "validateSession", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        let callers = g_cap_out()?
+        assert rc4 == 0
+        assert callers.contains("authMiddleware")
+        assert callers.contains("AuthService.validate")
+        assert callers.contains("\"edge_type\":\"CALLS\"")
+        assert callers.contains("\"provenance\":\"ast\"")
+        g_cap_clear()
+        let rc5 = g_run(["graph", "callees", "handle", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        let callees = g_cap_out()?
+        assert callees.contains("authMiddleware")
+        assert callees.contains("AuthService.validate")
+        g_cap_clear()
+        let rc6 = g_run(["graph", "impact", "checkExpiry", "--depth", "3", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc6 == 0
+        let imp = g_cap_out()?
+        assert imp.contains("validateSession")
+        assert imp.contains("authMiddleware")
+        assert imp.contains("handle")
+        g_cap_clear()
+        let rc7 = g_run(["graph", "imports", "src/app.ts", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc7 == 0
+        let iout = g_cap_out()?
+        assert iout.contains("src/middleware.ts#<file>")
+        assert iout.contains("src/session.ts#<file>")
+        g_cap_clear()
+        let rc8 = g_run(["graph", "importers", "src/session.ts", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc8 == 0
+        let iin = g_cap_out()?
+        assert iin.contains("src/middleware.ts#<file>")
+        g_cap_clear()
+        let rc9 = g_run(["graph", "hierarchy", "Worker", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc9 == 0
+        let h = g_cap_out()?
+        assert h.contains("Base")
+        g_cap_clear()
+        let rc10 = g_run(["graph", "path", "handle", "checkExpiry", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc10 == 0
+        let p = g_cap_out()?
+        assert p.contains("validateSession")
+        assert p.contains("checkExpiry")
+    }
+}
+
+test "graph incremental stale sync and anti-hallucination" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        g_setup_repo()?
+        let _ = g_run(["graph", "index", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        g_cap_clear()
+        // Missing symbol exits 1 with did_you_mean suggestions.
+        let rc_missing = g_run(["graph", "callers", "validateSesion", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_missing == 1
+        let missing_out = g_cap_out()?
+        assert missing_out.contains("\"total\":0")
+        assert missing_out.contains("validateSession")
+        g_cap_clear()
+        let rc_sym_missing = g_run(["graph", "symbol", "nopeNope", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_sym_missing == 1
+        assert g_cap_out()?.contains("\"shown\":0")
+        g_cap_clear()
+        // Modify a file to make the index stale.
+        std.sys.Fs.write("/repo/src/middleware.ts", std.bytes.of_str(
+            "import { validateSession } from \"./session\";\nexport function authMiddleware(req: any) {\n  return validateSession(req.session) && verifyToken(req);\n}\nexport function verifyToken(req: any) {\n  return true;\n}\n"
+        ))?
+        let rc_status = g_run(["graph", "status", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_status == 0
+        assert g_cap_out()?.contains("\"stale\":1")
+        g_cap_clear()
+        // strict errors (caught by helper as Error) -> use direct try
+        let strict_code = try {
+            let _ = g_run(["graph", "callers", "validateSession", "--graph-sync", "strict", "--root", "/repo", "--format", "jsonl"], "/repo")?
+            "ok".clone()
+        } catch { e => e.code.clone() }
+        assert strict_code == "INDEX_UNAVAILABLE"
+        g_cap_clear()
+        let rc_off = g_run(["graph", "callers", "validateSession", "--graph-sync", "off", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_off == 0
+        let off_out = g_cap_out()?
+        assert off_out.contains("\"stale\":1")
+        assert off_out.contains("\"completed\":false")
+        assert off_out.contains("\"stale_files\":1")
+        g_cap_clear()
+        let rc_auto = g_run(["graph", "callers", "validateSession", "--graph-sync", "auto", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_auto == 0
+        let auto_out = g_cap_out()?
+        assert auto_out.contains("\"stale\":0")
+        assert auto_out.contains("authMiddleware")
+        g_cap_clear()
+        let rc_vt = g_run(["graph", "callees", "authMiddleware", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_vt == 0
+        assert g_cap_out()?.contains("verifyToken")
+        g_cap_clear()
+        let rc_after = g_run(["graph", "status", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_after == 0
+        assert g_cap_out()?.contains("\"stale\":0")
+    }
+}
+
+test "graph ambiguity inferred and ppr" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/r/a")?
+        std.sys.Fs.make_dir_all("/r/b")?
+        std.sys.Fs.write("/r/a/x.ts", std.bytes.of_str("export function dup() { return 1; }\nexport function callerOne() { return leaf(); }\n"))?
+        std.sys.Fs.write("/r/b/y.ts", std.bytes.of_str("export function dup() { return 2; }\nexport function callerTwo() { return leaf(); }\n"))?
+        std.sys.Fs.write("/r/a/z.ts", std.bytes.of_str("export function leaf() { return 3; }\nexport function root() { return callerOne() + callerTwo(); }\n"))?
+        let _ = g_run(["graph", "index", "--root", "/r", "--format", "jsonl"], "/r")?
+        g_cap_clear()
+        let amb = try {
+            let _ = g_run(["graph", "symbol", "dup", "--root", "/r", "--format", "jsonl"], "/r")?
+            "ok".clone()
+        } catch { e => e.code.clone() }
+        assert amb == "SYMBOL_AMBIGUOUS"
+        g_cap_clear()
+        let rc_all = g_run(["graph", "symbol", "dup", "--all-matches", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_all == 0
+        let all_out = g_cap_out()?
+        assert all_out.contains("a/x.ts#dup")
+        assert all_out.contains("b/y.ts#dup")
+        g_cap_clear()
+        // leaf is defined in a/z.ts; callerTwo in b cannot resolve via same-dir heuristic.
+        let rc_leaf_ast = g_run(["graph", "callers", "leaf", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_leaf_ast == 1
+        let leaf_ast = g_cap_out()?
+        assert leaf_ast.contains("low_confidence")
+        assert leaf_ast.contains("unresolved")
+        g_cap_clear()
+        let rc_leaf = g_run(["graph", "callers", "leaf", "--min-confidence", "heuristic", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_leaf == 0
+        let leaf_out = g_cap_out()?
+        assert leaf_out.contains("\"node\":\"a/x.ts#callerOne")
+        assert !leaf_out.contains("\"node\":\"b/y.ts#callerTwo")
+        assert leaf_out.contains("\"provenance\":\"heuristic\"")
+        g_cap_clear()
+        let _ = g_run(["graph", "index", "--inferred", "--root", "/r", "--format", "jsonl"], "/r")?
+        g_cap_clear()
+        let rc_leaf2 = g_run(["graph", "callers", "leaf", "--min-confidence", "inferred", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_leaf2 == 0
+        let leaf2 = g_cap_out()?
+        assert leaf2.contains("callerTwo")
+        assert leaf2.contains("\"provenance\":\"inferred\"")
+        assert leaf2.contains("\"confidence\":0.5")
+        g_cap_clear()
+        let _ = g_run(["graph", "index", "--no-inferred", "--root", "/r", "--format", "jsonl"], "/r")?
+        g_cap_clear()
+        let rc_leaf3 = g_run(["graph", "callers", "leaf", "--min-confidence", "inferred", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_leaf3 == 0
+        let leaf3 = g_cap_out()?
+        assert !leaf3.contains("\"node\":\"b/y.ts#callerTwo")
+        assert !leaf3.contains("\"provenance\":\"inferred\"")
+        g_cap_clear()
+        // PPR on callees from root with seed leaf.
+        let rc_ppr = g_run(["graph", "callees", "root", "--depth", "2", "--min-confidence", "heuristic", "--rank", "ppr", "--seed", "leaf", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_ppr == 0
+        let ppr1 = g_cap_out()?
+        assert ppr1.contains("\"score\":")
+        assert ppr1.contains("\"seed_provenance\":")
+        assert ppr1.contains("leaf")
+        g_cap_clear()
+        let rc_ppr2 = g_run(["graph", "callees", "root", "--depth", "2", "--min-confidence", "heuristic", "--rank", "ppr", "--seed", "leaf", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_ppr2 == 0
+        let ppr2 = g_cap_out()?
+        assert ppr1 == ppr2
+        g_cap_clear()
+        // Zero resolved seeds -> no traversal, exit 1, warnings seed_unresolved, total null.
+        let rc_zero = g_run(["graph", "callees", "root", "--rank", "ppr", "--seed", "missingSeed", "--root", "/r", "--format", "jsonl"], "/r")?
+        assert rc_zero == 1
+        let zout = g_cap_out()?
+        assert zout.contains("seed_unresolved:missingSeed")
+        assert zout.contains("\"completed\":false")
+        assert zout.contains("\"total\":null")
+        assert zout.contains("\"cliffs\":null")
+    }
+}
+
+test "graph python go rust extraction" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/m/py")?
+        std.sys.Fs.make_dir_all("/m/go/util")?
+        std.sys.Fs.make_dir_all("/m/rs")?
+        std.sys.Fs.write("/m/py/a.py", std.bytes.of_str(
+            "import b\n\nclass Base:\n    pass\n\nclass Worker(Base):\n    def run(self):\n        return self.step()\n\n    def step(self):\n        return b.helper()\n\ndef main():\n    w = Worker()\n    return w.run()\n"
+        ))?
+        std.sys.Fs.write("/m/py/b.py", std.bytes.of_str(
+            "def helper():\n    return 1\n"
+        ))?
+        std.sys.Fs.write("/m/go/util/util.go", std.bytes.of_str(
+            "package util\n\nfunc Help() string {\n\treturn \"ok\"\n}\n"
+        ))?
+        std.sys.Fs.write("/m/go/main.go", std.bytes.of_str(
+            "package main\n\nimport \"m/go/util\"\n\ntype Shape struct {\n\tName string\n}\n\ntype Named interface {\n\tLabel() string\n}\n\nfunc (s *Shape) Label() string {\n\treturn util.Help()\n}\n\nfunc Run() {\n\ts := &Shape{}\n\ts.Label()\n}\n"
+        ))?
+        std.sys.Fs.write("/m/rs/main.rs", std.bytes.of_str(
+            "pub trait Greeter {\n    fn greet(&self) -> String;\n}\n\npub struct Person {\n    name: String,\n}\n\nimpl Greeter for Person {\n    fn greet(&self) -> String {\n        helper()\n    }\n}\n\npub fn helper() -> String {\n    String::new()\n}\n\npub fn run() {\n    let p = Person { name: String::new() };\n    p.greet();\n}\n"
+        ))?
+        let _ = g_run(["graph", "index", "--root", "/m", "--format", "jsonl"], "/m")?
+        g_cap_clear()
+        let rc = g_run(["graph", "symbol", "Worker", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc == 0
+        assert g_cap_out()?.contains("py/a.py#Worker")
+        g_cap_clear()
+        let rc2 = g_run(["graph", "callers", "Worker.run", "--min-confidence", "type_hint", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc2 == 0
+        assert g_cap_out()?.contains("Worker.run")
+        g_cap_clear()
+        let rc3 = g_run(["graph", "callees", "main", "--depth", "2", "--min-confidence", "type_hint", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc3 == 0
+        let out3 = g_cap_out()?
+        assert out3.contains("Worker.run")
+        assert out3.contains("Worker.step")
+        g_cap_clear()
+        let rc4 = g_run(["graph", "hierarchy", "Worker", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc4 == 0
+        assert g_cap_out()?.contains("py/a.py#Base")
+        g_cap_clear()
+        let rc5 = g_run(["graph", "symbol", "Shape.Label", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc5 == 0
+        assert g_cap_out()?.contains("main.go#Shape.Label")
+        g_cap_clear()
+        let rc6 = g_run(["graph", "callers", "Label", "--min-confidence", "type_hint", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc6 == 0
+        assert g_cap_out()?.contains("main.go#Run")
+        g_cap_clear()
+        let rc7 = g_run(["graph", "imports", "go/main.go", "--min-confidence", "heuristic", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc7 == 0
+        g_cap_clear()
+        let rc8 = g_run(["graph", "symbol", "Greeter", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc8 == 0
+        assert g_cap_out()?.contains("main.rs#Greeter")
+        g_cap_clear()
+        let rc9 = g_run(["graph", "callers", "rs/main.rs#helper@15:8", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc9 == 0
+        assert g_cap_out()?.contains("rs/main.rs#Person.greet")
+        g_cap_clear()
+        let rc10 = g_run(["graph", "hierarchy", "Person", "--root", "/m", "--format", "jsonl"], "/m")?
+        assert rc10 == 0
+        assert g_cap_out()?.contains("main.rs#Greeter")
+    }
+}
+
+test "graph rebuild full tsv text sidecar mismatch" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        g_setup_repo()?
+        let _ = g_run(["graph", "index", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        g_cap_clear()
+        let _ = g_run(["graph", "index", "--full", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        let full_out = g_cap_out()?
+        assert full_out.contains("\"mode\":\"full\"")
+        assert full_out.contains("\"files_indexed\":5")
+        assert full_out.contains("\"generation\":2")
+        g_cap_clear()
+        let _ = g_run(["graph", "rebuild", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        let reb_out = g_cap_out()?
+        assert reb_out.contains("\"op\":\"rebuild\"")
+        assert reb_out.contains("\"mode\":\"full\"")
+        assert reb_out.contains("\"generation\":1")
+        g_cap_clear()
+        // TSV emits rows on stdout and meta/cliffs on stderr.
+        let rc_tsv = g_run(["graph", "callers", "validateSession", "--root", "/repo", "--format", "tsv"], "/repo")?
+        assert rc_tsv == 0
+        let tsv_out = g_cap_out()?
+        let tsv_err = g_cap_err()?
+        assert tsv_out.contains("callers\t")
+        assert tsv_err.contains("# meta: ")
+        assert tsv_err.contains("# cliffs: ")
+        g_cap_clear()
+        // Text footer and cliffs trailer on stdout.
+        let rc_txt = g_run(["graph", "callers", "validateSession", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_txt == 0
+        let txt = g_cap_out()?
+        assert txt.contains("completed:true")
+        assert txt.contains("# cliffs:")
+        g_cap_clear()
+        // PPR sidecar corruption triggers regeneration + warning.
+        let _ = g_run(["graph", "index", "--cache-dir", "/gcache", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        g_cap_clear()
+        let _ = g_run(["graph", "callers", "validateSession", "--rank", "ppr", "--seed", "validateSession", "--cache-dir", "/gcache", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        g_cap_clear()
+        let cd = graph_cache_dir(Options { cache_dir: .Some("/gcache".clone()) }, "/repo")?
+        let cur = graph_read_current(cd.clone())
+        let side = g_path_join(cd.clone(), "graph.${cur.pub_id}.csr")
+        std.sys.Fs.write(side, std.bytes.of_str("corrupt\n"))?
+        let rc_sc = g_run(["graph", "callers", "validateSession", "--rank", "ppr", "--seed", "validateSession", "--cache-dir", "/gcache", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_sc == 0
+        let sc_out = g_cap_out()?
+        assert sc_out.contains("sidecar_mismatch")
+    }
+}

@@ -46,6 +46,24 @@ pub struct Options {
     pub ast_budget_nodes: u64 = 5000
     pub no_graph: bool = false
 
+    pub graph_sync: str = "auto"
+    pub graph_sync_set: bool = false
+    pub min_confidence: str = "ast"
+    pub min_confidence_set: bool = false
+    pub direction: str = "up"
+    pub direction_set: bool = false
+    pub max_nodes: u64 = 50
+    pub max_nodes_set: bool = false
+    pub include_tests: bool = false
+    pub all_matches: bool = false
+    pub rank: str = ""
+    pub rank_set: bool = false
+    pub seeds: Vec<str> = Vec.new<str>()
+    pub seed_set: bool = false
+    pub index_full: bool = false
+    pub index_incremental: bool = false
+    pub inferred: Option<bool> = .None
+
     pub depth: DepthRange = DepthRange { min: 0, max: 0, unbounded: true }
     pub depth_set: bool = false
     pub tree_summary: bool = false
@@ -215,11 +233,82 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             o.level_bits = 2
             o.level_name = "snippet"
         } else if name == "--full" {
-            if o.level_bits != 0 && o.level_bits != 3 {
-                fail err_hint("INVALID_ARGS", "Conflicting retrieval level flags", "pass only one level")
+            if o.command == "graph" {
+                o.index_full = true
+            } else {
+                if o.level_bits != 0 && o.level_bits != 3 {
+                    fail err_hint("INVALID_ARGS", "Conflicting retrieval level flags", "pass only one level")
+                }
+                o.level_bits = 3
+                o.level_name = "full"
             }
-            o.level_bits = 3
-            o.level_name = "full"
+        } else if name == "--graph-sync" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v != "auto" && v != "strict" && v != "off" {
+                fail err_hint("INVALID_ARGS", "Invalid --graph-sync: $v", "use auto, strict, or off")
+            }
+            o.graph_sync = v
+            o.graph_sync_set = true
+        } else if name == "--min-confidence" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v != "ast" && v != "type_hint" && v != "heuristic" && v != "inferred" {
+                fail err_hint("INVALID_ARGS", "Invalid --min-confidence: $v", "use ast, type_hint, heuristic, or inferred")
+            }
+            o.min_confidence = v
+            o.min_confidence_set = true
+        } else if name == "--direction" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v != "up" && v != "down" && v != "both" {
+                fail err_hint("INVALID_ARGS", "Invalid --direction: $v", "use up, down, or both")
+            }
+            o.direction = v
+            o.direction_set = true
+        } else if name == "--max-nodes" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            let n = parse_u64_arg(v, name)?
+            if n == 0 {
+                fail err_hint("INVALID_ARGS", "Invalid --max-nodes: 0", "expected a positive integer")
+            }
+            o.max_nodes = n
+            o.max_nodes_set = true
+        } else if name == "--include-tests" {
+            o.include_tests = true
+        } else if name == "--all-matches" {
+            o.all_matches = true
+        } else if name == "--rank" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v != "ppr" {
+                fail err_hint("INVALID_ARGS", "Invalid --rank: $v", "use ppr")
+            }
+            o.rank = v
+            o.rank_set = true
+        } else if name == "--seed" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            for si in 0..v.split(",").len() {
+                let p = v.split(",")[si].trim()
+                if !p.is_empty() {
+                    o.seeds.push(p.clone())
+                }
+            }
+            o.seed_set = true
+        } else if name == "--incremental" {
+            o.index_incremental = true
+        } else if name == "--inferred" {
+            if o.inferred is .Some(false) {
+                fail err_hint("INVALID_ARGS", "--inferred and --no-inferred cannot be combined", "choose one")
+            }
+            o.inferred = .Some(true)
+        } else if name == "--no-inferred" {
+            if o.inferred is .Some(true) {
+                fail err_hint("INVALID_ARGS", "--inferred and --no-inferred cannot be combined", "choose one")
+            }
+            o.inferred = .Some(false)
         } else if name == "--metadata" {
             o.metadata = true
         } else if name == "--limit" {
@@ -379,8 +468,8 @@ pub fn validate_command(o: Options) -> () fails { Error } {
     if o.command.is_empty() {
         fail err_hint("INVALID_ARGS", "Missing command", "run agent-search --help for usage")
     }
-    if o.command != "glob" && o.command != "read" {
-        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, read")
+    if o.command != "glob" && o.command != "read" && o.command != "graph" {
+        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, read, graph")
     }
     if o.command == "glob" {
         if o.level_bits != 0 && o.level_bits != 1 {
@@ -419,6 +508,24 @@ pub fn validate_command(o: Options) -> () fails { Error } {
         if o.expect_hash is .Some(_) && (o.stdin_mode || o.args.len() > 1) {
             fail err_hint("INVALID_ARGS", "--expect-hash applies to a single read", "remove --expect-hash")
         }
+    } else if o.command == "graph" {
+        if o.index_full && o.index_incremental {
+            fail err_hint("INVALID_ARGS", "--incremental and --full are mutually exclusive", "choose one mode")
+        }
+        if o.rank == "ppr" && o.seeds.len() == 0 {
+            fail err_hint("INVALID_ARGS", "--rank ppr requires --seed", "pass --seed SYMBOL[,SYMBOL...]")
+        }
+        if o.seeds.len() > 0 && o.rank != "ppr" {
+            fail err_hint("INVALID_ARGS", "--seed requires --rank ppr", "pass --rank ppr with --seed")
+        }
+        if o.depth_set {
+            if o.depth.min != o.depth.max || o.depth.unbounded {
+                fail err_hint("INVALID_ARGS", "Graph --depth requires a single integer", "use --depth N with N <= 5")
+            }
+            if o.depth.max > 5 {
+                fail err_hint("INVALID_ARGS", "Graph --depth exceeds maximum 5", "use --depth N with N <= 5")
+            }
+        }
     }
 }
 
@@ -448,6 +555,15 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
     } else if o.command == "read" {
         if o.budget is .None {
             o.budget = .Some(0)
+        }
+    } else if o.command == "graph" {
+        if o.budget is .None {
+            o.budget = .Some(2000)
+        }
+        if !o.depth_set {
+            let sub = if o.args.len() > 0 { o.args[0] } else { "" }
+            let d: u64 = if sub == "impact" { 2 } else if sub == "path" { 5 } else { 1 }
+            o.depth = DepthRange { min: d, max: d, unbounded: false }
         }
     }
 }

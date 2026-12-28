@@ -1,0 +1,734 @@
+namespace agent_search
+
+pub const PROV_AST: str = "ast"
+pub const PROV_TYPE: str = "type_hint"
+pub const PROV_HEUR: str = "heuristic"
+pub const PROV_INF: str = "inferred"
+
+pub fn graph_confidence_for_min(level: str) -> f64 {
+    if level == "inferred" {
+        0.50
+    } else if level == "heuristic" {
+        0.65
+    } else if level == "type_hint" {
+        0.80
+    } else {
+        0.90
+    }
+}
+
+fn r_node_index(nodes: Vec<GraphNode>, node_id: str) -> i64 {
+    for i in 0..nodes.len() {
+        if nodes[i].node_id == node_id {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+fn r_node_by_file_qname(nodes: Vec<GraphNode>, file_id: i64, qname: str, line: u64) -> i64 {
+    let best: i64 = -1
+    let best_line: u64 = 0
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.file_id == file_id && n.qname == qname && n.kind != "file" {
+            if n.start_line <= line {
+                if best < 0 || n.start_line >= best_line {
+                    best = i.to_i64()
+                    best_line = n.start_line
+                }
+            }
+        }
+    }
+    if best >= 0 {
+        return best
+    }
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.file_id == file_id && n.qname == qname && n.kind != "file" {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+fn r_file_node_index(nodes: Vec<GraphNode>, file_id: i64) -> i64 {
+    for i in 0..nodes.len() {
+        if nodes[i].file_id == file_id && nodes[i].kind == "file" {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+fn r_file_by_id(files: Vec<GraphFile>, id: i64) -> i64 {
+    for i in 0..files.len() {
+        if files[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+fn r_file_by_rel(files: Vec<GraphFile>, rel: str, wid: str) -> i64 {
+    for i in 0..files.len() {
+        if files[i].rel_path == rel && files[i].worktree_id == wid {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn r_join_clean(base: str, rel: str) -> str {
+    let joined = if base.is_empty() || base == "." {
+        rel.clone()
+    } else {
+        "${base}/${rel}"
+    }
+    let c = clean_rel(joined)
+    if c is .Some(v) {
+        v
+    } else {
+        "".clone()
+    }
+}
+
+fn r_has_ext(rel: str, exts: Vec<str>) -> bool {
+    let ext = std.text.lower(path_extension(rel))
+    for i in 0..exts.len() {
+        if ext == exts[i] {
+            return true
+        }
+    }
+    false
+}
+
+fn r_find_file_variants(files: Vec<GraphFile>, wid: str, base: str) -> Vec<i64> {
+    // base is a path without extension or with extension; try common indices.
+    let out = Vec.new<i64>()
+    // exact first
+    let exact = r_file_by_rel(files.clone(), base.clone(), wid.clone())
+    if exact >= 0 {
+        out.push(files[exact.to_u64()].id)
+        return out
+    }
+    let exts = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go"]
+    for i in 0..exts.len() {
+        let cand = "${base}.${exts[i]}"
+        let idx = r_file_by_rel(files.clone(), cand, wid.clone())
+        if idx >= 0 {
+            out.push(files[idx.to_u64()].id)
+        }
+    }
+    for i in 0..exts.len() {
+        let cand = "${base}/index.${exts[i]}"
+        let idx = r_file_by_rel(files.clone(), cand, wid.clone())
+        if idx >= 0 {
+            out.push(files[idx.to_u64()].id)
+        }
+    }
+    let mods = ["${base}/mod.rs", "${base}/lib.rs", "${base}/__init__.py"]
+    for i in 0..mods.len() {
+        let cand = mods[i]
+        let idx = r_file_by_rel(files.clone(), cand, wid.clone())
+        if idx >= 0 {
+            out.push(files[idx.to_u64()].id)
+        }
+    }
+    out
+}
+
+pub fn r_module_targets(files: Vec<GraphFile>, wid: str, from_rel: str, spec: str, lang: str, from_lang: str) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    if spec.is_empty() {
+        return out
+    }
+    if lang == "python" {
+        if spec.starts_with(".") {
+            let dots: u64 = 0
+            while dots < spec.len() && spec.byte(dots) == 0x2e {
+                dots = dots + 1
+            }
+            let rest = spec[dots..spec.len()].clone()
+            let base = dirname(from_rel.clone())
+            let up: u64 = 1
+            while up < dots {
+                if base == "." || base.is_empty() {
+                    base = "".clone()
+                } else {
+                    base = dirname(base.clone())
+                    if base == "." { base = "".clone() }
+                }
+                up = up + 1
+            }
+            let sub = if rest.is_empty() { "".clone() } else { rest.replace(".", "/") }
+            let path = if sub.is_empty() { base.clone() } else { r_join_clean(base.clone(), sub.clone()) }
+            let vars = r_find_file_variants(files, wid, path.clone())
+            for vi in 0..vars.len() { out.push(vars[vi]) }
+            let init = "${path}/__init__.py"
+            let idx = r_file_by_rel(files.clone(), init, wid.clone())
+            if idx >= 0 && !out.contains(files[idx.to_u64()].id) { out.push(files[idx.to_u64()].id) }
+            return out
+        }
+        let path = spec.replace(".", "/")
+        let vars = r_find_file_variants(files, wid, path.clone())
+        for vi in 0..vars.len() { out.push(vars[vi]) }
+        // fallback suffix match
+        for i in 0..files.len() {
+            let f = files[i]
+            if f.worktree_id != wid { continue }
+            if f.rel_path.ends_with("/${path}.py") || f.rel_path == "${path}.py" || f.rel_path.ends_with("/${path}/__init__.py") {
+                if !out.contains(f.id) { out.push(f.id) }
+            }
+        }
+        return out
+    }
+    if lang == "go" {
+        let base_name = basename(spec.clone())
+        // Prefer directory suffix match
+        for i in 0..files.len() {
+            let f = files[i]
+            if f.worktree_id != wid { continue }
+            if f.lang != "go" { continue }
+            let d = dirname(f.rel_path.clone())
+            if d == spec || d.ends_with("/${spec}") || d == base_name || d.ends_with("/${base_name}") {
+                out.push(f.id)
+            }
+        }
+        return out
+    }
+    if lang == "rust" {
+        let s = spec.clone()
+        if s.starts_with("crate::") { s = s[7..s.len()].clone() }
+        else if s.starts_with("self::") { s = s[6..s.len()].clone() }
+        else if s.starts_with("super::") {
+            let base0 = dirname(from_rel.clone())
+            let base = if base0 == "." { "".clone() } else { dirname(base0) }
+            let tail = s[7..s.len()].clone()
+            let path = r_join_clean(base, tail.replace("::", "/"))
+            let vars = r_find_file_variants(files, wid, path.clone())
+            for vi in 0..vars.len() { out.push(vars[vi]) }
+            return out
+        }
+        let path = s.replace("::", "/")
+        let base = dirname(from_rel.clone())
+        let p1 = path.clone()
+        let vars1 = r_find_file_variants(files, wid, p1.clone())
+        for vi in 0..vars1.len() { out.push(vars1[vi]) }
+        if out.len() == 0 {
+            // module relative to src/ or crate root guesses
+            let alt = r_join_clean(base.clone(), path.clone())
+            let vars2 = r_find_file_variants(files, wid, alt.clone())
+            for vi in 0..vars2.len() { out.push(vars2[vi]) }
+        }
+        if out.len() == 0 {
+            // suffix match basename
+            let leaf = basename(path.clone())
+            for i in 0..files.len() {
+                let f = files[i]
+                if f.worktree_id == wid && f.lang == "rust" {
+                    if f.rel_path == "${path}.rs" || f.rel_path.ends_with("/${path}.rs") || f.rel_path.ends_with("/${path}/mod.rs") || f.rel_path == "${path}/mod.rs" || f.rel_path == "${leaf}.rs" || f.rel_path.ends_with("/${leaf}.rs") {
+                        out.push(f.id)
+                    }
+                }
+            }
+        }
+        return out
+    }
+    // JS / TS / TSX
+    let is_relative = spec.starts_with(".")
+    let base = dirname(from_rel.clone())
+    let candidate = if is_relative {
+        r_join_clean(base.clone(), spec.clone())
+    } else {
+        // try root-relative and same-dir for simple path-ish specifiers
+        let root_rel = r_join_clean("", spec.clone())
+        let rv = r_find_file_variants(files, wid, root_rel.clone())
+        if rv.len() > 0 { root_rel } else { r_join_clean(base.clone(), spec.clone()) }
+    }
+    let vars = r_find_file_variants(files, wid, candidate.clone())
+    for vi in 0..vars.len() { out.push(vars[vi]) }
+    if out.len() == 0 && !is_relative {
+        // suffix match on basename
+        for i in 0..files.len() {
+            let f = files[i]
+            if f.worktree_id == wid { continue }
+            if f.rel_path.ends_with("/${spec}.ts") || f.rel_path.ends_with("/${spec}.js") || f.rel_path.ends_with("/${spec}/index.ts") || f.rel_path.ends_with("/${spec}/index.js") {
+                out.push(f.id)
+            }
+        }
+    }
+    out
+}
+
+fn r_candidate_nodes_by_name(nodes: Vec<GraphNode>, wid: str, files: Vec<GraphFile>, name: str, same_file: i64, same_dir: str, same_package: str) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    if name.is_empty() { return out }
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.kind == "file" { continue }
+        let fi = r_file_by_id(files, n.file_id)
+        if fi < 0 { continue }
+        if files[fi.to_u64()].worktree_id != wid { continue }
+        if n.name == name || n.qname == name {
+            out.push(i.to_i64())
+        }
+    }
+    out
+}
+
+fn r_nodes_in_files(nodes: Vec<GraphNode>, file_ids: Vec<i64>, name: str, qname: str) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.kind == "file" { continue }
+        if !file_ids.contains(n.file_id) { continue }
+        if (name.is_empty() || n.name == name || n.qname == name) && (qname.is_empty() || n.qname == qname) {
+            out.push(i.to_i64())
+        }
+    }
+    out
+}
+
+fn r_sorted_ids(ids: Vec<i64>) -> Vec<i64> {
+    let v = ids.clone()
+    v.sort()
+    v
+}
+
+fn r_candidates_json(nodes: Vec<GraphNode>, ids: Vec<i64>) -> str {
+    let sorted = ids.clone()
+    // sort by node_id string deterministically
+    let swapped = true
+    while swapped {
+        swapped = false
+        let i: u64 = 0
+        while i + 1 < sorted.len() {
+            let a = nodes[sorted[i].to_u64()].node_id
+            let b = nodes[sorted[i + 1].to_u64()].node_id
+            if std.text.cmp(a, b) == .Greater {
+                let tmp = sorted[i]
+                sorted[i] = sorted[i + 1]
+                sorted[i + 1] = tmp
+                swapped = true
+            }
+            i = i + 1
+        }
+    }
+    let out = "["
+    for i in 0..sorted.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_str(nodes[sorted[i].to_u64()].node_id.clone()))
+    }
+    out.push("]")
+    out
+}
+
+fn r_parent_qname(qname: str) -> str {
+    let dot = qname.rfind(".") catch { std.NotFound { .. } => return "".clone() }
+    qname[0..dot].clone()
+}
+
+fn r_is_ancestor_scope(candidate_qname: str, scope_qname: str) -> bool {
+    if scope_qname.is_empty() { return false }
+    if candidate_qname == scope_qname { return true }
+    if scope_qname.len() > candidate_qname.len() && scope_qname.starts_with(candidate_qname) && scope_qname.byte(candidate_qname.len()) == 0x2e {
+        return true
+    }
+    false
+}
+
+pub struct ResolveChoice {
+    pub found: bool = false
+    pub ambiguous: bool = false
+    pub idx: i64 = -1
+    pub strategy: u64 = 0
+    pub provenance: str = ""
+    pub confidence: f64 = 0.0
+    pub candidates: Vec<i64> = Vec.new<i64>()
+}
+
+struct EdgeWrite {
+    pub src_id: i64 = 0
+    pub dst_id: i64 = 0
+    pub edge_type: str = ""
+    pub call_line: u64 = 0
+    pub call_col: u64 = 0
+    pub provenance: str = "ast"
+    pub strategy: u64 = 2
+    pub confidence: f64 = 0.95
+}
+
+fn r_edge_ok(edges: Vec<EdgeWrite>, e: EdgeWrite) -> bool {
+    for i in 0..edges.len() {
+        let x = edges[i]
+        if x.src_id == e.src_id && x.dst_id == e.dst_id && x.edge_type == e.edge_type && x.call_line == e.call_line && x.call_col == e.call_col {
+            return false
+        }
+    }
+    true
+}
+
+fn r_choose_strategy(nodes: Vec<GraphNode>, files: Vec<GraphFile>, wid: str, ref: GraphRef, strategies: u64) -> ResolveChoice {
+    // Returns first non-empty strategy result (unique resolves; multiple ambiguous stops).
+    let src_file_idx = r_file_by_id(files, ref.src_file_id)
+    if src_file_idx < 0 { return ResolveChoice {} }
+    let src_file = files[src_file_idx.to_u64()]
+    let src_dir = dirname(src_file.rel_path.clone())
+    let has_receiver = !ref.receiver_text.is_empty()
+    let has_import = !ref.module_specifier.is_empty()
+    let target_name_call = if !ref.import_binding.is_empty() && ref.import_binding != "*" { ref.import_binding.clone() } else { ref.callee_text.clone() }
+    // 1. Same-scope local binding
+    if strategies >= 1 && !has_receiver {
+        let cands = Vec.new<i64>()
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.kind == "file" || n.file_id != ref.src_file_id { continue }
+            if n.name != ref.callee_text { continue }
+            if r_parent_qname(n.qname) == ref.scope_qname && n.qname != ref.scope_qname {
+                cands.push(i.to_i64())
+            } else if n.kind == "constant" && n.qname == ref.scope_qname {
+                cands.push(i.to_i64())
+            }
+        }
+        if cands.len() == 1 {
+            return ResolveChoice { found: true, idx: cands[0], strategy: 1, provenance: PROV_AST.clone(), confidence: 0.98, candidates: cands }
+        }
+        if cands.len() > 1 {
+            return ResolveChoice { found: false, ambiguous: true, candidates: cands }
+        }
+    }
+    // 2. Intra-file definition
+    if strategies >= 2 && !has_receiver {
+        let cands = Vec.new<i64>()
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.kind == "file" || n.file_id != ref.src_file_id { continue }
+            if n.name != ref.callee_text { continue }
+            cands.push(i.to_i64())
+        }
+        if cands.len() > 1 {
+            // Prefer an enclosing/ancestor scope match inside the same file.
+            let pref = Vec.new<i64>()
+            for ci in 0..cands.len() {
+                let n = nodes[cands[ci].to_u64()]
+                if r_is_ancestor_scope(n.qname, ref.scope_qname) && n.qname == ref.scope_qname {
+                    pref.push(cands[ci])
+                }
+            }
+            if pref.len() == 1 {
+                return ResolveChoice { found: true, idx: pref[0], strategy: 2, provenance: PROV_AST.clone(), confidence: 0.95, candidates: pref }
+            }
+            // If only one is not a method or all are top-level distinct? ambiguity remains.
+        }
+        if cands.len() == 1 {
+            return ResolveChoice { found: true, idx: cands[0], strategy: 2, provenance: PROV_AST.clone(), confidence: 0.95, candidates: cands }
+        }
+        if cands.len() > 1 {
+            // If scope is inside one of the candidate qname prefixes, pick it.
+            let pref2 = Vec.new<i64>()
+            for ci in 0..cands.len() {
+                let n = nodes[cands[ci].to_u64()]
+                if !ref.scope_qname.is_empty() && r_parent_qname(ref.scope_qname) == n.qname {
+                    pref2.push(cands[ci])
+                }
+            }
+            if pref2.len() == 1 {
+                return ResolveChoice { found: true, idx: pref2[0], strategy: 2, provenance: PROV_AST.clone(), confidence: 0.95, candidates: pref2 }
+            }
+            return ResolveChoice { found: false, ambiguous: true, candidates: cands }
+        }
+    }
+    // 3. Explicit import binding
+    if strategies >= 3 && has_import {
+        let tfiles = r_module_targets(files, wid, src_file.rel_path.clone(), ref.module_specifier.clone(), src_file.lang.clone(), src_file.lang.clone())
+        if tfiles.len() > 0 {
+            let want = if has_receiver && ref.import_binding == "*" {
+                ref.callee_text.clone()
+            } else if !ref.import_binding.is_empty() && ref.import_binding != "*" {
+                ref.import_binding.clone()
+            } else {
+                target_name_call.clone()
+            }
+            let cands = r_nodes_in_files(nodes, tfiles.clone(), want.clone(), "")
+            if cands.len() == 0 && ref.callee_text != want {
+                cands = r_nodes_in_files(nodes, tfiles.clone(), ref.callee_text.clone(), "")
+            }
+            // Prefer exported candidates when importing from another file.
+            if cands.len() > 1 {
+                let exp = Vec.new<i64>()
+                for ci in 0..cands.len() {
+                    if nodes[cands[ci].to_u64()].is_exported { exp.push(cands[ci]) }
+                }
+                if exp.len() == 1 { cands = exp }
+            }
+            if cands.len() == 0 && tfiles.len() == 1 && want == "*" {
+                // namespace import with receiver: match any node in target file by callee name
+                cands = r_nodes_in_files(nodes, tfiles.clone(), ref.callee_text.clone(), "")
+            }
+            if cands.len() == 1 {
+                return ResolveChoice { found: true, idx: cands[0], strategy: 3, provenance: PROV_AST.clone(), confidence: 0.92, candidates: cands }
+            }
+            if cands.len() > 1 {
+                return ResolveChoice { found: false, ambiguous: true, candidates: cands }
+            }
+        }
+    }
+    // 4. Type-hinted receiver
+    if strategies >= 4 && has_receiver && !ref.receiver_type.is_empty() {
+        let rt = ref.receiver_type.clone()
+        let cands = Vec.new<i64>()
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.kind == "file" { continue }
+            let fi = r_file_by_id(files, n.file_id)
+            if fi < 0 || files[fi.to_u64()].worktree_id != wid { continue }
+            if n.name != ref.callee_text { continue }
+            if r_parent_qname(n.qname) == rt || n.qname == "${rt}.${ref.callee_text}" || (n.kind == "method" && n.qname.ends_with(".${ref.callee_text}") && r_parent_qname(n.qname) == rt) {
+                cands.push(i.to_i64())
+            }
+        }
+        if cands.len() == 1 {
+            return ResolveChoice { found: true, idx: cands[0], strategy: 4, provenance: PROV_TYPE.clone(), confidence: 0.82, candidates: cands }
+        }
+        if cands.len() > 1 {
+            return ResolveChoice { found: false, ambiguous: true, candidates: cands }
+        }
+    }
+    // 5. Same-package / same-directory
+    if strategies >= 5 {
+        let cands = Vec.new<i64>()
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.kind == "file" { continue }
+            let fi = r_file_by_id(files, n.file_id)
+            if fi < 0 || files[fi.to_u64()].worktree_id != wid { continue }
+            if n.name != ref.callee_text { continue }
+            if ref.receiver_type != "" && has_receiver {
+                if r_parent_qname(n.qname) != ref.receiver_type { continue }
+            }
+            let f = files[fi.to_u64()]
+            if f.id == ref.src_file_id || dirname(f.rel_path.clone()) == src_dir {
+                if has_receiver && ref.receiver_text != "" && n.kind != "method" && n.kind != "constant" && n.kind != "function" {
+                    // still allow
+                }
+                cands.push(i.to_i64())
+            }
+        }
+        if cands.len() > 1 {
+            // Prefer exported candidates from other files / unique function.
+            let exp = Vec.new<i64>()
+            for ci in 0..cands.len() {
+                let n = nodes[cands[ci].to_u64()]
+                if n.file_id != ref.src_file_id && n.is_exported { exp.push(cands[ci]) }
+            }
+            if exp.len() == 1 { cands = exp }
+        }
+        if cands.len() == 1 {
+            return ResolveChoice { found: true, idx: cands[0], strategy: 5, provenance: PROV_HEUR.clone(), confidence: 0.68, candidates: cands }
+        }
+        if cands.len() > 1 {
+            return ResolveChoice { found: false, ambiguous: true, candidates: cands }
+        }
+    }
+    // 6. Opt-in unique global fallback
+    if strategies >= 6 {
+        let cands = Vec.new<i64>()
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.kind == "file" { continue }
+            let fi = r_file_by_id(files, n.file_id)
+            if fi < 0 || files[fi.to_u64()].worktree_id != wid { continue }
+            if n.name != ref.callee_text { continue }
+            cands.push(i.to_i64())
+        }
+        if cands.len() == 1 {
+            return ResolveChoice { found: true, idx: cands[0], strategy: 6, provenance: PROV_INF.clone(), confidence: 0.50, candidates: cands }
+        }
+        if cands.len() > 1 {
+            return ResolveChoice { found: false, ambiguous: true, candidates: cands }
+        }
+    }
+    ResolveChoice {}
+}
+
+fn r_update_ref(mut db: bsqlite.Database, ref_id: i64, status: str, dst_file_id: i64, dst_node_id: str, candidates_json: str) needs { std.sys.Fs } fails { Error } {
+    if status == "resolved" {
+        let _ = g_db_exec_params(mut db, "UPDATE \"references\" SET status=?, dst_file_id=?, dst_node_id=?, candidate_node_ids=? WHERE id=?", [bsqlite.OwnedVal.text(status), bsqlite.OwnedVal.Int(dst_file_id), bsqlite.OwnedVal.text(dst_node_id), bsqlite.OwnedVal.text(candidates_json), bsqlite.OwnedVal.Int(ref_id)])?
+    } else {
+        let _ = g_db_exec_params(mut db, "UPDATE \"references\" SET status=?, dst_file_id=NULL, dst_node_id=NULL, candidate_node_ids=? WHERE id=?", [bsqlite.OwnedVal.text(status), bsqlite.OwnedVal.text(candidates_json), bsqlite.OwnedVal.Int(ref_id)])?
+    }
+}
+
+fn r_insert_edge(mut db: bsqlite.Database, e: EdgeWrite) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = g_db_exec_params(mut db, "INSERT OR IGNORE INTO edges(src_id, dst_id, edge_type, call_line, call_col, provenance, strategy, confidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.Int(e.src_id), bsqlite.OwnedVal.Int(e.dst_id), bsqlite.OwnedVal.text(e.edge_type), bsqlite.OwnedVal.Int(e.call_line.to_i64()), bsqlite.OwnedVal.Int(e.call_col.to_i64()), bsqlite.OwnedVal.text(e.provenance), bsqlite.OwnedVal.Int(e.strategy.to_i64()), bsqlite.OwnedVal.Real(e.confidence)])?
+    } catch { e2 => fail e2 }
+}
+
+pub fn graph_insert_nodes_refs(mut db: bsqlite.Database, worktree_id: str, file_id: i64, rel: str, x: Extracted) needs { std.sys.Fs } fails { Error } {
+    let file_node_id = x_file_node_id(rel.clone())
+    // nodes
+    for i in 0..x.nodes.len() {
+        let n = x.nodes[i]
+        let nid = x_node_id(rel.clone(), n.qname.clone(), n.start_line, n.start_col)
+        let _ = g_db_exec_params(mut db, "INSERT OR IGNORE INTO nodes(node_id, file_id, kind, name, qname, start_line, unit_start_line, start_col, end_line, signature, is_exported) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text(nid), bsqlite.OwnedVal.Int(file_id), bsqlite.OwnedVal.text(n.kind), bsqlite.OwnedVal.text(n.name), bsqlite.OwnedVal.text(n.qname), bsqlite.OwnedVal.Int(n.start_line.to_i64()), bsqlite.OwnedVal.Int(n.start_line.to_i64()), bsqlite.OwnedVal.Int(n.start_col.to_i64()), bsqlite.OwnedVal.Int(n.end_line.to_i64()), bsqlite.OwnedVal.text(n.signature), bsqlite.OwnedVal.Int(if n.is_exported { 1 } else { 0 })])?
+    }
+    // refs: resolve src node qname to exact node_id
+    for i in 0..x.refs.len() {
+        let r = x.refs[i]
+        let src_id = file_node_id.clone()
+        if !r.src_qname.is_empty() {
+            let best: i64 = -1
+            let best_line: u64 = 0
+            for ni in 0..x.nodes.len() {
+                let n = x.nodes[ni]
+                if n.qname == r.src_qname {
+                    if n.start_line <= r.call_line && (best < 0 || n.start_line >= best_line) {
+                        best = ni.to_i64()
+                        best_line = n.start_line
+                    }
+                }
+            }
+            if best >= 0 {
+                let n = x.nodes[best.to_u64()]
+                src_id = x_node_id(rel.clone(), n.qname.clone(), n.start_line, n.start_col)
+            } else if r.src_qname == rel {
+                src_id = file_node_id.clone()
+            }
+        }
+        let _ = g_db_exec_params(mut db, "INSERT OR IGNORE INTO \"references\"(worktree_id, src_file_id, src_node_id, callee_text, receiver_text, receiver_type, import_binding, module_specifier, local_binding, arity, arg_types, scope_qname, kind, call_line, call_col, candidate_node_ids, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'pending')", [bsqlite.OwnedVal.text(worktree_id.clone()), bsqlite.OwnedVal.Int(file_id), bsqlite.OwnedVal.text(src_id), bsqlite.OwnedVal.text(r.callee_text), bsqlite.OwnedVal.text(r.receiver_text), bsqlite.OwnedVal.text(r.receiver_type), bsqlite.OwnedVal.text(r.import_binding), bsqlite.OwnedVal.text(r.module_specifier), bsqlite.OwnedVal.text(r.local_binding), bsqlite.OwnedVal.Int(r.arity), bsqlite.OwnedVal.text(r.arg_types), bsqlite.OwnedVal.text(r.scope_qname), bsqlite.OwnedVal.text(r.kind), bsqlite.OwnedVal.Int(r.call_line.to_i64()), bsqlite.OwnedVal.Int(r.call_col.to_i64())])?
+    }
+    // anchors
+    for i in 0..x.anchors.len() {
+        let a = x.anchors[i]
+        let nid = file_node_id.clone()
+        if !a.src_qname.is_empty() {
+            let best: i64 = -1
+            let best_line: u64 = 0
+            for ni in 0..x.nodes.len() {
+                let n = x.nodes[ni]
+                if n.qname == a.src_qname && n.start_line <= a.line && (best < 0 || n.start_line >= best_line) {
+                    best = ni.to_i64()
+                    best_line = n.start_line
+                }
+            }
+            if best >= 0 {
+                let n = x.nodes[best.to_u64()]
+                nid = x_node_id(rel.clone(), n.qname.clone(), n.start_line, n.start_col)
+            }
+        }
+        let _ = g_db_exec_params(mut db, "INSERT OR IGNORE INTO cliff_anchors(worktree_id, node_id, reason, rel_path, line, col, src_node_id, dst_node_id) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)", [bsqlite.OwnedVal.text(worktree_id.clone()), bsqlite.OwnedVal.text(nid.clone()), bsqlite.OwnedVal.text(a.reason), bsqlite.OwnedVal.text(rel.clone()), bsqlite.OwnedVal.Int(a.line.to_i64()), bsqlite.OwnedVal.Int(a.col.to_i64()), bsqlite.OwnedVal.text(nid)])?
+    }
+}
+
+pub fn graph_delete_file(mut db: bsqlite.Database, worktree_id: str, file_id: i64) needs { std.sys.Fs } fails { Error } {
+    // Reset references that pointed at nodes of this file before cascade deletion.
+    let _ = g_db_exec_params(mut db, "UPDATE \"references\" SET status='pending', dst_file_id=NULL, dst_node_id=NULL, candidate_node_ids='[]' WHERE worktree_id=? AND dst_file_id=?", [bsqlite.OwnedVal.text(worktree_id.clone()), bsqlite.OwnedVal.Int(file_id)])?
+    let _ = g_db_exec_params(mut db, "DELETE FROM files WHERE id=?", [bsqlite.OwnedVal.Int(file_id)])?
+}
+
+pub fn graph_rebuild_resolution(mut db: bsqlite.Database, worktree_id: str, inferred_enabled: bool) needs { std.sys.Fs } fails { Error } {
+    let files = load_file_rows(mut db)?
+    let nodes = load_node_rows(mut db)?
+    let refs = load_ref_rows(mut db)?
+    // Delete edges touching this worktree's nodes.
+    let _ = g_db_exec_params(mut db, "DELETE FROM edges WHERE src_id IN (SELECT n.id FROM nodes n JOIN files f ON n.file_id=f.id WHERE f.worktree_id=?) OR dst_id IN (SELECT n.id FROM nodes n JOIN files f ON n.file_id=f.id WHERE f.worktree_id=?)", [bsqlite.OwnedVal.text(worktree_id.clone()), bsqlite.OwnedVal.text(worktree_id.clone())])?
+    // Rebuild CONTAINS / EXPORTS edges from nodes.
+    let edges = Vec.new<EdgeWrite>()
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.worktree_id != worktree_id { continue }
+        let fnode_idx = r_file_node_index(nodes, f.id)
+        if fnode_idx < 0 { continue }
+        let fnode = nodes[fnode_idx.to_u64()]
+        for ni in 0..nodes.len() {
+            let n = nodes[ni]
+            if n.file_id != f.id || n.kind == "file" { continue }
+            // parent
+            let parent_idx = fnode_idx
+            let pq = r_parent_qname(n.qname.clone())
+            if !pq.is_empty() {
+                let pi = r_node_by_file_qname(nodes, f.id, pq.clone(), n.start_line)
+                if pi >= 0 {
+                    parent_idx = pi
+                }
+            }
+            let ce = EdgeWrite { src_id: nodes[parent_idx.to_u64()].id, dst_id: n.id, edge_type: "CONTAINS".clone(), call_line: 0, call_col: 0, provenance: PROV_AST.clone(), strategy: 2, confidence: 0.95 }
+            if r_edge_ok(edges, ce) {
+                edges.push(ce.clone())
+                r_insert_edge(mut db, ce)?
+            }
+            if n.is_exported {
+                let ee = EdgeWrite { src_id: fnode.id, dst_id: n.id, edge_type: "EXPORTS".clone(), call_line: n.start_line, call_col: n.start_col, provenance: PROV_AST.clone(), strategy: 3, confidence: 0.92 }
+                if r_edge_ok(edges, ee) {
+                    edges.push(ee.clone())
+                    r_insert_edge(mut db, ee)?
+                }
+            }
+        }
+    }
+    // Resolve references
+    let max_strat: u64 = if inferred_enabled { 6 } else { 5 }
+    for ri in 0..refs.len() {
+        let r = refs[ri]
+        if r.worktree_id != worktree_id { continue }
+        let src_idx = r_node_index(nodes, r.src_node_id.clone())
+        if src_idx < 0 { continue }
+        let src_node = nodes[src_idx.to_u64()]
+        if r.kind == "import" {
+            let src_file_idx = r_file_by_id(files, r.src_file_id)
+            if src_file_idx < 0 { continue }
+            let src_file = files[src_file_idx.to_u64()]
+            let targets = r_module_targets(files, worktree_id, src_file.rel_path.clone(), r.module_specifier.clone(), src_file.lang.clone(), src_file.lang.clone())
+            if targets.len() > 0 {
+                let ti = r_file_by_id(files.clone(), targets[0])
+                if ti < 0 { continue }
+                let tf = files[ti.to_u64()]
+                let tn_idx = r_file_node_index(nodes, tf.id)
+                if tn_idx >= 0 {
+                    let tn = nodes[tn_idx.to_u64()]
+                    let _ = r_update_ref(mut db, r.id, "resolved".clone(), tf.id, tn.node_id.clone(), "[]".clone())?
+                    let e = EdgeWrite { src_id: src_node.id, dst_id: tn.id, edge_type: "IMPORTS".clone(), call_line: r.call_line, call_col: r.call_col, provenance: PROV_AST.clone(), strategy: 3, confidence: 0.92 }
+                    if r_edge_ok(edges, e) {
+                        edges.push(e.clone())
+                        r_insert_edge(mut db, e)?
+                    }
+                }
+            } else {
+                let _ = r_update_ref(mut db, r.id, "unresolved".clone(), 0, "".clone(), "[]".clone())?
+            }
+            continue
+        }
+        let choice = r_choose_strategy(nodes, files, worktree_id, r.clone(), max_strat)
+        if choice.found && choice.idx >= 0 {
+            let dst = nodes[choice.idx.to_u64()]
+            let dfi = r_file_by_id(files, dst.file_id)
+            let dfs = if dfi >= 0 { files[dfi.to_u64()].id } else { dst.file_id }
+            let _ = r_update_ref(mut db, r.id, "resolved".clone(), dfs, dst.node_id.clone(), "[]".clone())?
+            let etype = "CALLS".clone()
+            let prov = choice.provenance.clone()
+            let strat = choice.strategy
+            let conf = choice.confidence
+            if r.kind == "type_ref" {
+                etype = "REFERENCES".clone()
+            } else if r.kind == "inherit" {
+                etype = "INHERITS".clone()
+                if strat <= 3 { prov = PROV_AST.clone(); strat = 3; conf = 0.92 }
+                else if strat == 4 || strat == 5 { prov = PROV_TYPE.clone(); strat = 4; conf = 0.82 }
+            } else if r.kind == "impl" {
+                etype = "IMPLEMENTS".clone()
+                if strat <= 3 { prov = PROV_AST.clone(); strat = 3; conf = 0.92 }
+                else if strat == 4 || strat == 5 { prov = PROV_TYPE.clone(); strat = 4; conf = 0.82 }
+            }
+            let e = EdgeWrite { src_id: src_node.id, dst_id: dst.id, edge_type: etype, call_line: r.call_line, call_col: r.call_col, provenance: prov, strategy: strat, confidence: conf }
+            if r_edge_ok(edges, e) {
+                edges.push(e.clone())
+                r_insert_edge(mut db, e)?
+            }
+        } else {
+            let cj = if choice.candidates.len() > 0 { r_candidates_json(nodes, choice.candidates.clone()) } else { "[]".clone() }
+            let _ = r_update_ref(mut db, r.id, "unresolved".clone(), 0, "".clone(), cj)?
+        }
+    }
+}
