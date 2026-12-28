@@ -1,0 +1,875 @@
+namespace agent_search
+
+// ---------------------------------------------------------------------------
+// Optional Part II.8 MCP stdio wrapper.
+//
+// stdout carries exclusively newline-delimited JSON-RPC 2.0 frames.  Every
+// diagnostic is captured/redirected to stderr.  Tool calls are executed by
+// dispatching through the same CLI core entrypoint (`dispatch_cli`) in-process
+// with `--format=jsonl`, so containment, secret hygiene, ignore rules, limits
+// and untrusted-content marking are inherited with zero duplicated logic.
+// ---------------------------------------------------------------------------
+
+pub const MCP_SERVER_NAME: str = "agent-search"
+pub const MCP_SERVER_VERSION: str = "1.0.2"
+pub const MCP_DEFAULT_PROTOCOL: str = "2025-06-18"
+pub const MCP_MAX_STDIN_BYTES: u64 = 16777216
+
+fn mcp_protocol_supported(v: str) -> bool {
+    v == "2024-11-05" || v == "2025-03-26" || v == "2025-06-18" || v == "2025-11-25"
+}
+
+fn annotations_json() -> str {
+    "{\"readOnlyHint\":true,\"openWorldHint\":false,\"idempotentHint\":true}"
+}
+
+fn output_schema_json() -> str {
+    "{\"type\":\"object\",\"properties\":{\"v\":{\"const\":1},\"command\":{\"type\":\"string\"},\"exit_code\":{\"type\":\"integer\"},\"results\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"meta\":{\"type\":\"object\"},\"cliffs\":{\"anyOf\":[{\"type\":\"object\"},{\"type\":\"null\"}]}},\"required\":[\"v\",\"command\",\"exit_code\",\"results\",\"meta\",\"cliffs\"]}"
+}
+
+fn note_suffix(base: str) -> str {
+    let out = base.clone()
+    out.push(" Read-only; MCP annotations are hints, not security guarantees.")
+    out
+}
+
+fn tool_def(name: str, description: str, input_schema: str) -> str {
+    let out = "{\"name\":"
+    out.push(json_str(name))
+    out.push(",\"description\":")
+    out.push(json_str(note_suffix(description)))
+    out.push(",\"inputSchema\":")
+    out.push(input_schema)
+    out.push(",\"outputSchema\":")
+    out.push(output_schema_json())
+    out.push(",\"annotations\":")
+    out.push(annotations_json())
+    out.push("}")
+    out
+}
+
+fn common_root_prop() -> str {
+    "\"root\":{\"type\":\"string\",\"description\":\"Project root (defaults to cwd).\"}"
+}
+
+fn input_schema_glob() -> str {
+    let out = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Single glob pattern, e.g. '**/*.ts'.\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Glob patterns; omit for all files.\"},"
+    out.push(common_root_prop())
+    out.push(",\"depth\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}],\"description\":\"Max depth or range, e.g. 2 or '1..3'.\"},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"metadata\":{\"type\":\"boolean\"},\"tree_summary\":{\"type\":\"boolean\"},\"exhaustive\":{\"type\":\"boolean\"},\"sort\":{\"type\":\"string\",\"enum\":[\"path\",\"mtime\",\"size\",\"none\"]},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1},\"cache\":{\"type\":\"string\",\"enum\":[\"auto\",\"read-only\",\"off\"]}},\"additionalProperties\":false}")
+    out
+}
+
+fn input_schema_read() -> str {
+    let out = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, optionally PATH:START-END.\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Batch of PATH[:RANGE] selectors.\"},\"range\":{\"type\":\"string\",\"description\":\"Line range START-END for path, e.g. '10-42'.\"},"
+    out.push(common_root_prop())
+    out.push(",\"around\":{\"type\":\"integer\",\"minimum\":0},\"complete_unit\":{\"type\":\"boolean\"},\"raw\":{\"type\":\"boolean\"},\"metadata\":{\"type\":\"boolean\"},\"expect_hash\":{\"type\":\"string\"},\"delta_from\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"max_file_bytes\":{\"type\":\"integer\",\"minimum\":0},\"max_bytes\":{\"type\":\"integer\",\"minimum\":0},\"max_lines\":{\"type\":\"integer\",\"minimum\":0},\"max_line_chars\":{\"type\":\"integer\",\"minimum\":0},\"max_total_bytes\":{\"type\":\"integer\",\"minimum\":0},\"cache\":{\"type\":\"string\",\"enum\":[\"auto\",\"read-only\",\"off\"]}},\"additionalProperties\":false}")
+    out
+}
+
+fn input_schema_grep() -> str {
+    let out = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex by default; use fixed=true for a literal.\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional path/file operands.\"},"
+    out.push(common_root_prop())
+    out.push(",\"fixed\":{\"type\":\"boolean\"},\"regex\":{\"type\":\"boolean\"},\"smart_case\":{\"type\":\"boolean\"},\"ignore_case\":{\"type\":\"boolean\"},\"word\":{\"type\":\"boolean\"},\"scope\":{\"type\":\"boolean\"},\"kind\":{\"type\":\"boolean\"},\"counts\":{\"type\":\"boolean\"},\"path\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"exclude\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"level\":{\"type\":\"string\",\"enum\":[\"location\",\"snippet\",\"full\"]},\"metadata\":{\"type\":\"boolean\"},\"sort\":{\"type\":\"string\",\"enum\":[\"path\",\"none\"]},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"per_file\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
+    out
+}
+
+fn input_schema_find() -> str {
+    let out = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Bare intent words, e.g. 'session expires logout'.\"},\"name\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"path\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"exclude\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"size\":{\"type\":\"string\"},\"depth\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]},\"empty\":{\"type\":\"boolean\"},\"nonempty\":{\"type\":\"boolean\"},\"changed\":{\"type\":\"boolean\"},\"modified_since\":{\"type\":\"string\"},\"content\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"regex\":{\"type\":\"boolean\"},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"metadata\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1},\"impact_of\":{\"type\":\"string\"},\"reachable_from\":{\"type\":\"string\"},\"has_symbol\":{\"type\":\"string\"},"
+    out.push(common_root_prop())
+    out.push("},\"additionalProperties\":false}")
+    out
+}
+
+fn input_schema_graph() -> str {
+    let out = "{\"type\":\"object\",\"properties\":{\"subcommand\":{\"type\":\"string\",\"description\":\"One of status,index,rebuild,symbol,callers,callees,impact,imports,importers,hierarchy,path.\",\"enum\":[\"status\",\"index\",\"rebuild\",\"symbol\",\"callers\",\"callees\",\"impact\",\"imports\",\"importers\",\"hierarchy\",\"path\"]},\"target\":{\"type\":\"string\",\"description\":\"Symbol, file, node id, or FROM for path.\"},\"to\":{\"type\":\"string\",\"description\":\"TO target for graph path.\"},"
+    out.push(common_root_prop())
+    out.push(",\"depth\":{\"type\":\"integer\",\"minimum\":0},\"max_nodes\":{\"type\":\"integer\",\"minimum\":1},\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"both\"]},\"include_tests\":{\"type\":\"boolean\"},\"all_matches\":{\"type\":\"boolean\"},\"incremental\":{\"type\":\"boolean\"},\"full\":{\"type\":\"boolean\"},\"inferred\":{\"type\":\"boolean\"},\"no_inferred\":{\"type\":\"boolean\"},\"graph_sync\":{\"type\":\"string\",\"enum\":[\"auto\",\"strict\",\"off\"]},\"min_confidence\":{\"type\":\"string\"},\"rank\":{\"type\":\"string\"},\"seed\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]}},\"required\":[\"subcommand\"],\"additionalProperties\":false}")
+    out
+}
+
+pub fn tools_list_json() -> str {
+    let out = "{\"tools\":["
+    out.push(tool_def("grep", "Search file contents through the agent-search CLI core. Example: pattern 'TODO|FIXME', paths ['src'].", input_schema_grep()))
+    out.push(",")
+    out.push(tool_def("glob", "Discover files by path pattern through the CLI core. Examples: pattern '**/*.ts'; depth '1..2'.", input_schema_glob()))
+    out.push(",")
+    out.push(tool_def("read", "Read exact source or ranges through the CLI core. Examples: path 'src/a.ts', range '10-42'; paths [...] batches reads.", input_schema_read()))
+    out.push(",")
+    out.push(tool_def("find", "Adaptive metadata/intent retrieval through the CLI core. Examples: query 'session expires'; name '*.ts', modified_since '7d'.", input_schema_find()))
+    out.push(",")
+    out.push(tool_def("graph", "Query the optional CodeGraph index through the CLI core. Example: subcommand 'callers', target 'parse_session'.", input_schema_graph()))
+    out.push("]}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Argument extraction helpers (strictly typed; structured INVALID_ARGS errors)
+// ---------------------------------------------------------------------------
+
+fn invalid_arg(message: str, hint: str) -> Error {
+    err_hint("INVALID_ARGS", message, hint)
+}
+
+fn arg_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { Error } {
+    let fc = try { c.get_field(key)? } catch { _ => fail invalid_arg("Invalid arguments object", "pass a JSON object for arguments") }
+    fc
+}
+
+fn arg_str(c: std.json.Cursor, key: str) -> Option<str> fails { Error } {
+    let fc_opt = arg_field(c, key)?
+    let fc = fc_opt ?? return .None
+    let k = try { fc.kind()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a string") }
+    if k is .Null {
+        return .None
+    }
+    if !(k is .Str) {
+        fail invalid_arg("Invalid argument: $key", "expected a string")
+    }
+    let v = try { fc.as_str()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a string") }
+    .Some(v)
+}
+
+fn arg_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { Error } {
+    let fc_opt = arg_field(c, key)?
+    let fc = fc_opt ?? return .None
+    let k = try { fc.kind()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a boolean") }
+    if k is .Null {
+        return .None
+    }
+    if !(k is .Bool) {
+        fail invalid_arg("Invalid argument: $key", "expected a boolean")
+    }
+    let v = try { fc.as_bool()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a boolean") }
+    .Some(v)
+}
+
+fn arg_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { Error } {
+    let fc_opt = arg_field(c, key)?
+    let fc = fc_opt ?? return .None
+    let k = try { fc.kind()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a non-negative integer") }
+    if k is .Null {
+        return .None
+    }
+    if !(k is .Number) {
+        fail invalid_arg("Invalid argument: $key", "expected a non-negative integer")
+    }
+    let v = try { fc.as_u64()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a non-negative integer") }
+    .Some(v)
+}
+
+fn arg_str_list(c: std.json.Cursor, key: str) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    let fc = arg_field(c, key)?
+    if fc is .None {
+        return out
+    }
+    let f = fc ?? return out
+    let k = try { f.kind()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a string or array of strings") }
+    if k is .Null {
+        return out
+    }
+    if k is .Str {
+        let v = try { f.as_str()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected a string or array of strings") }
+        out.push(v)
+        return out
+    }
+    if !(k is .Array) {
+        fail invalid_arg("Invalid argument: $key", "expected a string or array of strings")
+    }
+    let it = f
+    loop {
+        let nxt = try { it.next_elem()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected an array of strings") }
+        if nxt is .None {
+            break
+        }
+        let elem = nxt ?? break
+        let ek = try { elem.kind()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected an array of strings") }
+        if !(ek is .Str) {
+            fail invalid_arg("Invalid argument: $key", "expected an array of strings")
+        }
+        let v = try { elem.as_str()? } catch { _ => fail invalid_arg("Invalid argument: $key", "expected an array of strings") }
+        out.push(v)
+    }
+    out
+}
+
+fn push_bool_flag(mut out: Vec<str>, c: std.json.Cursor, key: str, flag: str) fails { Error } {
+    let v = arg_bool(c, key)?
+    if v is .Some(b) {
+        if b {
+            out.push(flag.clone())
+        }
+    }
+}
+
+fn push_u64_flag(mut out: Vec<str>, c: std.json.Cursor, key: str, flag: str) fails { Error } {
+    let v = arg_u64(c, key)?
+    if v is .Some(n) {
+        out.push(flag.clone())
+        out.push("$n")
+    }
+}
+
+fn push_str_flag(mut out: Vec<str>, c: std.json.Cursor, key: str, flag: str) fails { Error } {
+    let v = arg_str(c, key)?
+    if v is .Some(s) {
+        out.push(flag.clone())
+        out.push(s)
+    }
+}
+
+fn push_common_root(mut out: Vec<str>, c: std.json.Cursor, default_root: Option<str>) fails { Error } {
+    let root = arg_str(c, "root")?
+    if root is .Some(r) {
+        out.push("--root".clone())
+        out.push(r)
+    } else if default_root is .Some(dr) {
+        out.push("--root".clone())
+        out.push(dr.clone())
+    }
+}
+
+fn push_common_flags(mut out: Vec<str>, c: std.json.Cursor, default_root: Option<str>) fails { Error } {
+    push_common_root(mut out, c, default_root)?
+    push_bool_flag(mut out, c, "hidden", "--hidden")?
+    push_bool_flag(mut out, c, "no_ignore", "--no-ignore")?
+    push_bool_flag(mut out, c, "follow", "--follow")?
+    push_bool_flag(mut out, c, "metadata", "--metadata")?
+    push_u64_flag(mut out, c, "limit", "--limit")?
+    push_u64_flag(mut out, c, "budget", "--budget")?
+    push_u64_flag(mut out, c, "timeout_ms", "--timeout-ms")?
+    let cache_v = arg_str(c, "cache")?
+    out.push("--cache".clone())
+    if cache_v is .Some(cv) {
+        out.push(cv)
+    } else {
+        out.push("off".clone())
+    }
+    push_str_flag(mut out, c, "sort", "--sort")?
+}
+
+fn push_list_flags(mut out: Vec<str>, c: std.json.Cursor, key: str, flag: str) fails { Error } {
+    let items = arg_str_list(c, key)?
+    for i in 0..items.len() {
+        out.push(flag.clone())
+        out.push(items[i].clone())
+    }
+}
+
+fn build_glob_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    out.push("glob".clone())
+    push_common_flags(mut out, c, default_root)?
+    push_str_flag(mut out, c, "depth", "--depth")?
+    // depth may be numeric
+    let dnum = arg_u64(c, "depth")?
+    if dnum is .Some(n) {
+        out.push("--depth".clone())
+        out.push("$n")
+    }
+    push_bool_flag(mut out, c, "tree_summary", "--tree-summary")?
+    push_bool_flag(mut out, c, "exhaustive", "--exhaustive")?
+    push_list_flags(mut out, c, "exclude", "--exclude")?
+    push_list_flags(mut out, c, "ext", "--ext")?
+    push_list_flags(mut out, c, "type", "--type")?
+    out.push("--format=jsonl".clone())
+    out.push("--".clone())
+    let single = arg_str(c, "pattern")?
+    if single is .Some(p) {
+        out.push(p)
+    }
+    let pats = arg_str_list(c, "patterns")?
+    for i in 0..pats.len() {
+        out.push(pats[i].clone())
+    }
+    out
+}
+
+fn build_read_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    out.push("read".clone())
+    push_common_root(mut out, c, default_root)?
+    push_bool_flag(mut out, c, "complete_unit", "--complete-unit")?
+    push_bool_flag(mut out, c, "raw", "--raw")?
+    push_bool_flag(mut out, c, "force", "--force")?
+    push_u64_flag(mut out, c, "around", "--around")?
+    push_u64_flag(mut out, c, "budget", "--budget")?
+    push_u64_flag(mut out, c, "max_file_bytes", "--max-file-bytes")?
+    push_u64_flag(mut out, c, "max_bytes", "--max-bytes")?
+    push_u64_flag(mut out, c, "max_lines", "--max-lines")?
+    push_u64_flag(mut out, c, "max_line_chars", "--max-line-chars")?
+    push_u64_flag(mut out, c, "max_total_bytes", "--max-total-bytes")?
+    push_str_flag(mut out, c, "expect_hash", "--expect-hash")?
+    push_str_flag(mut out, c, "delta_from", "--delta-from")?
+    let cache_v = arg_str(c, "cache")?
+    out.push("--cache".clone())
+    if cache_v is .Some(cv) {
+        out.push(cv)
+    } else {
+        out.push("off".clone())
+    }
+    out.push("--format=jsonl".clone())
+    out.push("--".clone())
+    let range = arg_str(c, "range")?
+    let path = arg_str(c, "path")?
+    if path is .Some(p) {
+        let spec = p.clone()
+        if range is .Some(r) {
+            spec.push(":")
+            spec.push(r)
+        }
+        out.push(spec)
+    }
+    let paths = arg_str_list(c, "paths")?
+    for i in 0..paths.len() {
+        out.push(paths[i].clone())
+    }
+    out
+}
+
+fn push_level_flags(mut out: Vec<str>, c: std.json.Cursor) fails { Error } {
+    let lvl = arg_str(c, "level")?
+    if lvl is .Some(l) {
+        out.push("--level".clone())
+        out.push(l)
+    }
+}
+
+fn build_grep_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    out.push("grep".clone())
+    push_common_flags(mut out, c, default_root)?
+    push_level_flags(mut out, c)?
+    push_bool_flag(mut out, c, "fixed", "--fixed")?
+    push_bool_flag(mut out, c, "regex", "--regex")?
+    push_bool_flag(mut out, c, "smart_case", "--smart-case")?
+    push_bool_flag(mut out, c, "ignore_case", "--ignore-case")?
+    push_bool_flag(mut out, c, "word", "--word")?
+    push_bool_flag(mut out, c, "scope", "--scope")?
+    push_bool_flag(mut out, c, "kind", "--kind")?
+    push_bool_flag(mut out, c, "counts", "--counts")?
+    push_list_flags(mut out, c, "path", "--path")?
+    push_list_flags(mut out, c, "exclude", "--exclude")?
+    push_list_flags(mut out, c, "type", "--type")?
+    push_list_flags(mut out, c, "ext", "--ext")?
+    push_u64_flag(mut out, c, "per_file", "--per-file")?
+    out.push("--format=jsonl".clone())
+    out.push("--".clone())
+    let pat = arg_str(c, "pattern")?
+    if pat is .Some(p) {
+        out.push(p)
+    }
+    let paths = arg_str_list(c, "paths")?
+    for i in 0..paths.len() {
+        out.push(paths[i].clone())
+    }
+    out
+}
+
+fn build_find_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    out.push("find".clone())
+    push_common_flags(mut out, c, default_root)?
+    push_level_flags(mut out, c)?
+    push_list_flags(mut out, c, "name", "--name")?
+    push_list_flags(mut out, c, "path", "--path")?
+    push_list_flags(mut out, c, "exclude", "--exclude")?
+    push_list_flags(mut out, c, "type", "--type")?
+    push_list_flags(mut out, c, "ext", "--ext")?
+    push_str_flag(mut out, c, "size", "--size")?
+    push_str_flag(mut out, c, "depth", "--depth")?
+    let dnum = arg_u64(c, "depth")?
+    if dnum is .Some(n) {
+        out.push("--depth".clone())
+        out.push("$n")
+    }
+    push_bool_flag(mut out, c, "empty", "--empty")?
+    push_bool_flag(mut out, c, "nonempty", "--nonempty")?
+    push_bool_flag(mut out, c, "changed", "--changed")?
+    push_str_flag(mut out, c, "modified_since", "--modified-since")?
+    push_list_flags(mut out, c, "content", "--content")?
+    push_bool_flag(mut out, c, "regex", "--regex")?
+    push_str_flag(mut out, c, "impact_of", "--impact-of")?
+    push_str_flag(mut out, c, "reachable_from", "--reachable-from")?
+    push_str_flag(mut out, c, "has_symbol", "--has-symbol")?
+    out.push("--format=jsonl".clone())
+    out.push("--".clone())
+    let q = arg_str(c, "query")?
+    if q is .Some(s) {
+        out.push(s)
+    }
+    out
+}
+
+fn build_graph_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    out.push("graph".clone())
+    let sub = arg_str(c, "subcommand")?
+    if sub is .Some(s) {
+        out.push(s)
+    }
+    push_common_root(mut out, c, default_root)?
+    push_str_flag(mut out, c, "graph_sync", "--graph-sync")?
+    push_str_flag(mut out, c, "min_confidence", "--min-confidence")?
+    push_u64_flag(mut out, c, "depth", "--depth")?
+    let dnum = arg_u64(c, "depth")?
+    if dnum is .Some(n) {
+        out.push("--depth".clone())
+        out.push("$n")
+    }
+    push_u64_flag(mut out, c, "max_nodes", "--max-nodes")?
+    push_str_flag(mut out, c, "direction", "--direction")?
+    push_bool_flag(mut out, c, "include_tests", "--include-tests")?
+    push_bool_flag(mut out, c, "all_matches", "--all-matches")?
+    push_bool_flag(mut out, c, "incremental", "--incremental")?
+    push_bool_flag(mut out, c, "full", "--full")?
+    push_bool_flag(mut out, c, "inferred", "--inferred")?
+    push_bool_flag(mut out, c, "no_inferred", "--no-inferred")?
+    push_str_flag(mut out, c, "rank", "--rank")?
+    push_list_flags(mut out, c, "seed", "--seed")?
+    out.push("--format=jsonl".clone())
+    out.push("--".clone())
+    let target = arg_str(c, "target")?
+    if target is .Some(t) {
+        out.push(t)
+    }
+    let to = arg_str(c, "to")?
+    if to is .Some(t) {
+        out.push(t)
+    }
+    out
+}
+
+fn build_tool_args(name: str, args_cursor: std.json.Cursor, default_root: Option<str>) -> Vec<str> fails { Error } {
+    if name == "glob" {
+        return build_glob_args(args_cursor, default_root)?
+    }
+    if name == "read" {
+        return build_read_args(args_cursor, default_root)?
+    }
+    if name == "grep" {
+        return build_grep_args(args_cursor, default_root)?
+    }
+    if name == "find" {
+        return build_find_args(args_cursor, default_root)?
+    }
+    if name == "graph" {
+        return build_graph_args(args_cursor, default_root)?
+    }
+    fail err_hint("INVALID_ARGS", "Unknown tool: $name", "call tools/list for available tools")
+}
+
+fn tool_known(name: str) -> bool {
+    name == "grep" || name == "glob" || name == "read" || name == "find" || name == "graph"
+}
+
+// ---------------------------------------------------------------------------
+// In-process CLI dispatch with captured stdout/stderr
+// ---------------------------------------------------------------------------
+
+pub struct InvokeOutcome {
+    pub rc: u8 = 0
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+fn invoke_cli(args: Vec<str>) -> InvokeOutcome needs { std.sys.Fs, std.sys.Env } {
+    let res = InvokeOutcome {}
+    provide { std.sys.Stdio.Capture } {
+        let rc = dispatch_cli(args)
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "".clone() }
+        let err = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "".clone() }
+        res.rc = rc
+        res.stdout = out
+        res.stderr = err
+    }
+    res
+}
+
+fn json_field_raw(line: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let opt = try { c.get_field(key)? } catch { _ => return .None }
+    let fc = opt ?? return .None
+    let raw = try { fc.raw()? } catch { _ => return .None }
+    let s = try { std.text.from_utf8_slice(raw)? } catch { _ => return .None }
+    .Some(s)
+}
+
+fn json_field_str(line: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let opt = try { c.get_field(key)? } catch { _ => return .None }
+    let fc = opt ?? return .None
+    let v = try { fc.as_str()? } catch { _ => return .None }
+    .Some(v)
+}
+
+fn find_error_line(stderr: str) -> Option<str> {
+    let lines = stderr.split("\n")
+    let found: Option<str> = .None
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.starts_with("{\"v\":1,\"type\":\"error\"") {
+            found = .Some(l.clone())
+        }
+    }
+    found
+}
+
+fn error_tool_result(err_line: str, rc: u8) -> str {
+    let code = json_field_str(err_line, "code") ?? "INTERNAL_ERROR".clone()
+    let message = json_field_str(err_line, "message") ?? "CLI command failed".clone()
+    let hint = json_field_str(err_line, "hint") ?? "".clone()
+    let structured = "{\"code\":"
+    structured.push(json_str(code))
+    structured.push(",\"message\":")
+    structured.push(json_str(message))
+    structured.push(",\"hint\":")
+    structured.push(json_str(hint))
+    structured.push(",\"exit_code\":$rc}")
+    let out = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":"
+    out.push(json_str(err_line))
+    out.push("}],\"structuredContent\":")
+    out.push(structured)
+    out.push("}")
+    out
+}
+
+fn internal_error_tool_result(message: str, rc: u8) -> str {
+    let hint = "run the same command through the agent-search CLI for details"
+    let structured = "{\"code\":\"INTERNAL_ERROR\",\"message\":"
+    structured.push(json_str(message))
+    structured.push(",\"hint\":")
+    structured.push(json_str(hint))
+    structured.push(",\"exit_code\":$rc}")
+    let err_line = error_json(err_hint("INTERNAL_ERROR", message, hint), "mcp")
+    let out = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":"
+    out.push(json_str(err_line))
+    out.push("}],\"structuredContent\":")
+    out.push(structured)
+    out.push("}")
+    out
+}
+
+fn success_tool_result(command: str, rc: u8, results_json: str, meta_line: str, cliffs_json: str) -> str {
+    let structured = "{\"v\":1,\"command\":"
+    structured.push(json_str(command))
+    structured.push(",\"exit_code\":$rc,\"results\":[")
+    structured.push(results_json)
+    structured.push("],\"meta\":")
+    structured.push(meta_line)
+    structured.push(",\"cliffs\":")
+    structured.push(cliffs_json)
+    structured.push("}")
+    let out = "{\"content\":[{\"type\":\"text\",\"text\":"
+    out.push(json_str(structured))
+    out.push("}],\"structuredContent\":")
+    out.push(structured)
+    out.push(",\"isError\":false}")
+    out
+}
+
+fn parse_tool_outcome(command: str, outcome: InvokeOutcome) -> str {
+    let error_line = find_error_line(outcome.stderr)
+    if error_line is .Some(el) {
+        return error_tool_result(el, outcome.rc)
+    }
+    let lines = outcome.stdout.split("\n")
+    let results = Vec.new<str>()
+    let meta_line = ""
+    let meta_found = false
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.is_empty() {
+            continue
+        }
+        if l.starts_with("{\"v\":1,\"type\":\"meta\"") {
+            meta_line = l.clone()
+            meta_found = true
+        } else {
+            results.push(l.clone())
+        }
+    }
+    if !meta_found {
+        if outcome.rc != 0 {
+            return internal_error_tool_result("CLI command failed without a structured error", outcome.rc)
+        }
+        meta_line = "{}".clone()
+    }
+    let cliffs = json_field_raw(meta_line, "cliffs") ?? "null".clone()
+    let results_json = ""
+    for i in 0..results.len() {
+        if i > 0 {
+            results_json.push(",")
+        }
+        results_json.push(results[i].clone())
+    }
+    success_tool_result(command, outcome.rc, results_json, meta_line, cliffs)
+}
+
+fn call_tool(params: std.json.Cursor, default_root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name_opt = try { params.opt_field("name")? } catch { _ => .None }
+    if name_opt is .None {
+        return rpc_error_response_param("missing tool name")
+    }
+    let name_c = name_opt ?? return rpc_error_response_param("missing tool name")
+    let name_res = try { name_c.as_str()? } catch { _ => return rpc_error_response_param("tool name must be a string") }
+    let name = name_res
+    if !tool_known(name) {
+        return rpc_error_response_tool("Unknown tool: $name", -32602)
+    }
+    let empty_src = "{}"
+    let empty_bytes = std.bytes.of_str(empty_src)
+    let empty_cursor = std.json.Cursor.new(empty_bytes.view_of())
+    let args_opt = try { params.opt_field("arguments")? } catch { _ => .None }
+    let args_cursor = if args_opt is .Some(ac) {
+        let acv = args_opt ?? empty_cursor
+        let ak = try { acv.kind()? } catch { _ => return rpc_error_response_param("arguments must be an object") }
+        if ak is .Null {
+            empty_cursor
+        } else if ak is .Object {
+            acv
+        } else {
+            return rpc_error_response_param("arguments must be an object")
+        }
+    } else {
+        empty_cursor
+    }
+    let args_res = try { Option.Some(build_tool_args(name, args_cursor, default_root)?) } catch {
+        e => {
+            let el = error_json(e, name)
+            return error_tool_result(el, 2)
+        }
+    }
+    let cli_args = args_res ?? Vec.new<str>()
+    let outcome = invoke_cli(cli_args)
+    parse_tool_outcome(name, outcome)
+}
+
+// These two helpers are split out so call_tool can return either a normal
+// JSON-RPC result payload or a JSON-RPC protocol error without parsing twice.
+fn rpc_error_response_param(message: str) -> str {
+    let out = "{\"__proto_error\":true,\"code\":-32602,\"message\":"
+    out.push(json_str(message))
+    out.push("}")
+    out
+}
+
+fn rpc_error_response_tool(message: str, code: i64) -> str {
+    let out = "{\"__proto_error\":true,\"code\":$code,\"message\":"
+    out.push(json_str(message))
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 framing
+// ---------------------------------------------------------------------------
+
+fn emit_frame(line: str) needs { std.sys.Stdio } {
+    let s = line.clone()
+    s.push("\n")
+    let _ = try { std.sys.Stdio.write_out(s)? } catch { _ => () }
+}
+
+fn rpc_result(id_raw: str, result_json: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"result\":")
+    out.push(result_json)
+    out.push("}")
+    out
+}
+
+fn rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"error\":{\"code\":$code,\"message\":")
+    out.push(json_str(message))
+    out.push("}}")
+    out
+}
+
+fn is_proto_error(result_json: str) -> bool {
+    result_json.starts_with("{\"__proto_error\":true")
+}
+
+fn proto_error_code(result_json: str) -> i64 {
+    let raw = json_field_raw(result_json, "code") ?? "-32602".clone()
+    try { std.text.parse_i64(raw)? } catch { _ => -32602 }
+}
+
+fn proto_error_message(result_json: str) -> str {
+    json_field_str(result_json, "message") ?? "Invalid params".clone()
+}
+
+fn initialize_result(params_cursor: Option<std.json.Cursor>) -> str {
+    let proto = MCP_DEFAULT_PROTOCOL.clone()
+    if params_cursor is .Some(pc) {
+        let pv_opt = try { pc.opt_field("protocolVersion")? } catch { _ => .None }
+        if pv_opt is .Some(pv_c) {
+            let pv_res: Option<str> = try { Option.Some(pv_c.as_str()?) } catch { _ => .None }
+            if pv_res is .Some(pv) {
+                if mcp_protocol_supported(pv) {
+                    proto = pv
+                }
+            }
+        }
+    }
+    let out = "{\"protocolVersion\":"
+    out.push(json_str(proto))
+    out.push(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    out.push(json_str(MCP_SERVER_NAME))
+    out.push(",\"version\":")
+    out.push(json_str(MCP_SERVER_VERSION))
+    out.push("},\"instructions\":")
+    out.push(json_str("Thin stdio MCP wrapper over the agent-search CLI core. MCP annotations are hints, not security guarantees; the CLI enforces containment, ignore, secret-hygiene, and resource limits."))
+    out.push("}")
+    out
+}
+
+fn handle_line(line: str, default_root: Option<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let valid_res: Option<[u8]> = try { Option.Some(c.raw()?) } catch { _ => .None }
+    if valid_res is .None {
+        emit_frame(rpc_error("null", -32700, "Parse error"))
+        return
+    }
+    let kind_res = try { Option.Some(c.kind()?) } catch { _ => .None }
+    if kind_res is .None {
+        emit_frame(rpc_error("null", -32700, "Parse error"))
+        return
+    }
+    let root_kind = kind_res ?? return
+    if !(root_kind is .Object) {
+        emit_frame(rpc_error("null", -32600, "Invalid Request"))
+        return
+    }
+    let id_opt = try { c.opt_field("id")? } catch { _ => .None }
+    let id_raw = "null".clone()
+    let has_id = id_opt is .Some(_)
+    if id_opt is .Some(idc) {
+        let raw_res: Option<[u8]> = try { Option.Some(idc.raw()?) } catch { _ => .None }
+        if raw_res is .Some(raw) {
+            let s_res: Option<str> = try { Option.Some(std.text.from_utf8_slice(raw)?) } catch { _ => .None }
+            if s_res is .Some(s) {
+                id_raw = s
+            }
+        }
+    }
+    let method_opt = try { c.opt_field("method")? } catch { _ => .None }
+    if method_opt is .None {
+        emit_frame(rpc_error(id_raw, -32600, "Invalid Request"))
+        return
+    }
+    let method_c = method_opt ?? return
+    let method_res: Option<str> = try { Option.Some(method_c.as_str()?) } catch { _ => .None }
+    if method_res is .None {
+        emit_frame(rpc_error(id_raw, -32600, "Invalid Request"))
+        return
+    }
+    let method = method_res ?? return
+    let params_opt = try { c.opt_field("params")? } catch { _ => .None }
+    let empty_src = "{}"
+    let empty_bytes = std.bytes.of_str(empty_src)
+    let empty_cursor = std.json.Cursor.new(empty_bytes.view_of())
+    let params_cursor = if params_opt is .Some(pc) {
+        pc
+    } else {
+        empty_cursor
+    }
+
+    // Notifications never receive a response.
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return
+    }
+    if !has_id {
+        return
+    }
+    if method == "initialize" {
+        let result = initialize_result(if params_opt is .Some(_) { .Some(params_cursor) } else { .None })
+        emit_frame(rpc_result(id_raw, result))
+        return
+    }
+    if method == "ping" {
+        emit_frame(rpc_result(id_raw, "{}".clone()))
+        return
+    }
+    if method == "tools/list" {
+        emit_frame(rpc_result(id_raw, tools_list_json()))
+        return
+    }
+    if method == "tools/call" {
+        let result = call_tool(params_cursor, default_root)
+        if is_proto_error(result) {
+            emit_frame(rpc_error(id_raw, proto_error_code(result), proto_error_message(result)))
+        } else {
+            emit_frame(rpc_result(id_raw, result))
+        }
+        return
+    }
+    emit_frame(rpc_error(id_raw, -32601, "Method not found: $method"))
+}
+
+fn process_chunk(pending: std.bytes.Bytes, chunk: std.bytes.Bytes, default_root: Option<str>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(pending.view_of())
+    all.push_bytes(chunk.view_of())
+    let view = all.view_of()
+    let start: u64 = 0
+    for i in 0..view.len() {
+        if view[i] == 0x0a {
+            let raw = view[start..i]
+            let line_res = try { Option.Some(std.text.from_utf8_slice(raw)?) } catch { _ => .None }
+            if line_res is .Some(line) {
+                handle_line(line, default_root)
+            } else {
+                emit_frame(rpc_error("null", -32700, "Parse error"))
+            }
+            start = i + 1
+        }
+    }
+    let rest = std.bytes.Bytes.new()
+    if start < view.len() {
+        rest.push_bytes(view[start..view.len()])
+    }
+    rest
+}
+
+pub fn run_mcp(default_root: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let total: u64 = 0
+    loop {
+        chunk.clear()
+        let n_opt: Option<u64> = try { Option.Some(std.sys.Stdio.read_in(mut chunk)?) } catch { _ => .None }
+        if n_opt is .None {
+            break
+        }
+        let n = n_opt ?? break
+        if n == 0 {
+            break
+        }
+        total = total + n
+        if total > MCP_MAX_STDIN_BYTES {
+            let _ = try { std.sys.Stdio.write_err_bytes("mcp: stdin limit exceeded\n")? } catch { _ => () }
+            break
+        }
+        pending = process_chunk(pending, chunk, default_root)
+    }
+    if pending.len() > 0 {
+        let tail_res = try { Option.Some(std.text.from_utf8_slice(pending.view_of())?) } catch { _ => .None }
+        if tail_res is .Some(tail) {
+            handle_line(tail, default_root)
+        } else if pending.len() > 0 {
+            emit_frame(rpc_error("null", -32700, "Parse error"))
+        }
+    }
+    0
+}
