@@ -467,14 +467,14 @@ pub fn graph_status_warnings(g: Graph) -> Vec<str> {
     out
 }
 
-fn gc_node_file(g: Graph, n: GraphNode) -> GraphFile {
+pub fn gc_node_file(g: Graph, n: GraphNode) -> GraphFile {
     for i in 0..g.files.len() {
         if g.files[i].id == n.file_id { return g.files[i].clone() }
     }
     GraphFile {}
 }
 
-fn gc_node_by_id(g: Graph, id: i64) -> i64 {
+pub fn gc_node_by_id(g: Graph, id: i64) -> i64 {
     for i in 0..g.nodes.len() {
         if g.nodes[i].id == id { return i.to_i64() }
     }
@@ -651,7 +651,7 @@ fn gc_node_ids_for_error(g: Graph, idxs: Vec<u64>) -> Vec<str> {
     out
 }
 
-fn gc_resolve_operand(g: Graph, operand: str, prefer_file: bool) -> OperandResult {
+pub fn gc_resolve_operand(g: Graph, operand: str, prefer_file: bool) -> OperandResult {
     let res = OperandResult {}
     if operand.is_empty() { return res }
     // Exact node_id always wins.
@@ -724,7 +724,7 @@ fn gc_resolve_operand(g: Graph, operand: str, prefer_file: bool) -> OperandResul
     res
 }
 
-fn gc_operand_or_error(g: Graph, operand: str, prefer_file: bool, all_matches: bool) -> Vec<u64> fails { Error } {
+pub fn gc_operand_or_error(g: Graph, operand: str, prefer_file: bool, all_matches: bool) -> Vec<u64> fails { Error } {
     let r = gc_resolve_operand(g.clone(), operand.clone(), prefer_file)
     if r.found {
         return r.indices
@@ -1032,7 +1032,7 @@ fn gc_unparsed_langs(g: Graph, wid: str) -> Vec<LangCount> {
     out
 }
 
-fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
+pub fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
     let unparsed = gc_unparsed_langs(g.clone(), wid)
     let has_sites = acc.sites.len() > 0
     if !has_sites && !capped && stale_files == 0 && unparsed.len() == 0 {
@@ -1090,7 +1090,7 @@ fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: 
     .Some(out)
 }
 
-fn gc_cliff_text(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
+pub fn gc_cliff_text(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
     let unparsed = gc_unparsed_langs(g.clone(), wid)
     if acc.sites.len() == 0 && !capped && stale_files == 0 && unparsed.len() == 0 {
         return .None
@@ -1169,7 +1169,7 @@ fn gc_edge_type_allowed(op: str, et: str) -> bool {
     }
 }
 
-fn gc_edge_hits(g: Graph, wid: str, cur_idx: u64, op: str, o: Options) -> Vec<EdgeHit> {
+pub fn gc_edge_hits(g: Graph, wid: str, cur_idx: u64, op: str, o: Options) -> Vec<EdgeHit> {
     let hits = Vec.new<EdgeHit>()
     let cur = g.nodes[cur_idx]
     let threshold = graph_confidence_for_min(o.min_confidence.clone())
@@ -1338,7 +1338,7 @@ fn gc_make_edge_row(g: Graph, op: str, target: str, other_idx: u64, edge_idx: u6
     row
 }
 
-fn gc_traverse_single(g: Graph, o: Options, op: str, origin_idx: u64, deadline_ns: u64) -> TravResult {
+pub fn gc_traverse_single(g: Graph, o: Options, op: str, origin_idx: u64, deadline_ns: u64) -> TravResult {
     let res = TravResult {}
     let wid = g.worktree_id.clone()
     let target_node_id = g.nodes[origin_idx].node_id.clone()
@@ -2695,4 +2695,183 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
     let extra = if ppr_res is .Some(pa) { "\"ppr\":true,\"iterations\":12,\"l1_residual\":${f64_json(pa.residual)},\"min_confidence\":${json_str(o.min_confidence.clone())},\"sidecar\":${json_str(pa.sidecar_status.clone())}" } else { "\"stale\":${stale}" }
     gc_stats_line(o.clone(), started, extra)?
     rc
+}
+
+// ============================================================================
+// Part II.6 Cross-Command Integration Helpers
+// ============================================================================
+
+pub struct LoadedGraph {
+    pub graph: Graph
+    pub wid: str
+    pub stale: u64
+    pub stale_off: bool
+    pub files_scanned: u64
+    pub warnings: Vec<str>
+    pub cache_dir: str
+}
+
+/// Load the current graph index and apply `--graph-sync` (auto/strict/off).
+pub fn graph_load_for_query(o: Options, root: str) -> LoadedGraph needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let cache_dir = graph_cache_dir(o.clone(), root.clone())?
+    let wid = graph_worktree_id(root.clone())
+    let g = graph_load_current(cache_dir.clone(), wid.clone())?
+    let scan0 = gc_scan_files(root.clone(), o.clone(), g.clone())
+    let stale = scan0.stale
+    if stale > 0 {
+        if o.graph_sync == "strict" {
+            fail err_hint("INDEX_UNAVAILABLE", "Graph index is stale (${stale} files)", "run agent-search graph index")
+        } else if o.graph_sync == "auto" {
+            let _ = graph_do_index(o.clone(), root.clone(), false, false)?
+            g = graph_load_current(cache_dir.clone(), wid.clone())?
+            stale = 0
+        }
+    }
+    let stale_off = o.graph_sync == "off" && stale > 0
+    let warnings = graph_status_warnings(g.clone())
+    let fscan: u64 = 0
+    for fi in 0..g.files.len() {
+        if g.files[fi].worktree_id == wid { fscan = fscan + 1 }
+    }
+    LoadedGraph {
+        graph: g,
+        wid: wid,
+        stale: stale,
+        stale_off: stale_off,
+        files_scanned: fscan,
+        warnings: warnings,
+        cache_dir: cache_dir,
+    }
+}
+
+/// Collect sorted depth-1 EdgeAnnotation entries for a resolved node index.
+pub fn graph_edge_annotations_for_node(g: Graph, wid: str, o: Options, node_idx: u64, want_in: bool, want_out: bool) -> Vec<EdgeAnnotation> {
+    let annots = Vec.new<EdgeAnnotation>()
+    if want_in {
+        let hits = gc_edge_hits(g.clone(), wid.clone(), node_idx, "callers".clone(), o.clone())
+        for i in 0..hits.len() {
+            let e = g.edges[hits[i].edge_idx]
+            let other = g.nodes[hits[i].other_idx]
+            annots.push(EdgeAnnotation {
+                edge_type: e.edge_type.clone(),
+                direction: "in".clone(),
+                target: other.node_id.clone(),
+                depth: 1,
+                provenance: e.provenance.clone(),
+                confidence: e.confidence,
+            })
+        }
+    }
+    if want_out {
+        let hits = gc_edge_hits(g.clone(), wid.clone(), node_idx, "callees".clone(), o.clone())
+        for i in 0..hits.len() {
+            let e = g.edges[hits[i].edge_idx]
+            let other = g.nodes[hits[i].other_idx]
+            annots.push(EdgeAnnotation {
+                edge_type: e.edge_type.clone(),
+                direction: "out".clone(),
+                target: other.node_id.clone(),
+                depth: 1,
+                provenance: e.provenance.clone(),
+                confidence: e.confidence,
+            })
+        }
+    }
+    sort_edge_annotations(annots)
+}
+
+/// Resolve an operand and return depth-1 EdgeAnnotation entries (ancillary; advisory).
+pub fn graph_edge_annotations_for_operand(g: Graph, wid: str, o: Options, operand: str, op: str) -> Vec<EdgeAnnotation> fails { Error } {
+    let r = gc_resolve_operand(g.clone(), operand.clone(), false)
+    if !r.found && !r.ambiguous {
+        return Vec.new<EdgeAnnotation>()
+    }
+    let idxs = gc_operand_or_error(g.clone(), operand.clone(), false, o.all_matches)?
+    let out = Vec.new<EdgeAnnotation>()
+    let want_in = op == "callers"
+    let want_out = op == "callees"
+    for i in 0..idxs.len() {
+        let part = graph_edge_annotations_for_node(g.clone(), wid.clone(), o.clone(), idxs[i], want_in, want_out)
+        for j in 0..part.len() {
+            out.push(part[j].clone())
+        }
+    }
+    sort_edge_annotations(out)
+}
+
+/// Find the file node index for a relative path (within worktree `wid`).
+pub fn graph_file_node_idx(g: Graph, wid: str, rel: str) -> i64 {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.kind != "file" { continue }
+        let f = gc_node_file(g.clone(), n)
+        if f.worktree_id == wid && f.rel_path == rel {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Return sorted unique relative paths of files with zero incoming IMPORTS edges.
+pub fn graph_orphan_files(g: Graph, wid: str, min_conf: f64) -> Vec<str> {
+    let has_importer = Vec.new<i64>()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.edge_type == "IMPORTS" && e.confidence >= min_conf {
+            let dst_idx = gc_node_by_id(g.clone(), e.dst_id)
+            if dst_idx >= 0 {
+                let dst = g.nodes[dst_idx.to_u64()]
+                let df = gc_node_file(g.clone(), dst)
+                if df.worktree_id == wid && !has_importer.contains(df.id) {
+                    has_importer.push(df.id)
+                }
+            }
+        }
+    }
+    let out = Vec.new<str>()
+    for i in 0..g.files.len() {
+        let f = g.files[i]
+        if f.worktree_id != wid { continue }
+        if f.content_hash == "too_large" { continue }
+        if !has_importer.contains(f.id) {
+            out.push(f.rel_path.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Return the node index of a symbol matching `sym_operand` inside `rel_path`.
+/// Supports exact node_id, qname, or short name; returns OperandResult scoped to `rel_path`.
+pub fn graph_resolve_symbol_in_file(g: Graph, wid: str, rel_path: str, sym_operand: str) -> OperandResult {
+    let res = OperandResult {}
+    let exact_idxs = Vec.new<u64>()
+    let qname_idxs = Vec.new<u64>()
+    let name_idxs = Vec.new<u64>()
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.kind == "file" { continue }
+        let f = gc_node_file(g.clone(), n)
+        if f.worktree_id != wid || f.rel_path != rel_path { continue }
+        if n.node_id == sym_operand {
+            exact_idxs.push(i)
+        } else if n.qname == sym_operand {
+            qname_idxs.push(i)
+        } else if n.name == sym_operand {
+            name_idxs.push(i)
+        }
+    }
+    let chosen = if exact_idxs.len() > 0 { exact_idxs }
+        else if qname_idxs.len() > 0 { qname_idxs }
+        else { name_idxs }
+    if chosen.len() == 0 {
+        res.found = false
+        res.suggestions = gc_suggest(g.clone(), sym_operand.clone())
+        return res
+    }
+    let sorted = gc_sort_nodes(g.clone(), chosen)
+    res.found = true
+    res.ambiguous = sorted.len() > 1
+    res.indices = sorted
+    res
 }

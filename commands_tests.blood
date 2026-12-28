@@ -1,6 +1,6 @@
 namespace agent_search
 
-fn run_glob_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+fn run_glob_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
     let o = parse_args(args)?
     validate_command(o)?
     finalize_options(mut o, false)?

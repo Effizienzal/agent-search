@@ -346,6 +346,61 @@ pub struct OmittedRange {
     pub new: str
 }
 
+pub struct EdgeAnnotation {
+    pub edge_type: str = ""
+    pub direction: str = ""
+    pub target: str = ""
+    pub depth: u64 = 1
+    pub provenance: str = ""
+    pub confidence: f64 = 0.0
+}
+
+fn edge_annot_less(a: EdgeAnnotation, b: EdgeAnnotation) -> bool {
+    if a.direction != b.direction { return a.direction < b.direction }
+    if a.target != b.target { return a.target < b.target }
+    a.edge_type < b.edge_type
+}
+
+pub fn sort_edge_annotations(items: Vec<EdgeAnnotation>) -> Vec<EdgeAnnotation> {
+    let out = items.clone()
+    out.sort_by { (a, b) -> Ordering => {
+        if edge_annot_less(a, b) { .Less }
+        else if edge_annot_less(b, a) { .Greater }
+        else { .Equal }
+    } }
+    out
+}
+
+pub fn edge_annotations_json(items: Vec<EdgeAnnotation>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let a = items[i]
+        out.push("{\"edge_type\":")
+        out.push(json_str(a.edge_type))
+        out.push(",\"direction\":")
+        out.push(json_str(a.direction))
+        out.push(",\"target\":")
+        out.push(json_str(a.target))
+        out.push(",\"depth\":${a.depth},\"provenance\":")
+        out.push(json_str(a.provenance))
+        out.push(",\"confidence\":")
+        out.push(f64_json(a.confidence))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn edge_annotations_tsv(items: Vec<EdgeAnnotation>) -> str {
+    if items.len() == 0 {
+        return "-".clone()
+    }
+    edge_annotations_json(items)
+}
+
 pub struct ReadRow {
     pub entry_index: u64 = 0
     pub status: str = "ok"
@@ -376,6 +431,7 @@ pub struct ReadRow {
     pub omitted_ranges: Vec<OmittedRange> = Vec.new<OmittedRange>()
     pub did_you_mean: Vec<str> = Vec.new<str>()
     pub error_code: Option<str> = .None
+    pub edge_annotations: Vec<EdgeAnnotation> = Vec.new<EdgeAnnotation>()
     pub content: str = ""
     pub untrusted_repo_content: bool = false
     pub metadata: Option<FileMeta> = .None
@@ -542,7 +598,9 @@ pub fn read_row_json(r: ReadRow) -> str {
     out.push(json_str_array(r.did_you_mean))
     out.push(",\"error_code\":")
     out.push(json_opt_str(r.error_code))
-    out.push(",\"edge_annotations\":[],\"content\":")
+    out.push(",\"edge_annotations\":")
+    out.push(edge_annotations_json(r.edge_annotations))
+    out.push(",\"content\":")
     out.push(json_str(r.content))
     out.push(",\"untrusted_repo_content\":")
     out.push(json_bool(r.untrusted_repo_content))
@@ -617,7 +675,8 @@ pub fn read_row_tsv(r: ReadRow) -> str {
     out.push(did_you_mean_tsv(r.did_you_mean))
     out.push("\t")
     out.push(opt_or_dash(r.error_code))
-    out.push("\t-") // edge_annotations_json_or_dash
+    out.push("\t")
+    out.push(edge_annotations_tsv(r.edge_annotations)) // edge_annotations_json_or_dash
     out.push("\t")
     out.push(ctl_escape(r.content)) // empty content stays empty, never "-"
     out.push("\t")

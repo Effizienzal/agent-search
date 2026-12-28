@@ -311,7 +311,7 @@ fn has_control_in_rows(rows: Vec<GlobRow>) -> bool {
     false
 }
 
-pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
     let started = std.perf.now_ns()
     let pos = Vec.new<GlobPattern>()
     let neg = Vec.new<GlobPattern>()
@@ -349,6 +349,113 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     }
     let opts = Options {
         ..o
+    }
+    let has_graph_filter = opts.has_symbol is .Some(_) || opts.glob_imports is .Some(_) || opts.glob_imported_by is .Some(_) || opts.glob_orphans
+    let graph_allowed_paths = Vec.new<str>()
+    let graph_stale: u64 = 0
+    let graph_cliffs_json: Option<str> = .None
+    let graph_incomplete = false
+    let graph_warnings = Vec.new<str>()
+    let graph_did = Vec.new<str>()
+    if has_graph_filter {
+        let lg = graph_load_for_query(opts.clone(), root.clone())?
+        graph_stale = lg.stale
+        for wi in 0..lg.warnings.len() {
+            graph_warnings.push(lg.warnings[wi].clone())
+        }
+        let g = lg.graph
+        let wid = lg.wid
+        let min_conf = graph_confidence_for_min(opts.min_confidence.clone())
+        let acc = CliffAccum { stale_files: if lg.stale_off { lg.stale } else { 0 } }
+        let matched_sets = Vec.new<Vec<str>>()
+        let deadline_ns = started + opts.timeout_ms * 1000000
+        if lg.stale_off {
+            graph_incomplete = true
+        }
+        if opts.has_symbol is .Some(sym_name) {
+            let r = gc_resolve_operand(g.clone(), sym_name.clone(), false)
+            if !r.found && !r.ambiguous {
+                for si in 0..r.suggestions.len() { graph_did.push(r.suggestions[si].clone()) }
+                matched_sets.push(Vec.new<str>())
+            } else {
+                let idxs = gc_operand_or_error(g.clone(), sym_name.clone(), false, opts.all_matches)?
+                let s = Vec.new<str>()
+                for ii in 0..idxs.len() {
+                    let nf = gc_node_file(g.clone(), g.nodes[idxs[ii]])
+                    if nf.worktree_id == wid && !s.contains(nf.rel_path) {
+                        s.push(nf.rel_path.clone())
+                    }
+                }
+                matched_sets.push(s)
+            }
+        }
+        if opts.glob_imports is .Some(file_op) {
+            let r = gc_resolve_operand(g.clone(), file_op.clone(), true)
+            if !r.found && !r.ambiguous {
+                for si in 0..r.suggestions.len() { graph_did.push(r.suggestions[si].clone()) }
+                matched_sets.push(Vec.new<str>())
+            } else {
+                let idxs = gc_operand_or_error(g.clone(), file_op.clone(), true, opts.all_matches)?
+                let s = Vec.new<str>()
+                for ii in 0..idxs.len() {
+                    let gopt = opts.clone()
+                    if !gopt.depth_set { gopt.depth = DepthRange { min: 1, max: 1, unbounded: false } }
+                    let trav = gc_traverse_single(g.clone(), gopt, "imports".clone(), idxs[ii], deadline_ns)
+                    if !trav.completed || trav.capped || trav.timed_out { graph_incomplete = true }
+                    for ti in 0..trav.rows.len() {
+                        let p = trav.rows[ti].path.clone()
+                        if !p.is_empty() && !s.contains(p) { s.push(p) }
+                    }
+                    for ci in 0..trav.acc.sites.len() { acc.sites.push(trav.acc.sites[ci].clone()) }
+                }
+                matched_sets.push(s)
+            }
+        }
+        if opts.glob_imported_by is .Some(file_op) {
+            let r = gc_resolve_operand(g.clone(), file_op.clone(), true)
+            if !r.found && !r.ambiguous {
+                for si in 0..r.suggestions.len() { graph_did.push(r.suggestions[si].clone()) }
+                matched_sets.push(Vec.new<str>())
+            } else {
+                let idxs = gc_operand_or_error(g.clone(), file_op.clone(), true, opts.all_matches)?
+                let s = Vec.new<str>()
+                for ii in 0..idxs.len() {
+                    let gopt = opts.clone()
+                    if !gopt.depth_set { gopt.depth = DepthRange { min: 1, max: 1, unbounded: false } }
+                    let trav = gc_traverse_single(g.clone(), gopt, "importers".clone(), idxs[ii], deadline_ns)
+                    if !trav.completed || trav.capped || trav.timed_out { graph_incomplete = true }
+                    for ti in 0..trav.rows.len() {
+                        let p = trav.rows[ti].path.clone()
+                        if !p.is_empty() && !s.contains(p) { s.push(p) }
+                    }
+                    for ci in 0..trav.acc.sites.len() { acc.sites.push(trav.acc.sites[ci].clone()) }
+                }
+                matched_sets.push(s)
+            }
+        }
+        if opts.glob_orphans {
+            let orph = graph_orphan_files(g.clone(), wid.clone(), min_conf)
+            matched_sets.push(orph)
+        }
+        if matched_sets.len() > 0 {
+            let first = matched_sets[0].clone()
+            for fi in 0..first.len() {
+                let p = first[fi]
+                let ok_all = true
+                for mi in 1..matched_sets.len() {
+                    if !matched_sets[mi].contains(p) {
+                        ok_all = false
+                        break
+                    }
+                }
+                if ok_all {
+                    graph_allowed_paths.push(p.clone())
+                }
+            }
+        }
+        if acc.sites.len() > 0 || lg.stale_off {
+            graph_cliffs_json = gc_cliff_json(g.clone(), wid.clone(), acc, if lg.stale_off { lg.stale } else { 0 }, false)
+        }
     }
     let st = WalkState { exclude_sensitive: false }
     walk_tree(root, opts, mut st)
@@ -542,6 +649,9 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         if !e.is_dir && !ext_allowed(e.rel, opts) {
             continue
         }
+        if has_graph_filter && (e.is_dir || !graph_allowed_paths.contains(e.rel)) {
+            continue
+        }
         cand.push(i)
     }
     let sort_mode = opts.sort ?? "path"
@@ -553,10 +663,13 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     }
     let total_cand = cand.len()
     let timed = st.timed_out
-    let completed = !timed
+    let completed = !timed && !graph_incomplete
     let timed_out = timed
-    let total_opt: Option<u64> = if timed { .None } else { .Some(total_cand) }
+    let total_opt: Option<u64> = if completed { .Some(total_cand) } else { .None }
     let warnings = opts.config_warnings.clone()
+    for gi in 0..graph_warnings.len() {
+        warnings.push(graph_warnings[gi].clone())
+    }
     if timed {
         warnings.push("cap_reached:timeout".clone())
     }
@@ -717,8 +830,11 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         truncated: truncated,
         omitted: omitted,
         timed_out: timed_out,
+        stale: graph_stale,
         skipped: counts,
         warnings: sorted_warnings(warnings),
+        did_you_mean: graph_did,
+        cliffs: graph_cliffs_json,
     }
     if timed_out && shown == 0 {
         fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")
@@ -735,7 +851,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if shown > 0 {
         return 0
     }
-    if completed {
+    if completed || has_graph_filter {
         return 1
     }
     return 0
