@@ -1,0 +1,163 @@
+{
+  "experiment": "E1",
+  "queries": [
+    {
+      "query": "grep_loc",
+      "args": "grep validate_command --loc",
+      "styles": {
+        "textual": {
+          "exit_code": 0,
+          "bytes": 635,
+          "est_tokens": 159,
+          "lines": 20
+        },
+        "grammar": {
+          "exit_code": 0,
+          "bytes": 616,
+          "est_tokens": 154,
+          "lines": 20
+        },
+        "terminal": {
+          "exit_code": 0,
+          "bytes": 794,
+          "est_tokens": 199,
+          "lines": 20
+        }
+      }
+    },
+    {
+      "query": "grep_snippet",
+      "args": "grep validate_command --snippet --limit 10",
+      "styles": {
+        "textual": {
+          "exit_code": 0,
+          "bytes": 4591,
+          "est_tokens": 1148,
+          "lines": 82
+        },
+        "grammar": {
+          "exit_code": 0,
+          "bytes": 4513,
+          "est_tokens": 1129,
+          "lines": 82
+        },
+        "terminal": {
+          "exit_code": 0,
+          "bytes": 5028,
+          "est_tokens": 1257,
+          "lines": 82
+        }
+      }
+    },
+    {
+      "query": "grep_scope_kind",
+      "args": "grep dispatch --scope --kind --limit 10",
+      "styles": {
+        "textual": {
+          "exit_code": 0,
+          "bytes": 651,
+          "est_tokens": 163,
+          "lines": 12
+        },
+        "grammar": {
+          "exit_code": 0,
+          "bytes": 534,
+          "est_tokens": 134,
+          "lines": 12
+        },
+        "terminal": {
+          "exit_code": 0,
+          "bytes": 649,
+          "est_tokens": 163,
+          "lines": 12
+        }
+      }
+    },
+    {
+      "query": "glob_blood",
+      "args": "glob *.blood",
+      "styles": {
+        "textual": {
+          "exit_code": 0,
+          "bytes": 735,
+          "est_tokens": 184,
+          "lines": 37
+        },
+        "grammar": {
+          "exit_code": 0,
+          "bytes": 733,
+          "est_tokens": 184,
+          "lines": 37
+        },
+        "terminal": {
+          "exit_code": 0,
+          "bytes": 742,
+          "est_tokens": 186,
+          "lines": 37
+        }
+      }
+    },
+    {
+      "query": "read_exact",
+      "args": "read main.blood:1-40",
+      "styles": {
+        "textual": {
+          "exit_code": 0,
+          "bytes": 1532,
+          "est_tokens": 383,
+          "lines": 44
+        },
+        "grammar": {
+          "exit_code": 0,
+          "bytes": 1494,
+          "est_tokens": 374,
+          "lines": 44
+        },
+        "terminal": {
+          "exit_code": 0,
+          "bytes": 1539,
+          "est_tokens": 385,
+          "lines": 44
+        }
+      }
+    },
+    {
+      "query": "find_concept",
+      "args": "find session config root --limit 8",
+      "styles": {
+        "textual": {
+          "exit_code": 0,
+          "bytes": 553,
+          "est_tokens": 139,
+          "lines": 10
+        },
+        "grammar": {
+          "exit_code": 0,
+          "bytes": 515,
+          "est_tokens": 129,
+          "lines": 10
+        },
+        "terminal": {
+          "exit_code": 0,
+          "bytes": 560,
+          "est_tokens": 140,
+          "lines": 10
+        }
+      }
+    }
+  ],
+  "totals": {
+    "textual": {
+      "bytes": 8697,
+      "est_tokens": 2176
+    },
+    "grammar": {
+      "bytes": 8405,
+      "est_tokens": 2104
+    },
+    "terminal": {
+      "bytes": 9312,
+      "est_tokens": 2330
+    }
+  }
+}

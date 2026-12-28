@@ -1,0 +1,66 @@
+{
+  "spec_version": "1.0.2",
+  "created_at": "2026-12-28",
+  "binary": "./agent-search",
+  "binary_commit": "0a50502",
+  "blood_version": "0.0.25",
+  "model": {
+    "provider": "opencode",
+    "id": "vercel/deepseek/deepseek-v4.1-flash-1214",
+    "variant": "low"
+  },
+  "weights": {
+    "lambda_calls": 1000,
+    "lambda_time": 0.1,
+    "lambda_rework": 1000,
+    "lambda_retry": 1000
+  },
+  "bootstrap": {
+    "resamples": 10000,
+    "seed": 42,
+    "alpha": 0.05
+  },
+  "arms": {
+    "arm1_shell": "rg + find + sed/head",
+    "arm2_textual": "./agent-search --format text --render textual",
+    "arm2_grammar": "./agent-search --format text --render grammar",
+    "arm2_terminal": "./agent-search --format text --render terminal"
+  },
+  "tasks": [
+    {
+      "id": "T1",
+      "prompt": "Find where `dispatch_cli` is defined in this repo. Reply ONLY with `path:line` and its return type.",
+      "expected_path": "main.blood",
+      "expected_line": 152,
+      "expected_extra": "u8"
+    },
+    {
+      "id": "T2",
+      "prompt": "Find the default `--limit` value for `glob` in `finalize_options`. Reply ONLY with `path:line` and the integer.",
+      "expected_path": "cli.blood",
+      "expected_line": 930,
+      "expected_extra": "200"
+    },
+    {
+      "id": "T3",
+      "prompt": "Find the default `--budget` for `graph` in `finalize_options`. Reply ONLY with `path:line` and the integer.",
+      "expected_path": "cli.blood",
+      "expected_line": 962,
+      "expected_extra": "2000"
+    },
+    {
+      "id": "T4",
+      "prompt": "Find the function `config_conf_rank` and state what rank integer it returns for `\"type_hint\"`. Reply ONLY with `path:line` and the integer.",
+      "expected_path": "config.blood",
+      "expected_line": 200,
+      "expected_extra": "3"
+    },
+    {
+      "id": "T5",
+      "prompt": "Find the MCP protocolVersion string returned by `mcp_cmd.blood` on `initialize`. Reply ONLY with `path:line` and the version string.",
+      "expected_path": "mcp_cmd.blood",
+      "expected_line": 15,
+      "expected_extra": "2025-06-18"
+    }
+  ]
+}
