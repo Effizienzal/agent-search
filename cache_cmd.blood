@@ -1,0 +1,458 @@
+namespace agent_search
+
+pub const CACHE_ENTRY_MAGIC: str = "agent-search-cache-v1"
+pub const CACHE_MAX_BYTES: u64 = 268435456
+const CACHE_DAY_NS: u64 = 86400000000000
+const CACHE_MAX_AGE_DAYS_SAFE: u64 = 213503982
+
+pub fn cache_now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+/// Create a cache directory (and missing parents) with owner-only mode 0700.
+pub fn cache_ensure_private_dir(path: str) needs { std.sys.Fs } {
+    if path.is_empty() || path == "/" || path == "." {
+        return
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        return
+    }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => return }
+    if !parent.is_empty() && parent != path {
+        cache_ensure_private_dir(parent)
+    }
+    let _ = try { std.sys.Fs.create_dir_mode(path, 448)? } catch { _ => () }
+}
+
+fn cache_abs_child(dir: str, name: str) -> str {
+    let out = dir.clone()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(name)
+    out
+}
+
+fn cache_rel_path(cd: str, full: str) -> str {
+    if cd == "/" {
+        if full.len() > 1 {
+            return full[1..full.len()].clone()
+        }
+        return full.clone()
+    }
+    let prefix = cd.clone()
+    prefix.push("/")
+    if full.starts_with(prefix) && full.len() >= prefix.len() {
+        full[prefix.len()..full.len()].clone()
+    } else {
+        full.clone()
+    }
+}
+
+fn cache_read_prefix(path: str, cap: u64) -> str needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, .Read)?) } catch { _ => .None }
+    let fd = fd_opt ?? return ""
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let got_opt: Option<u64> = try { Option.Some(std.sys.Fs.read_some(fd, mut buf)?) } catch { _ => .None }
+    std.sys.Fs.close_quiet(move fd)
+    if got_opt is .None {
+        return ""
+    }
+    let view = buf.view_of()
+    let n = if view.len() > cap { cap } else { view.len() }
+    std.text.from_utf8_lossy(view[0..n]).clone()
+}
+
+pub fn cache_parse_last_used(prefix: str) -> Option<u64> {
+    if !prefix.starts_with(CACHE_ENTRY_MAGIC) {
+        return .None
+    }
+    let magic_len = CACHE_ENTRY_MAGIC.len()
+    if prefix.len() <= magic_len || prefix.byte(magic_len) != 0x0a {
+        return .None
+    }
+    let nl = prefix.find_from("\n", magic_len + 1) catch { std.NotFound { .. } => return .None }
+    let line = prefix[magic_len + 1..nl]
+    let key = "last_used_ns="
+    if !line.starts_with(key) {
+        return .None
+    }
+    let val = line[key.len()..line.len()]
+    try { .Some(std.text.parse_u64(val)?) } catch { _ => .None }
+}
+
+fn cache_file_last_used(path: str, st: std.sys.Stat) -> u64 needs { std.sys.Fs } {
+    let prefix = cache_read_prefix(path, 128)
+    if cache_parse_last_used(prefix) is .Some(ts) {
+        return ts
+    }
+    if st.modified.ns > 0 {
+        st.modified.ns.to_u64()
+    } else {
+        0
+    }
+}
+
+pub struct CacheEntry {
+    pub path: str = ""
+    pub rel: str = ""
+    pub bytes: u64 = 0
+    pub last_used_ns: u64 = 0
+}
+
+pub struct CacheScan {
+    pub entries: Vec<CacheEntry> = Vec.new<CacheEntry>()
+    pub total_bytes: u64 = 0
+    pub oldest_ns: Option<u64> = .None
+}
+
+fn cache_walk(cd: str, dir: str, mut out: Vec<CacheEntry>) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    if listed is .None {
+        return
+    }
+    let entries = listed ?? return
+    for i in 0..entries.len() {
+        let de = entries[i]
+        let child = cache_abs_child(dir, de.name)
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(child)?) } catch { _ => .None }
+        if st_opt is .Some(st) {
+            if st.kind is .Dir {
+                cache_walk(cd, child, mut out)
+            } else if st.kind is .File {
+                out.push(CacheEntry {
+                    path: child.clone(),
+                    rel: cache_rel_path(cd, child),
+                    bytes: st.len,
+                    last_used_ns: cache_file_last_used(child, st),
+                })
+            }
+        }
+    }
+}
+
+pub fn cache_scan(cd: str) -> CacheScan needs { std.sys.Fs } {
+    let scan = CacheScan {}
+    if cd.is_empty() {
+        return scan
+    }
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(cd)?) } catch { _ => .None }
+    if st_opt is .None {
+        return scan
+    }
+    let st = st_opt ?? return scan
+    if !(st.kind is .Dir) {
+        return scan
+    }
+    let found = Vec.new<CacheEntry>()
+    cache_walk(cd, cd, mut found)
+    found.sort_by { (a, b) -> Ordering => std.text.cmp(a.path, b.path) }
+    let total: u64 = 0
+    let oldest: Option<u64> = .None
+    let have_oldest = false
+    for i in 0..found.len() {
+        let e = found[i]
+        total = total + e.bytes
+        if !have_oldest || e.last_used_ns < (oldest ?? 0) {
+            oldest = .Some(e.last_used_ns)
+            have_oldest = true
+        }
+    }
+    CacheScan { entries: found, total_bytes: total, oldest_ns: oldest }
+}
+
+fn cache_cmp_lru(a: CacheEntry, b: CacheEntry) -> Ordering {
+    if a.last_used_ns < b.last_used_ns {
+        return .Less
+    }
+    if a.last_used_ns > b.last_used_ns {
+        return .Greater
+    }
+    std.text.cmp(a.path, b.path)
+}
+
+fn cache_try_remove(path: str) -> bool needs { std.sys.Fs } {
+    let ok = true
+    try { std.sys.Fs.remove(path)? } catch { _ => ok = false }
+    ok
+}
+
+/// Enforce the 256 MiB budget by evicting least-recently-used entries.
+pub fn cache_enforce_cap(cd: str) needs { std.sys.Fs } {
+    if cd.is_empty() {
+        return
+    }
+    let scan = cache_scan(cd)
+    if scan.total_bytes <= CACHE_MAX_BYTES {
+        return
+    }
+    let ordered = scan.entries.clone()
+    ordered.sort_by { (a, b) -> Ordering => cache_cmp_lru(a, b) }
+    let total = scan.total_bytes
+    for i in 0..ordered.len() {
+        if total <= CACHE_MAX_BYTES {
+            break
+        }
+        let e = ordered[i]
+        if cache_try_remove(e.path) {
+            if total >= e.bytes {
+                total = total - e.bytes
+            } else {
+                total = 0
+            }
+        }
+    }
+}
+
+fn cache_status_json(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -> str {
+    let out = "{\"v\":1,\"type\":\"cache_status\",\"path\":"
+    out.push(json_str(path))
+    out.push(",\"bytes\":${bytes},\"entries\":${entries},\"oldest_ns\":")
+    if oldest is .Some(v) {
+        out.push("$v")
+    } else {
+        out.push("null")
+    }
+    out.push("}")
+    out
+}
+
+fn cache_status_tsv(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -> str {
+    let out = ctl_escape(path)
+    out.push("\t${bytes}\t${entries}\t")
+    if oldest is .Some(v) {
+        out.push("$v")
+    } else {
+        out.push("-")
+    }
+    out
+}
+
+fn cache_status_text(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -> str {
+    let out = ctl_escape(path)
+    out.push(" bytes=${bytes} entries=${entries} oldest_ns=")
+    if oldest is .Some(v) {
+        out.push("$v")
+    } else {
+        out.push("-")
+    }
+    out
+}
+
+fn cache_prune_json(path: str, freed: u64) -> str {
+    let out = "{\"v\":1,\"type\":\"cache_prune_entry\",\"path\":"
+    out.push(json_str(path))
+    out.push(",\"removed\":true,\"freed_bytes\":${freed}}")
+    out
+}
+
+fn cache_prune_tsv(path: str, freed: u64) -> str {
+    let out = ctl_escape(path)
+    out.push("\ttrue\t${freed}")
+    out
+}
+
+fn cache_prune_text(path: str, freed: u64) -> str {
+    let out = ctl_escape(path)
+    out.push(" removed=true freed_bytes=${freed}")
+    out
+}
+
+fn cache_clear_json(removed: u64, freed: u64) -> str {
+    "{\"v\":1,\"type\":\"cache_clear\",\"removed\":${removed},\"freed_bytes\":${freed}}"
+}
+
+fn cache_clear_tsv(removed: u64, freed: u64) -> str {
+    "${removed}\t${freed}"
+}
+
+fn cache_clear_text(removed: u64, freed: u64) -> str {
+    "removed=${removed} freed_bytes=${freed}"
+}
+
+fn cache_write_stdout(s: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail map_io(e) }
+}
+
+fn cache_write_stderr(s: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { e => fail map_io(e) }
+}
+
+fn cache_emit(
+    o: Options,
+    meta: OutputMeta,
+    json_lines: Vec<str>,
+    tsv_lines: Vec<str>,
+    text_lines: Vec<str>,
+) needs { std.sys.Stdio } fails { Error } {
+    let fmt = o.format ?? "tsv"
+    let style = o.render
+    if fmt == "jsonl" {
+        let out = ""
+        for i in 0..json_lines.len() {
+            out.push(json_lines[i])
+            out.push("\n")
+        }
+        out.push(meta_record_jsonl(meta))
+        out.push("\n")
+        cache_write_stdout(out)?
+    } else if fmt == "tsv" {
+        let out = ""
+        for i in 0..tsv_lines.len() {
+            out.push(tsv_lines[i])
+            out.push("\n")
+        }
+        if out.len() > 0 {
+            cache_write_stdout(out)?
+        }
+        let err = "# meta: "
+        err.push(meta_json(meta))
+        err.push("\n")
+        cache_write_stderr(err)?
+    } else {
+        let out = ""
+        for i in 0..text_lines.len() {
+            out.push(text_lines[i])
+            out.push("\n")
+        }
+        out.push(footer_text(meta, style))
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(meta) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        cache_write_stdout(out)?
+    }
+}
+
+fn cache_emit_stats(o: Options, start_ns: u64) needs { std.sys.Stdio } fails { Error } {
+    if o.stats {
+        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000
+        let line = "# stats: {\"elapsed_ms\":$elapsed_ms,\"cache_hit\":false,\"snapshot_id\":0}\n"
+        cache_write_stderr(line)?
+    }
+}
+
+pub fn run_cache(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let started = std.perf.now_ns()
+    let cd = resolve_cache_dir(o, root)?
+    if o.args.len() == 0 {
+        fail err_hint("INVALID_ARGS", "cache requires a subcommand", "use cache status, prune, or clear")
+    }
+    if o.args.len() > 1 {
+        fail err_hint("INVALID_ARGS", "Unexpected argument for cache: ${o.args[1]}", "use cache status, prune, or clear")
+    }
+    let sub = o.args[0]
+    let json_lines = Vec.new<str>()
+    let tsv_lines = Vec.new<str>()
+    let text_lines = Vec.new<str>()
+    let warnings = sort_dedup_warnings(o.config_warnings.clone())
+
+    if sub == "status" {
+        let scan = cache_scan(cd)
+        json_lines.push(cache_status_json(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns))
+        tsv_lines.push(cache_status_tsv(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns))
+        text_lines.push(cache_status_text(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns))
+        let meta = OutputMeta {
+            command: "cache".clone(),
+            mode: "cache".clone(),
+            completed: true,
+            total: .Some(1),
+            shown: 1,
+            files_scanned: 0,
+            truncated: false,
+            omitted: 0,
+            timed_out: false,
+            stale: 0,
+            skipped: SkipCounts {},
+            warnings: warnings,
+        }
+        cache_emit(o, meta, json_lines, tsv_lines, text_lines)?
+        cache_emit_stats(o, started)?
+        return 0
+    }
+
+    if sub == "prune" {
+        let max_days = o.max_age_days ?? 30
+        let scan = cache_scan(cd)
+        let now = cache_now_ns()
+        let cutoff: u64 = if max_days > CACHE_MAX_AGE_DAYS_SAFE {
+            0
+        } else {
+            let age_ns = max_days * CACHE_DAY_NS
+            if age_ns > now { 0 } else { now - age_ns }
+        }
+        let removed_count: u64 = 0
+        let freed_total: u64 = 0
+        for i in 0..scan.entries.len() {
+            let e = scan.entries[i]
+            if e.last_used_ns < cutoff {
+                if cache_try_remove(e.path) {
+                    removed_count = removed_count + 1
+                    freed_total = freed_total + e.bytes
+                    json_lines.push(cache_prune_json(e.path.clone(), e.bytes))
+                    tsv_lines.push(cache_prune_tsv(e.path.clone(), e.bytes))
+                    text_lines.push(cache_prune_text(e.path.clone(), e.bytes))
+                }
+            }
+        }
+        let meta = OutputMeta {
+            command: "cache".clone(),
+            mode: "cache".clone(),
+            completed: true,
+            total: .Some(removed_count),
+            shown: removed_count,
+            files_scanned: 0,
+            truncated: false,
+            omitted: 0,
+            timed_out: false,
+            stale: 0,
+            skipped: SkipCounts {},
+            warnings: warnings,
+        }
+        cache_emit(o, meta, json_lines, tsv_lines, text_lines)?
+        cache_emit_stats(o, started)?
+        if removed_count == 0 {
+            return 1
+        }
+        return 0
+    }
+
+    if sub == "clear" {
+        let scan = cache_scan(cd)
+        let removed_count: u64 = 0
+        let freed_total: u64 = 0
+        for i in 0..scan.entries.len() {
+            let e = scan.entries[i]
+            if cache_try_remove(e.path) {
+                removed_count = removed_count + 1
+                freed_total = freed_total + e.bytes
+            }
+        }
+        json_lines.push(cache_clear_json(removed_count, freed_total))
+        tsv_lines.push(cache_clear_tsv(removed_count, freed_total))
+        text_lines.push(cache_clear_text(removed_count, freed_total))
+        let meta = OutputMeta {
+            command: "cache".clone(),
+            mode: "cache".clone(),
+            completed: true,
+            total: .Some(1),
+            shown: 1,
+            files_scanned: 0,
+            truncated: false,
+            omitted: 0,
+            timed_out: false,
+            stale: 0,
+            skipped: SkipCounts {},
+            warnings: warnings,
+        }
+        cache_emit(o, meta, json_lines, tsv_lines, text_lines)?
+        cache_emit_stats(o, started)?
+        return 0
+    }
+
+    fail err_hint("INVALID_ARGS", "Unsupported cache subcommand: $sub", "use cache status, prune, or clear")
+}
