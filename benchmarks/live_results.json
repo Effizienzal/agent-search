@@ -1,0 +1,23 @@
+{
+  "model": "opencode / vercel/deepseek/deepseek-v4.1-flash-1214 (variant: low)",
+  "date": "2026-12-28",
+  "tasks": ["T1", "T2", "T3", "T4", "T5"],
+  "pass_rate": {
+    "arm1_shell": 1.0,
+    "e1_textual": 1.0,
+    "e1_grammar": 1.0,
+    "e1_terminal": 1.0
+  },
+  "calls_by_arm": {
+    "arm1_shell": { "T1": [2], "T2": [10], "T3": [5], "T4": [2], "T5": [2] },
+    "e1_textual": { "T1": [2], "T2": [7], "T3": [6], "T4": [2], "T5": [6] },
+    "e1_grammar": { "T1": [2], "T2": [6], "T3": [11], "T4": [2], "T5": [4] },
+    "e1_terminal": { "T1": [2], "T2": [5], "T3": [5], "T4": [2], "T5": [6] }
+  },
+  "total_calls": {
+    "arm1_shell": 21,
+    "e1_textual": 23,
+    "e1_grammar": 25,
+    "e1_terminal": 20
+  }
+}

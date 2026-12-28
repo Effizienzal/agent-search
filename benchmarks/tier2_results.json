@@ -1,0 +1,95 @@
+{
+  "tier": 2,
+  "mode": "warm",
+  "runs": 30,
+  "results": [
+    {
+      "name": "rg_grep",
+      "cmd": "rg -n validate_command .",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 5.76,
+      "min_ms": 5.44,
+      "p95_ms": 7.37,
+      "peak_rss_mib": 5.03,
+      "stdout_bytes": 1122
+    },
+    {
+      "name": "ags_grep_loc",
+      "cmd": "./agent-search grep validate_command --format text",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 8.56,
+      "min_ms": 8.18,
+      "p95_ms": 8.91,
+      "peak_rss_mib": 4.55,
+      "stdout_bytes": 537
+    },
+    {
+      "name": "ags_grep_jsonl",
+      "cmd": "./agent-search grep validate_command --format jsonl",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 8.51,
+      "min_ms": 8.25,
+      "p95_ms": 9.1,
+      "peak_rss_mib": 4.56,
+      "stdout_bytes": 4956
+    },
+    {
+      "name": "find_glob",
+      "cmd": "find . -maxdepth 2 -name *.blood",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 2.88,
+      "min_ms": 2.64,
+      "p95_ms": 3.13,
+      "peak_rss_mib": 1.12,
+      "stdout_bytes": 645
+    },
+    {
+      "name": "ags_glob",
+      "cmd": "./agent-search glob *.blood --format text",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 3.35,
+      "min_ms": 3.13,
+      "p95_ms": 3.5,
+      "peak_rss_mib": 3.31,
+      "stdout_bytes": 735
+    },
+    {
+      "name": "sed_read",
+      "cmd": "sed -n 1,60p main.blood",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 2.68,
+      "min_ms": 2.51,
+      "p95_ms": 2.82,
+      "peak_rss_mib": 1.09,
+      "stdout_bytes": 1722
+    },
+    {
+      "name": "ags_read_exact",
+      "cmd": "./agent-search read main.blood:1-60 --format text",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 3.8,
+      "min_ms": 3.56,
+      "p95_ms": 4.66,
+      "peak_rss_mib": 3.44,
+      "stdout_bytes": 2209
+    },
+    {
+      "name": "ags_find_concept",
+      "cmd": "./agent-search find dispatch cli --format text",
+      "runs": 30,
+      "exit_code": 0,
+      "median_ms": 35.27,
+      "min_ms": 34.41,
+      "p95_ms": 36.09,
+      "peak_rss_mib": 14.84,
+      "stdout_bytes": 669
+    }
+  ]
+}
