@@ -1,0 +1,25 @@
+{
+  "model": "opencode / vercel/deepseek/deepseek-v4.1-flash-1214 (variant: low)",
+  "date": "2026-12-28",
+  "suite": "hard_multihop_H1_H5",
+  "note": "Zero-shot (no CLI cheat sheet provided to agent-search arms)",
+  "tasks": ["H1", "H2", "H3", "H4", "H5"],
+  "pass_rate": {
+    "arm1_shell": 1.0,
+    "e1_textual": 0.8,
+    "e1_grammar": 1.0,
+    "e1_terminal": 1.0
+  },
+  "calls_by_arm": {
+    "arm1_shell": { "H1": [7], "H2": [9], "H3": [4], "H4": [5], "H5": [7] },
+    "e1_textual": { "H1": [7], "H2": [9], "H3": [4], "H4": [7], "H5": [10] },
+    "e1_grammar": { "H1": [7], "H2": [9], "H3": [4], "H4": [18], "H5": [6] },
+    "e1_terminal": { "H1": [7], "H2": [20], "H3": [4], "H4": [12], "H5": [7] }
+  },
+  "total_calls": {
+    "arm1_shell": 32,
+    "e1_textual": 37,
+    "e1_grammar": 44,
+    "e1_terminal": 50
+  }
+}
