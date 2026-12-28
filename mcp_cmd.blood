@@ -473,7 +473,7 @@ pub struct InvokeOutcome {
     pub stderr: str = ""
 }
 
-fn invoke_cli(args: Vec<str>) -> InvokeOutcome needs { std.sys.Fs, std.sys.Env } {
+fn invoke_cli(args: Vec<str>) -> InvokeOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let res = InvokeOutcome {}
     provide { std.sys.Stdio.Capture } {
         let rc = dispatch_cli(args)
@@ -608,7 +608,7 @@ fn parse_tool_outcome(command: str, outcome: InvokeOutcome) -> str {
     success_tool_result(command, outcome.rc, results_json, meta_line, cliffs)
 }
 
-fn call_tool(params: std.json.Cursor, default_root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+fn call_tool(params: std.json.Cursor, default_root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let name_opt = try { params.opt_field("name")? } catch { _ => .None }
     if name_opt is .None {
         return rpc_error_response_param("missing tool name")
@@ -729,7 +729,7 @@ fn initialize_result(params_cursor: Option<std.json.Cursor>) -> str {
     out
 }
 
-fn handle_line(line: str, default_root: Option<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+fn handle_line(line: str, default_root: Option<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return
@@ -817,7 +817,7 @@ fn handle_line(line: str, default_root: Option<str>) needs { std.sys.Fs, std.sys
     emit_frame(rpc_error(id_raw, -32601, "Method not found: $method"))
 }
 
-fn process_chunk(pending: std.bytes.Bytes, chunk: std.bytes.Bytes, default_root: Option<str>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+fn process_chunk(pending: std.bytes.Bytes, chunk: std.bytes.Bytes, default_root: Option<str>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let all = std.bytes.Bytes.new()
     all.push_bytes(pending.view_of())
     all.push_bytes(chunk.view_of())
@@ -842,7 +842,7 @@ fn process_chunk(pending: std.bytes.Bytes, chunk: std.bytes.Bytes, default_root:
     rest
 }
 
-pub fn run_mcp(default_root: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn run_mcp(default_root: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let pending = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let total: u64 = 0

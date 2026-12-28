@@ -64,6 +64,8 @@ fn default_limit_for(command: str) -> Option<u64> {
         .Some(200)
     } else if command == "read" {
         .Some(0)
+    } else if command == "find" {
+        .Some(100)
     } else {
         .None
     }
