@@ -1,0 +1,199 @@
+namespace agent_search
+
+fn mcp_cap_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn mcp_cap_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn mcp_cap_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+fn mcp_join(base: str, rel: str) -> str {
+    let out = base.clone()
+    out.push("/")
+    out.push(rel)
+    out
+}
+
+fn setup_mcp_repo(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(mcp_join(root, "src"))?
+    std.sys.Fs.write(mcp_join(root, "src/a.ts"), std.bytes.of_str("line one\nTODO fix\nline three\n"))?
+    std.sys.Fs.write(mcp_join(root, "src/b.ts"), std.bytes.of_str("alpha\n"))?
+    std.sys.Fs.write(mcp_join(root, ".env"), std.bytes.of_str("SECRET=1\n"))?
+}
+
+fn setup_allowed_home(root: str) -> str needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let home = mcp_join(root, "home")
+    let cfg_dir = mcp_join(home, ".config/agent-search")
+    std.sys.Fs.make_dir_all(cfg_dir)?
+    let cfg = "allowed_roots = [\""
+    cfg.push(root.clone())
+    cfg.push("\"]\n")
+    std.sys.Fs.write(mcp_join(home, ".config/agent-search/config.toml"), std.bytes.of_str(cfg))?
+    std.sys.Env.Test.set("HOME", home.clone())
+    home
+}
+
+fn feed_rpc(lines: Vec<str>) needs { std.sys.Stdio.CaptureControl } {
+    let text = ""
+    for i in 0..lines.len() {
+        text.push(lines[i].clone())
+        text.push("\n")
+    }
+    std.sys.Stdio.Capture.feed_text(text)
+}
+
+fn rpc_lines(out: str) -> Vec<str> {
+    let lines = out.split("\n")
+    let emitted = Vec.new<str>()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if !l.is_empty() {
+            emitted.push(l.clone())
+        }
+    }
+    emitted
+}
+
+test "mcp lifecycle tools list and notifications" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp")?
+        defer t.close_quiet()
+        let root = t.path().clone()
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            setup_mcp_repo(root)?
+            std.sys.Env.Test.set("HOME", mcp_join(root, "nohome"))
+            mcp_cap_clear()
+            let reqs = Vec.new<str>()
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")
+            feed_rpc(reqs)
+            let rc = run_mcp(.Some(root.clone()))
+            assert rc == 0
+            let emitted = rpc_lines(mcp_cap_out()?)
+            assert emitted.len() == 3
+            assert emitted[0].contains("\"id\":1")
+            assert emitted[0].contains("\"protocolVersion\":\"2024-11-05\"")
+            assert emitted[0].contains("\"serverInfo\"")
+            assert emitted[0].contains("hints, not security guarantees")
+            assert emitted[1].contains("\"id\":2")
+            assert emitted[1].contains("\"name\":\"grep\"")
+            assert emitted[1].contains("\"name\":\"glob\"")
+            assert emitted[1].contains("\"name\":\"read\"")
+            assert emitted[1].contains("\"name\":\"find\"")
+            assert emitted[1].contains("\"name\":\"graph\"")
+            assert emitted[1].contains("\"readOnlyHint\":true")
+            assert emitted[1].contains("\"openWorldHint\":false")
+            assert emitted[1].contains("\"idempotentHint\":true")
+            assert emitted[1].contains("\"outputSchema\"")
+            assert emitted[2].contains("\"id\":3")
+            assert emitted[2].contains("\"result\":{}")
+            assert mcp_cap_err()? == ""
+        }
+    }
+}
+
+test "mcp glob and read structured outputs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp")?
+        defer t.close_quiet()
+        let root = t.path().clone()
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            setup_mcp_repo(root)?
+            let _ = setup_allowed_home(root)?
+            mcp_cap_clear()
+            let reqs = Vec.new<str>()
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"g1\",\"method\":\"tools/call\",\"params\":{\"name\":\"glob\",\"arguments\":{\"pattern\":\"**/*.ts\",\"root\":\"$root\"}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"src/a.ts\",\"range\":\"2-2\",\"root\":\"$root\"}}}")
+            feed_rpc(reqs)
+            let rc = run_mcp(.None)
+            assert rc == 0
+            let emitted = rpc_lines(mcp_cap_out()?)
+            assert emitted.len() == 2
+            assert emitted[0].contains("\"id\":\"g1\"")
+            assert emitted[0].contains("\"structuredContent\":{\"v\":1,\"command\":\"glob\"")
+            assert emitted[0].contains("\"exit_code\":0")
+            assert emitted[0].contains("src/a.ts")
+            assert emitted[0].contains("src/b.ts")
+            assert emitted[0].contains("\"meta\":{")
+            assert emitted[0].contains("\"warnings\":")
+            assert emitted[0].contains("\"skipped_counts\":")
+            assert emitted[0].contains("\"cliffs\":null")
+            assert emitted[0].contains("\"isError\":false")
+            assert emitted[0].contains("\"type\":\"text\"")
+            assert emitted[1].contains("\"id\":\"r1\"")
+            assert emitted[1].contains("\"structuredContent\":{\"v\":1,\"command\":\"read\"")
+            assert emitted[1].contains("TODO fix")
+            assert emitted[1].contains("\"untrusted_repo_content\":true")
+            assert mcp_cap_err()? == ""
+        }
+    }
+}
+
+test "mcp structured errors and malformed frames" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcp")?
+        defer t.close_quiet()
+        let root = t.path().clone()
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            setup_mcp_repo(root)?
+            let _ = setup_allowed_home(root)?
+            mcp_cap_clear()
+            let reqs = Vec.new<str>()
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"src/missing.ts\",\"root\":\"$root\"}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"grep\",\"arguments\":{\"pattern\":\"x\",\"root\":\"$root\"}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}")
+            reqs.push("{not json")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"unknown/method\"}")
+            feed_rpc(reqs)
+            let rc = run_mcp(.Some(root.clone()))
+            assert rc == 0
+            let emitted = rpc_lines(mcp_cap_out()?)
+            assert emitted.len() == 5
+            assert emitted[0].contains("\"isError\":true")
+            assert emitted[0].contains("\\\"code\\\":\\\"PATH_NOT_FOUND\\\"")
+            assert emitted[0].contains("\"structuredContent\":{\"code\":\"PATH_NOT_FOUND\"")
+            assert emitted[0].contains("\"exit_code\":2")
+            assert emitted[0].contains("\\\"type\\\":\\\"error\\\"")
+            assert emitted[1].contains("\"isError\":true")
+            assert emitted[1].contains("\"code\":\"INVALID_ARGS\"")
+            assert emitted[1].contains("\"exit_code\":2")
+            assert emitted[2].contains("\"error\":{\"code\":-32602")
+            assert emitted[3].contains("\"error\":{\"code\":-32700")
+            assert emitted[4].contains("\"error\":{\"code\":-32601")
+            assert mcp_cap_err()? == ""
+        }
+    }
+}
+
+test "mcp works under empty env and keeps stdout pure" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+            mcp_cap_clear()
+            let reqs = Vec.new<str>()
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"glob\",\"arguments\":{\"pattern\":\"*.md\",\"metadata\":true}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"README.md\"}}}")
+            feed_rpc(reqs)
+            let rc = run_mcp(.None)
+            assert rc == 0
+            let emitted = rpc_lines(mcp_cap_out()?)
+            assert emitted.len() == 2
+            for i in 0..emitted.len() {
+                assert emitted[i].starts_with("{\"jsonrpc\":\"2.0\"")
+                assert emitted[i].ends_with("}")
+            }
+            assert emitted[0].contains("\"exit_code\":0")
+            assert emitted[0].contains("README.md")
+            assert emitted[0].contains("\"bytes\":")
+            assert emitted[1].contains("# agent-search")
+            assert mcp_cap_err()? == ""
+        }
+    }
+}
