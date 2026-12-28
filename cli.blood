@@ -22,7 +22,7 @@ pub struct Options {
 
     pub root: Option<str> = .None
     pub format: Option<str> = .None
-    pub render: str = "textual"
+    pub render: str = "grammar"
     pub render_set: bool = false
     /// 0 = unset, 1 = location, 2 = snippet, 3 = full
     pub level_bits: u8 = 0
@@ -456,8 +456,8 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
         } else if name == "--render" {
             let v = need_value(args, i, inline, name)?
             consumed_next = inline is .None
-            if v != "textual" && v != "grammar" && v != "terminal" {
-                fail err_hint("INVALID_ARGS", "Invalid --render: $v", "use textual, grammar, or terminal")
+            if v != "grammar" {
+                fail err_hint("INVALID_ARGS", "Invalid --render: $v", "only grammar is supported")
             }
             o.render = v
             o.render_set = true
@@ -921,8 +921,8 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
     if o.format is .Some(f) {
         fmt = "$f"
     }
-    if o.render != "textual" && fmt != "text" {
-        fail err_hint("INVALID_ARGS", "Non-default --render requires --format text", "remove --render or use --format text")
+    if o.render_set && fmt != "text" {
+        fail err_hint("INVALID_ARGS", "--render requires --format text", "remove --render or use --format text")
     }
     o.format = .Some(fmt.clone())
     if o.command == "glob" {
@@ -970,5 +970,5 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
 }
 
 pub fn help_text() -> str {
-    "agent-search 1.0.2 — fast native retrieval CLI for coding agents\n\nUsage:\n  agent-search <command> [options] [-- operands]\n\nCommands:\n  grep PATTERN [PATH...]  Fast exact/regex text search with ignore defaults\n  glob [patterns...]      Linear-time file discovery by path pattern\n  read PATH[:RANGE|#SYM]  Exact, context-aware, and batched source retrieval\n  find [WORDS...]         Adaptive discovery controller (intent + predicates)\n  cache status|prune|clear  Inspect, prune, or clear local content-hash cache\n  graph SUBCMD [ARGS...]  Structural CodeGraph navigation (index/query)\n  mcp                     Optional stdio MCP wrapper over core commands\n\nUniversal flags:\n  --root PATH  --format text|tsv|jsonl  --render textual|grammar|terminal\n  --level location|snippet|full  --loc --snippet --hit --full  --metadata\n  --limit N  --budget TOKENS  --sort path|mtime|size|none  --snippet-lines N\n  --hidden  --no-ignore  --follow  --allow-escape\n  --cache auto|read-only|off  --cache-dir PATH  --stats  --no-hints\n  --quiet  --verbose  --timeout-ms N  --ast-budget-nodes N  --no-graph\n\nGrep flags:\n  -F/--fixed  -E/--regex  -S/--smart-case  -i/--ignore-case  -w/--word\n  --allow-empty-pattern  --scope  --kind  --filter-kind KINDS  --counts\n  --path GLOB  --exclude GLOB  --type LANG  --ext EXT  --encoding MODE\n  --max-line-len N  --per-file N\n  Graph (II.6): --symbol-only  --exact-symbol NAME  --callers NAME  --callees NAME\n\nGlob flags:\n  --depth N|MIN..MAX|MIN..|..MAX  --tree-summary  --exhaustive\n  --exclude PATTERN  --type LANG  --ext EXT\n  Graph (II.6): --has-symbol NAME  --imports FILE  --imported-by FILE  --orphans\n\nRead flags:\n  --around N  --complete-unit  --raw  --stdin  --expect-hash HASH\n  --delta-from TOKEN  --force  --max-file-bytes N  --max-bytes N\n  --max-lines N  --max-line-chars N  --max-total-bytes N\n  Graph (II.6): --symbol NAME  --signature-only  --with-callers  --with-callees\n\nFind flags:\n  --name GLOB  --path GLOB  --exclude GLOB  --type LANG  --ext EXT\n  --size MIN..MAX  --depth MIN..MAX  --empty  --nonempty  --changed\n  --changed-base REF  --modified-since TIME  --mtime  --content PAT\n  --regex  --same-line\n  Graph (II.6): --has-symbol NAME  --impact-of TARGET  --reachable-from TARGET\n\nCache flags:\n  cache status | cache prune [--max-age-days N] | cache clear\n\nGraph subcommands:\n  status  index [--incremental|--full] [--inferred|--no-inferred]\n  rebuild [--inferred|--no-inferred]  symbol NAME  callers NAME  callees NAME\n  impact TARGET  imports FILE  importers FILE  hierarchy TYPE  path FROM TO\n  Flags: --graph-sync auto|strict|off  --min-confidence ast|type_hint|heuristic|inferred\n  --depth N  --direction up|down|both  --max-nodes N  --include-tests\n  --all-matches  --rank ppr --seed SYM[,SYM...]\n"
+    "agent-search 1.0.2 — fast native retrieval CLI for coding agents\n\nUsage:\n  agent-search <command> [options] [-- operands]\n\nCommands:\n  grep PATTERN [PATH...]  Fast exact/regex text search with ignore defaults\n  glob [patterns...]      Linear-time file discovery by path pattern\n  read PATH[:RANGE|#SYM]  Exact, context-aware, and batched source retrieval\n  find [WORDS...]         Adaptive discovery controller (intent + predicates)\n  cache status|prune|clear  Inspect, prune, or clear local content-hash cache\n  graph SUBCMD [ARGS...]  Structural CodeGraph navigation (index/query)\n  mcp                     Optional stdio MCP wrapper over core commands\n\nUniversal flags:\n  --root PATH  --format text|tsv|jsonl  --render grammar\n  --level location|snippet|full  --loc --snippet --hit --full  --metadata\n  --limit N  --budget TOKENS  --sort path|mtime|size|none  --snippet-lines N\n  --hidden  --no-ignore  --follow  --allow-escape\n  --cache auto|read-only|off  --cache-dir PATH  --stats  --no-hints\n  --quiet  --verbose  --timeout-ms N  --ast-budget-nodes N  --no-graph\n\nGrep flags:\n  -F/--fixed  -E/--regex  -S/--smart-case  -i/--ignore-case  -w/--word\n  --allow-empty-pattern  --scope  --kind  --filter-kind KINDS  --counts\n  --path GLOB  --exclude GLOB  --type LANG  --ext EXT  --encoding MODE\n  --max-line-len N  --per-file N\n  Graph (II.6): --symbol-only  --exact-symbol NAME  --callers NAME  --callees NAME\n\nGlob flags:\n  --depth N|MIN..MAX|MIN..|..MAX  --tree-summary  --exhaustive\n  --exclude PATTERN  --type LANG  --ext EXT\n  Graph (II.6): --has-symbol NAME  --imports FILE  --imported-by FILE  --orphans\n\nRead flags:\n  --around N  --complete-unit  --raw  --stdin  --expect-hash HASH\n  --delta-from TOKEN  --force  --max-file-bytes N  --max-bytes N\n  --max-lines N  --max-line-chars N  --max-total-bytes N\n  Graph (II.6): --symbol NAME  --signature-only  --with-callers  --with-callees\n\nFind flags:\n  --name GLOB  --path GLOB  --exclude GLOB  --type LANG  --ext EXT\n  --size MIN..MAX  --depth MIN..MAX  --empty  --nonempty  --changed\n  --changed-base REF  --modified-since TIME  --mtime  --content PAT\n  --regex  --same-line\n  Graph (II.6): --has-symbol NAME  --impact-of TARGET  --reachable-from TARGET\n\nCache flags:\n  cache status | cache prune [--max-age-days N] | cache clear\n\nGraph subcommands:\n  status  index [--incremental|--full] [--inferred|--no-inferred]\n  rebuild [--inferred|--no-inferred]  symbol NAME  callers NAME  callees NAME\n  impact TARGET  imports FILE  importers FILE  hierarchy TYPE  path FROM TO\n  Flags: --graph-sync auto|strict|off  --min-confidence ast|type_hint|heuristic|inferred\n  --depth N  --direction up|down|both  --max-nodes N  --include-tests\n  --all-matches  --rank ppr --seed SYM[,SYM...]\n"
 }

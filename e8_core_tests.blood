@@ -234,7 +234,7 @@ test "e8 eol crlf mixed eof newline and raw fidelity" {
         assert out4.contains("== src/crlf.txt 1-2 ==")
         assert out4.contains("1:a\r")
         assert out4.contains("2:b\r")
-        assert out4.contains("completed:true total:1 shown:1 truncated:false")
+        assert out4.contains("#done c:true t:1 tr:false s:1 sk:")
 
         e8_clear()
         let rc5 = e8_run(["read", "src/crlf.txt", "--raw", "--max-line-chars", "1", "--root", "/repo", "--format", "jsonl", "--cache", "off"])
@@ -826,7 +826,7 @@ test "e8 control chars bidi escaping and unforgeable delimiters" {
         assert !out2.contains(bidi)
         assert out2.contains("src/bad\\x1b[31m.ts")
         assert out2.contains("src/bidi\\u202ename.ts")
-        assert out2.contains("warnings:[control_chars]")
+        assert out2.contains("w:[control_chars]")
 
         e8_clear()
         let rc3 = e8_run(["glob", "**/*.ts", "--root", "/ctl", "--format", "tsv"])
@@ -847,7 +847,7 @@ test "e8 control chars bidi escaping and unforgeable delimiters" {
         assert !out4.contains(bidi)
         assert out4.contains("src/bad\\x1b[31m.ts")
         assert out4.contains("src/bidi\\u202ename.ts")
-        assert out4.contains("warnings:[control_chars]")
+        assert out4.contains("w:[control_chars]")
 
         e8_clear()
         let rc5 = e8_run(["find", "--name", "*.ts", "--root", "/ctl", "--format", "text"])
@@ -857,7 +857,7 @@ test "e8 control chars bidi escaping and unforgeable delimiters" {
         assert !out5.contains(bidi)
         assert out5.contains("src/bad\\x1b[31m.ts")
         assert out5.contains("src/bidi\\u202ename.ts")
-        assert out5.contains("warnings:[control_chars]")
+        assert out5.contains("w:[control_chars]")
 
         e8_clear()
         let rc6 = e8_run(["find", "--name", "*.ts", "--root", "/ctl", "--format", "tsv"])
@@ -889,7 +889,7 @@ test "e8 control chars bidi escaping and unforgeable delimiters" {
         let out9 = e8_out()?
         assert out9.contains("needle ")
         assert out9.contains(esc)
-        assert out9.contains("warnings:[control_chars]")
+        assert out9.contains("w:[control_chars]")
 
         // H7: unforgeable delimiters with BLAKE3 id and marker escaping.
         std.sys.Fs.make_dir_all("/forge/src")?
@@ -925,9 +925,9 @@ test "e8 control chars bidi escaping and unforgeable delimiters" {
         assert out11.contains("UNTRUSTED REPOSITORY CONTENT BEGIN-ESCAPED 00000000000000000000000000000000")
         assert out11.contains("UNTRUSTED REPOSITORY CONTENT END-ESCAPED 00000000000000000000000000000000")
         let end_at = out11.find("UNTRUSTED REPOSITORY CONTENT END $rid") catch { std.NotFound { .. } => 999999 }
-        let meta_at = out11.find("meta: bytes=") catch { std.NotFound { .. } => 0 }
-        assert end_at < meta_at
+        let meta_at = out11.find(";meta=bytes=") catch { std.NotFound { .. } => 0 }
         assert meta_at > 0
+        assert meta_at < end_at
 
         e8_clear()
         let rc12 = e8_run(["read", "src/doc.txt", "--raw", "--root", "/forge", "--format", "text", "--cache", "off"])
@@ -1051,7 +1051,7 @@ test "e8 stdout determinism stats quiet tsv meta and render styles" {
         let rq6 = e8_run(["grep", "zzz", "--quiet", "--root", "/det", "--format", "text"])
         assert rq6 == 1
         let outq6 = e8_out()?
-        assert outq6.contains("completed:true total:0 shown:0 truncated:false")
+        assert outq6.contains("#done c:true t:0 tr:false s:0 sk:")
         assert !outq6.contains("hint:")
         e8_clear()
         let rq7 = e8_run(["grep", "zzz", "--root", "/det", "--format", "text"])
@@ -1062,15 +1062,7 @@ test "e8 stdout determinism stats quiet tsv meta and render styles" {
         assert rq8 == 1
         assert !e8_out()?.contains("hint:")
 
-        // Render styles: textual, grammar, terminal.
-        e8_clear()
-        let ra = e8_run(["grep", "needle", "--snippet", "--kind", "--format", "text", "--render", "textual", "--root", "/det"])
-        assert ra == 0
-        let outa = e8_out()?
-        assert outa.contains("src/a.ts:2 | use")
-        assert outa.contains("  2:  return needle + x;")
-        assert outa.contains("completed:true total:3 shown:3 truncated:false")
-
+        // Render style: grammar only (default and explicit); textual/terminal rejected.
         e8_clear()
         let rb = e8_run(["grep", "needle", "--snippet", "--kind", "--format", "text", "--render", "grammar", "--root", "/det"])
         assert rb == 0
@@ -1080,57 +1072,25 @@ test "e8 stdout determinism stats quiet tsv meta and render styles" {
         assert outb.contains("#done c:true t:3 tr:false s:3 sk:")
 
         e8_clear()
-        let rcst = e8_run(["grep", "needle", "--snippet", "--kind", "--format", "text", "--render", "terminal", "--root", "/det"])
-        assert rcst == 0
-        let outc = e8_out()?
-        assert outc.contains("[MATCH] src/a.ts:2")
-        assert outc.contains("  [CODE] 2:  return needle + x;")
-        assert outc.contains("[META] completed=true total=3 shown=3 truncated=false skipped_counts={ignored=1,hidden=2,binary=0,generated=0,too_large=0,permission_denied=0,sensitive=0} warnings=[]")
+        let rb_def = e8_run(["grep", "needle", "--snippet", "--kind", "--format", "text", "--root", "/det"])
+        assert rb_def == 0
+        assert e8_out()? == outb
 
-        e8_clear()
-        let rgla = e8_run(["glob", "**/*.ts", "--root", "/det", "--format", "text", "--render", "textual"])
-        assert rgla == 0
-        assert e8_out()?.contains("src/a.ts\n")
-        assert e8_out()?.contains("completed:true total:2 shown:2 truncated:false")
         e8_clear()
         let rglb = e8_run(["glob", "**/*.ts", "--metadata", "--root", "/det", "--format", "text", "--render", "grammar"])
         assert rglb == 0
         let outglb = e8_out()?
         assert outglb.contains("@src/a.ts;meta=bytes=")
         assert outglb.contains("#done c:true t:2 tr:false s:2 sk:")
-        e8_clear()
-        let rglc = e8_run(["glob", "**/*.ts", "--root", "/det", "--format", "text", "--render", "terminal"])
-        assert rglc == 0
-        let outglc = e8_out()?
-        assert outglc.contains("src/a.ts")
-        assert outglc.contains("[META] completed=true total=2 shown=2 truncated=false")
 
-        e8_clear()
-        let rfa = e8_run(["find", "--content", "needle", "--snippet", "--root", "/det", "--format", "text", "--render", "textual"])
-        assert rfa == 0
-        let outfa = e8_out()?
-        assert outfa.contains("1. src/a.ts:2 score=1.000000 [")
-        assert outfa.contains("UNTRUSTED REPOSITORY CONTENT BEGIN ")
-        assert outfa.contains("completed:true total:3 shown:3 truncated:false")
         e8_clear()
         let rfb = e8_run(["find", "--content", "needle", "--snippet", "--metadata", "--root", "/det", "--format", "text", "--render", "grammar"])
         assert rfb == 0
         let outfb = e8_out()?
         assert outfb.contains(";meta=bytes=")
+        assert outfb.contains("UNTRUSTED REPOSITORY CONTENT BEGIN ")
         assert outfb.contains("#done c:true t:3 tr:false s:3 sk:")
-        e8_clear()
-        let rfc = e8_run(["find", "--content", "needle", "--snippet", "--root", "/det", "--format", "text", "--render", "terminal"])
-        assert rfc == 0
-        let outfc = e8_out()?
-        assert outfc.contains("UNTRUSTED REPOSITORY CONTENT BEGIN ")
-        assert outfc.contains("[META] completed=true total=3 shown=3 truncated=false")
 
-        e8_clear()
-        let rda = e8_run(["read", "src/a.ts:2", "--root", "/det", "--format", "text", "--render", "textual", "--cache", "off"])
-        assert rda == 0
-        let outda = e8_out()?
-        assert outda.contains("== src/a.ts 2-2 ==")
-        assert outda.contains("completed:true total:1 shown:1 truncated:false")
         e8_clear()
         let rdb = e8_run(["read", "src/a.ts:2", "--metadata", "--root", "/det", "--format", "text", "--render", "grammar", "--cache", "off"])
         assert rdb == 0
@@ -1138,39 +1098,28 @@ test "e8 stdout determinism stats quiet tsv meta and render styles" {
         assert outdb.contains("== src/a.ts 2-2 ==;meta=bytes=")
         assert !outdb.contains("\nmeta: bytes=")
         assert outdb.contains("#done c:true t:1 tr:false s:1 sk:")
-        e8_clear()
-        let rdc = e8_run(["read", "src/a.ts:2", "--root", "/det", "--format", "text", "--render", "terminal", "--cache", "off"])
-        assert rdc == 0
-        let outdc = e8_out()?
-        assert outdc.contains("[META] completed=true total=1 shown=1 truncated=false")
 
+        // Removed render styles are rejected with INVALID_ARGS.
         e8_clear()
-        let rdm = e8_run(["read", "src/a.ts:2", "--metadata", "--root", "/det", "--format", "text", "--render", "textual", "--cache", "off"])
-        assert rdm == 0
-        let outdm = e8_out()?
-        let end_pos = outdm.find("UNTRUSTED REPOSITORY CONTENT END ") catch { std.NotFound { .. } => 999999 }
-        let meta_pos = outdm.find("meta: bytes=") catch { std.NotFound { .. } => 0 }
-        assert end_pos < meta_pos
-        assert meta_pos > 0
+        let e_txt = e8_run(["grep", "needle", "--render", "textual", "--format", "text", "--root", "/det"])
+        assert e_txt == 2
+        assert e8_out()? == ""
+        assert e8_err()?.contains("INVALID_ARGS")
+        e8_clear()
+        let e_term = e8_run(["grep", "needle", "--render", "terminal", "--format", "text", "--root", "/det"])
+        assert e_term == 2
+        assert e8_out()? == ""
+        assert e8_err()?.contains("INVALID_ARGS")
 
-        // Non-default render with jsonl/tsv is INVALID_ARGS.
+        // Explicit --render with jsonl/tsv is INVALID_ARGS.
         e8_clear()
         let e1 = e8_run(["grep", "needle", "--render", "grammar", "--format", "jsonl", "--root", "/det"])
         assert e1 == 2
         assert e8_out()? == ""
         assert e8_err()?.contains("INVALID_ARGS")
         e8_clear()
-        let e2 = e8_run(["grep", "needle", "--render", "terminal", "--format", "tsv", "--root", "/det"])
-        assert e2 == 2
-        assert e8_out()? == ""
-        assert e8_err()?.contains("INVALID_ARGS")
-        e8_clear()
         let e3 = e8_run(["glob", "**/*.ts", "--render", "grammar", "--format", "jsonl", "--root", "/det"])
         assert e3 == 2
-        assert e8_err()?.contains("INVALID_ARGS")
-        e8_clear()
-        let e4 = e8_run(["find", "needle", "--render", "terminal", "--format", "tsv", "--root", "/det"])
-        assert e4 == 2
         assert e8_err()?.contains("INVALID_ARGS")
         e8_clear()
         let e5 = e8_run(["read", "src/a.ts", "--render", "grammar", "--format", "jsonl", "--root", "/det", "--cache", "off"])

@@ -208,46 +208,20 @@ pub fn meta_record_jsonl(m: OutputMeta) -> str {
     out
 }
 
-pub fn footer_text(m: OutputMeta, style: str) -> str {
+pub fn footer_text(m: OutputMeta, _style: str) -> str {
     let total_text = if m.total is .Some(t) { "$t" } else { "unknown".clone() }
     let warnings = text_str_array(m.warnings)
-    if style == "grammar" {
-        let out = "#done c:"
-        out.push(json_bool(m.completed))
-        out.push(" t:")
-        out.push(total_text)
-        out.push(" tr:")
-        out.push(json_bool(m.truncated))
-        out.push(" s:${m.shown} sk:")
-        out.push(skip_text(m.skipped))
-        out.push(" w:")
-        out.push(warnings)
-        out
-    } else if style == "terminal" {
-        let out = "[META] completed="
-        out.push(json_bool(m.completed))
-        out.push(" total=")
-        out.push(total_text)
-        out.push(" shown=${m.shown} truncated=")
-        out.push(json_bool(m.truncated))
-        out.push(" skipped_counts={")
-        out.push(skip_text(m.skipped))
-        out.push("} warnings=")
-        out.push(warnings)
-        out
-    } else {
-        let out = "completed:"
-        out.push(json_bool(m.completed))
-        out.push(" total:")
-        out.push(total_text)
-        out.push(" shown:${m.shown} truncated:")
-        out.push(json_bool(m.truncated))
-        out.push(" skipped_counts={")
-        out.push(skip_text(m.skipped))
-        out.push("} warnings:")
-        out.push(warnings)
-        out
-    }
+    let out = "#done c:"
+    out.push(json_bool(m.completed))
+    out.push(" t:")
+    out.push(total_text)
+    out.push(" tr:")
+    out.push(json_bool(m.truncated))
+    out.push(" s:${m.shown} sk:")
+    out.push(skip_text(m.skipped))
+    out.push(" w:")
+    out.push(warnings)
+    out
 }
 
 pub fn hint_for(m: OutputMeta) -> Option<str> {
@@ -282,26 +256,16 @@ pub fn glob_row_tsv(r: GlobRow) -> str {
     out
 }
 
-pub fn glob_row_text(r: GlobRow, style: str) -> str {
+pub fn glob_row_text(r: GlobRow, _style: str) -> str {
     let p = ctl_escape(r.path)
-    let out = ""
-    if style == "grammar" {
-        out.push("@")
-        out.push(p)
-    } else {
-        out.push(p)
-    }
+    let out = "@"
+    out.push(p)
     if r.sensitive {
         out.push(" [sensitive]")
     }
     if r.metadata is .Some(mt) {
-        if style == "grammar" {
-            out.push(";meta=")
-            out.push(metadata_text_parts(mt))
-        } else {
-            out.push("\nmeta: ")
-            out.push(metadata_text_parts(mt))
-        }
+        out.push(";meta=")
+        out.push(metadata_text_parts(mt))
     }
     out
 }

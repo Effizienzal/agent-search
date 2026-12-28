@@ -68,8 +68,8 @@ test "glob integrates ignores metadata and detection" {
         let rc3 = run_glob_args(["glob", "src/a.ts", "--root", "/repo", "--format", "text", "--metadata"], "/repo")?
         assert rc3 == 0
         let out3 = cap_out()?
-        assert out3.contains("src/a.ts\nmeta: bytes=6 lines=1 lang=typescript enc=utf-8 eol=lf hash=b3:")
-        assert out3.contains("completed:true total:1 shown:1 truncated:false")
+        assert out3.contains("@src/a.ts;meta=bytes=6 lines=1 lang=typescript enc=utf-8 eol=lf hash=b3:")
+        assert out3.contains("#done c:true t:1 tr:false s:1 sk:")
         cap_clear()
         let rc4 = run_glob_args(["glob", "*", "--root", "/repo", "--format", "jsonl", "--hidden", "--metadata"], "/repo")?
         assert rc4 == 0
@@ -161,7 +161,7 @@ test "glob tsv and text zero results hints" {
         let rc = run_glob_args(["glob", "*.zz", "--root", "/repo", "--format", "text"], "/repo")?
         assert rc == 1
         let out = cap_out()?
-        assert out.contains("completed:true total:0 shown:0 truncated:false")
+        assert out.contains("#done c:true t:0 tr:false s:0 sk:")
         assert out.contains("hint: no results - check ignore rules (.agent-searchignore)")
         cap_clear()
         let rc2 = run_glob_args(["glob", "*.zz", "--root", "/repo", "--format", "text", "--no-hints"], "/repo")?
@@ -173,6 +173,10 @@ test "glob tsv and text zero results hints" {
         let out3 = cap_out()?
         assert out3.contains("@a.ts\n")
         assert out3.contains("#done c:true t:1 tr:false s:1 sk:")
+        let e_txt = try { let _ = run_glob_args(["glob", "a.ts", "--format", "text", "--render", "textual"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e_txt.code == "INVALID_ARGS"
+        let e_term = try { let _ = run_glob_args(["glob", "a.ts", "--format", "text", "--render", "terminal"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e_term.code == "INVALID_ARGS"
         let e = try { let _ = run_glob_args(["glob", "a.ts", "--format", "jsonl", "--render", "grammar"], "/repo")?; err("NONE", "") } catch { e => e }
         assert e.code == "INVALID_ARGS"
         let e2 = try { let _ = parse_args(["glob", "a.ts", "--loc", "--full"])?; err("NONE", "") } catch { e => e }

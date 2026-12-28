@@ -916,25 +916,14 @@ fn gc_row_tsv(r: GraphRow) -> str {
     out
 }
 
-fn gc_row_text(r: GraphRow, style: str) -> str {
+fn gc_row_text(r: GraphRow, _style: str) -> str {
     let loc = "${ctl_escape(r.path.clone())}:${r.line}"
-    let label = if r.op == "callers" { "CALLER" } else if r.op == "callees" { "CALLEE" } else if r.op == "impact" { "IMPACT" } else if r.op == "imports" { "IMPORTS" } else if r.op == "importers" { "IMPORTER" } else if r.op == "hierarchy" { "TYPE" } else if r.op == "path" { "PATH" } else { "SYMBOL" }
     let arrow = if r.op == "callers" { " <- " } else if r.op == "callees" { " -> " } else if r.op == "impact" { " !-> " } else if r.op == "imports" { " imports " } else if r.op == "importers" { " imported-by " } else if r.op == "hierarchy" { " extends " } else { " -> " }
-    let out = ""
-    if style == "grammar" {
-        out.push("@")
-        out.push(loc)
-        out.push(" ")
-        out.push(arrow)
-        out.push(" ")
-    } else if style == "terminal" {
-        out.push("[${label}] ")
-        out.push(loc)
-        out.push(arrow)
-    } else {
-        out.push(loc)
-        out.push(arrow)
-    }
+    let out = "@"
+    out.push(loc)
+    out.push(" ")
+    out.push(arrow)
+    out.push(" ")
     out.push(ctl_escape(r.node.clone()))
     if r.op == "impact" {
         out.push(" depth=${r.depth}")
@@ -2153,7 +2142,7 @@ fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: 
         if shown_rows.len() > 0 && shown_rows[0].op == "path" {
             // Single chain line for path.
             let first = shown_rows[0]
-            out.push(if style == "grammar" { "@" } else if style == "terminal" { "[PATH] " } else { "" })
+            out.push("@")
             out.push(ctl_escape(first.node.clone()))
             for i in 1..shown_rows.len() {
                 out.push(" -> ")

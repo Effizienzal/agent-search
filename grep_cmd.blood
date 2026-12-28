@@ -1117,30 +1117,19 @@ fn g_grep_count_tsv(r: GrepCountRow) -> str {
     out
 }
 
-fn g_snippet_prefix(idx: u64, line: str, style: str) -> str {
-    if style == "terminal" {
-        let out = "  [CODE] ${idx}:"
-        out.push(line)
-        out
-    } else if style == "grammar" {
-        let out = "=${idx}:"
-        out.push(line)
-        out
-    } else {
-        let out = "  ${idx}:"
-        out.push(line)
-        out
-    }
+fn g_snippet_prefix(idx: u64, line: str) -> str {
+    let out = "=${idx}:"
+    out.push(line)
+    out
 }
 
-fn g_render_row_text(r: GrepRow, o: Options) -> str {
-    let style = o.render
+fn g_render_row_text(r: GrepRow, _o: Options) -> str {
     let path_e = ctl_escape(r.path)
     let out = ""
     let mt = r.metadata
     if r.payload_kind == "full" {
         let hdr = "== $path_e ${r.unit_range} =="
-        if style == "grammar" && mt is .Some(v) {
+        if mt is .Some(v) {
             hdr.push(";meta=")
             hdr.push(metadata_text_parts(v))
         }
@@ -1162,26 +1151,12 @@ fn g_render_row_text(r: GrepRow, o: Options) -> str {
         }
         out.push("\n")
     } else if r.payload_kind == "snippet" {
-        let hdr = ""
-        if style == "terminal" {
-            hdr = "[MATCH] $path_e:${r.line}"
-        } else if style == "grammar" {
-            hdr = "@$path_e:${r.line}"
-        } else {
-            hdr = "$path_e:${r.line}"
-            if r.kind is .Some(k) {
-                hdr.push(" | ")
-                hdr.push(ctl_escape(k))
-            } else if r.scope is .Some(sc) {
-                hdr.push(" | ")
-                hdr.push(ctl_escape(sc))
-            }
-        }
-        if style == "grammar" && mt is .Some(v) {
+        let hdr = "@$path_e:${r.line}"
+        if mt is .Some(v) {
             hdr.push(";meta=")
             hdr.push(metadata_text_parts(v))
         }
-        if style == "grammar" && r.kind is .Some(k) {
+        if r.kind is .Some(k) {
             hdr.push("\n$")
             hdr.push(ctl_escape(k))
         }
@@ -1193,7 +1168,7 @@ fn g_render_row_text(r: GrepRow, o: Options) -> str {
             if i > 0 {
                 body.push("\n")
             }
-            body.push(g_snippet_prefix(r.render_start + i, r.render_lines[i], style))
+            body.push(g_snippet_prefix(r.render_start + i, r.render_lines[i]))
         }
         if raw_payload.len() > 0 {
             out.push(wrap_untrusted_with_id(body, marker_id(raw_payload)))
@@ -1203,18 +1178,7 @@ fn g_render_row_text(r: GrepRow, o: Options) -> str {
         out.push("\n")
     } else {
         // location
-        let hdr = ""
-        if style == "terminal" {
-            hdr = "[MATCH] $path_e:${r.line}"
-        } else if style == "grammar" {
-            hdr = "@$path_e:${r.line}"
-        } else {
-            hdr = "$path_e:${r.line}"
-            if r.kind is .Some(k) {
-                hdr.push(" | ")
-                hdr.push(ctl_escape(k))
-            }
-        }
+        let hdr = "@$path_e:${r.line}"
         if r.scope is .Some(sc) {
             hdr.push(" scope:")
             hdr.push(ctl_escape(sc))
@@ -1222,38 +1186,25 @@ fn g_render_row_text(r: GrepRow, o: Options) -> str {
         if r.sensitive {
             hdr.push(" [sensitive]")
         }
-        if style == "grammar" && mt is .Some(v) {
+        if mt is .Some(v) {
             hdr.push(";meta=")
             hdr.push(metadata_text_parts(v))
         }
         out.push(hdr)
         out.push("\n")
     }
-    if mt is .Some(v) {
-        if style != "grammar" {
-            out.push("meta: ")
-            out.push(metadata_text_parts(v))
-            out.push("\n")
-        }
-    }
     out
 }
 
-fn g_render_count_text(r: GrepCountRow, o: Options) -> str {
-    let style = o.render
+fn g_render_count_text(r: GrepCountRow, _o: Options) -> str {
     let out = ctl_escape(r.path)
     out.push(": ${r.count}")
     if r.sensitive {
         out.push(" [sensitive]")
     }
     if r.metadata is .Some(v) {
-        if style == "grammar" {
-            out.push(";meta=")
-            out.push(metadata_text_parts(v))
-        } else {
-            out.push("\nmeta: ")
-            out.push(metadata_text_parts(v))
-        }
+        out.push(";meta=")
+        out.push(metadata_text_parts(v))
     }
     out.push("\n")
     out

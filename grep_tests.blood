@@ -185,11 +185,11 @@ test "grep levels metadata scope and kind" {
         let rc7 = run_grep_args(["grep", "validateSession", "--kind", "--snippet", "--snippet-lines", "0", "--metadata", "--root", "/repo", "--format", "text"], "/repo")?
         assert rc7 == 0
         let out7 = cap_out_grep()?
-        assert out7.contains("src/code.ts:1 | def")
+        assert out7.contains("@src/code.ts:1;meta=")
+        assert out7.contains("$$def\n")
         assert out7.contains("UNTRUSTED REPOSITORY CONTENT BEGIN ")
         assert out7.contains("UNTRUSTED REPOSITORY CONTENT END ")
-        assert out7.contains("meta: bytes=")
-        assert out7.contains("completed:true total:4 shown:4")
+        assert out7.contains("#done c:true t:4 tr:false s:4 sk:")
         cap_clear_grep()
 
         let rc8 = run_grep_args(["grep", "validateSession", "--kind", "--root", "/repo", "--format", "tsv"], "/repo")?
