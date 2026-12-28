@@ -47,6 +47,91 @@ fn write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
 }
 
+fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let opts = opts_in
+    let cmd_hint = opts.command.clone()
+    let fmt_hint = raw_format_hint(args)
+    if opts.help {
+        let _ = try { write_out(help_text())? } catch { _ => () }
+        return 0
+    }
+    if opts.version {
+        let _ = try { write_out("agent-search 1.0.2\n")? } catch { _ => () }
+        return 0
+    }
+    try {
+        validate_command(opts)?
+        let cwd_res: Option<str> = try { Option.Some(std.sys.Fs.resolve(".")?) } catch {
+            e => fail map_io(e)
+        }
+        let cwd = cwd_res ?? "."
+        let user_state = ConfigState {}
+        load_user_config(mut user_state)
+        apply_user_state(mut opts, user_state)
+        let explicit_root = resolve_root_value(opts, cwd)
+        let repo_base = resolve_repo_base(cwd)
+        let root = if explicit_root is .None {
+            resolve_auto_root(cwd)
+        } else {
+            let raw = explicit_root ?? "."
+            let r = resolve_explicit_root(raw, cwd)?
+            let allowed = check_root_allowed(r, repo_base, opts.user_allowed_roots, cwd)
+            if !allowed {
+                fail err_hint("PATH_ESCAPE", "Root escapes repository: $raw", "add it to allowed_roots in user config")
+            }
+            r
+        }
+        if has_vcs_segment(root) {
+            fail err_hint("INVALID_ARGS", "Root cannot be a VCS-internal directory: $root", "choose a project directory")
+        }
+        let repo_state = ConfigState {}
+        load_repo_config(mut repo_state, root, opts.command)
+        apply_repo_state(mut opts, repo_state)
+        apply_repo_patterns(mut opts, repo_state)
+        apply_env(mut opts)
+        if opts.allow_escape && !opts.user_allow_escape {
+            fail err_hint("PATH_ESCAPE", "--allow-escape requires allow_escape = true in user config", "enable allow_escape in ~/.config/agent-search/config.toml")
+        }
+        finalize_options(mut opts, std.sys.Stdio.is_tty(1))?
+        let fmt = if opts.format is .Some(f) { "$f" } else { "tsv".clone() }
+        let cmd = opts.command.clone()
+        let rc = if cmd == "glob" {
+            try { run_glob(move opts, root)? } catch {
+                e => {
+                    emit_error(e, cmd, fmt)
+                    2
+                }
+            }
+        } else if cmd == "read" {
+            try { run_read(move opts, root)? } catch {
+                e => {
+                    emit_error(e, cmd, fmt)
+                    2
+                }
+            }
+        } else {
+            fail err_hint("INVALID_ARGS", "Unsupported command: $cmd", "supported commands: glob, read")
+        }
+        rc
+    } catch {
+        e => {
+            emit_error(e, cmd_hint, fmt_hint)
+            2
+        }
+    }
+}
+
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let parsed: Option<Options> = try { Option.Some(parse_args(args.clone())?) } catch {
+        e => {
+            emit_error(e, raw_command_hint(args), raw_format_hint(args))
+            return 2
+        }
+    }
+    let opts = parsed ?? Options {}
+    dispatch_parsed(args, move opts)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -57,73 +142,17 @@ pub fn main() -> u8 {
             }
         }
         let opts = parsed ?? Options {}
-        let cmd_hint = opts.command.clone()
-        let fmt_hint = raw_format_hint(args)
-        if opts.help {
-            let _ = try { write_out(help_text())? } catch { _ => () }
-            return 0
+        if opts.command == "mcp" {
+            if opts.help {
+                let _ = try { write_out(help_text())? } catch { _ => () }
+                return 0
+            }
+            if opts.version {
+                let _ = try { write_out("agent-search 1.0.2\n")? } catch { _ => () }
+                return 0
+            }
+            return run_mcp(opts.root)
         }
-        if opts.version {
-            let _ = try { write_out("agent-search 1.0.2\n")? } catch { _ => () }
-            return 0
-        }
-        try {
-            validate_command(opts)?
-            let cwd_res: Option<str> = try { Option.Some(std.sys.Fs.resolve(".")?) } catch {
-                e => fail map_io(e)
-            }
-            let cwd = cwd_res ?? "."
-            let user_state = ConfigState {}
-            load_user_config(mut user_state)
-            apply_user_state(mut opts, user_state)
-            let explicit_root = resolve_root_value(opts, cwd)
-            let repo_base = resolve_repo_base(cwd)
-            let root = if explicit_root is .None {
-                resolve_auto_root(cwd)
-            } else {
-                let raw = explicit_root ?? "."
-                let r = resolve_explicit_root(raw, cwd)?
-                let allowed = check_root_allowed(r, repo_base, opts.user_allowed_roots, cwd)
-                if !allowed {
-                    fail err_hint("PATH_ESCAPE", "Root escapes repository: $raw", "add it to allowed_roots in user config")
-                }
-                r
-            }
-            if has_vcs_segment(root) {
-                fail err_hint("INVALID_ARGS", "Root cannot be a VCS-internal directory: $root", "choose a project directory")
-            }
-            let repo_state = ConfigState {}
-            load_repo_config(mut repo_state, root, opts.command)
-            apply_repo_state(mut opts, repo_state)
-            apply_repo_patterns(mut opts, repo_state)
-            apply_env(mut opts)
-            if opts.allow_escape && !opts.user_allow_escape {
-                fail err_hint("PATH_ESCAPE", "--allow-escape requires allow_escape = true in user config", "enable allow_escape in ~/.config/agent-search/config.toml")
-            }
-            finalize_options(mut opts, std.sys.Stdio.is_tty(1))?
-            let fmt = if opts.format is .Some(f) { "$f" } else { "tsv".clone() }
-            let cmd = opts.command.clone()
-            let rc = if cmd == "glob" {
-                try { run_glob(move opts, root)? } catch {
-                    e => {
-                        emit_error(e, cmd, fmt)
-                        2
-                    }
-                }
-            } else {
-                try { run_read(move opts, root)? } catch {
-                    e => {
-                        emit_error(e, cmd, fmt)
-                        2
-                    }
-                }
-            }
-            rc
-        } catch {
-            e => {
-                emit_error(e, cmd_hint, fmt_hint)
-                2
-            }
-        }
+        dispatch_parsed(args, move opts)
     }
 }
