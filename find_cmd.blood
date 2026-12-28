@@ -943,7 +943,7 @@ pub fn find_row_tsv(r: FindRow) -> str {
     out
 }
 
-pub fn find_row_text(r: FindRow, style: str) -> str {
+pub fn find_row_text(r: FindRow, _style: str) -> str {
     let out = "${r.rank}. "
     out.push(ctl_escape(r.path))
     out.push(":${r.line} score=")
@@ -951,11 +951,9 @@ pub fn find_row_text(r: FindRow, style: str) -> str {
     out.push(" [")
     out.push(ctl_escape(r.role))
     out.push("]")
-    if style == "grammar" {
-        if r.metadata is .Some(mt) {
-            out.push(";meta=")
-            out.push(metadata_text_parts(mt))
-        }
+    if r.metadata is .Some(mt) {
+        out.push(";meta=")
+        out.push(metadata_text_parts(mt))
     }
     out.push("\n")
     if r.snippet is .Some(snippet) {
@@ -971,13 +969,6 @@ pub fn find_row_text(r: FindRow, style: str) -> str {
                 rendered.push(lines[i])
             }
             out.push(wrap_untrusted_with_id(rendered, id))
-            out.push("\n")
-        }
-    }
-    if style != "grammar" {
-        if r.metadata is .Some(mt) {
-            out.push("meta: ")
-            out.push(metadata_text_parts(mt))
             out.push("\n")
         }
     }

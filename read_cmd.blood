@@ -885,29 +885,22 @@ fn read_payload_text(row: ReadRow, raw_mode: bool) -> str {
     }
 }
 
-fn render_read_single_text(row: ReadRow, style: str, raw_mode: bool) -> str {
+fn render_read_single_text(row: ReadRow, _style: str, raw_mode: bool) -> str {
     let out = ""
     let path_e = ctl_escape(row.path)
     if row.empty {
         let eline = "(empty file · 0 lines · hash:${row.hash ?? ""})"
-        if style == "grammar" && row.metadata is .Some(mt) {
+        if row.metadata is .Some(mt) {
             eline.push(";meta=")
             eline.push(metadata_text_parts(mt))
         }
         out.push(eline)
         out.push("\n")
-        if row.metadata is .Some(mt) {
-            if style != "grammar" {
-                out.push("meta: ")
-                out.push(metadata_text_parts(mt))
-                out.push("\n")
-            }
-        }
         return out
     }
     let ret = row.returned ?? ""
     let hdr = "== $path_e $ret =="
-    if style == "grammar" && row.metadata is .Some(mt) {
+    if row.metadata is .Some(mt) {
         hdr.push(";meta=")
         hdr.push(metadata_text_parts(mt))
     }
@@ -938,23 +931,16 @@ fn render_read_single_text(row: ReadRow, style: str, raw_mode: bool) -> str {
         out.push(read_payload_text(row, raw_mode))
         out.push("\n")
     }
-    if row.metadata is .Some(mt) {
-        if style != "grammar" {
-            out.push("meta: ")
-            out.push(metadata_text_parts(mt))
-            out.push("\n")
-        }
-    }
     out
 }
 
-fn render_read_batch_text(rows: Vec<ReadRow>, raw_mode: bool, style: str) -> str {
+fn render_read_batch_text(rows: Vec<ReadRow>, raw_mode: bool, _style: str) -> str {
     let out = ""
     for i in 0..rows.len() {
         let row = rows[i]
         let path_e = ctl_escape(row.path)
         let bhdr = "== $path_e [${row.status}] =="
-        if style == "grammar" && row.metadata is .Some(mt) {
+        if row.metadata is .Some(mt) {
             bhdr.push(";meta=")
             bhdr.push(metadata_text_parts(mt))
         }
@@ -985,13 +971,6 @@ fn render_read_batch_text(rows: Vec<ReadRow>, raw_mode: bool, style: str) -> str
                 }
                 out.push(read_payload_text(row, raw_mode))
                 out.push("\n")
-            }
-            if row.metadata is .Some(mt) {
-                if style != "grammar" {
-                    out.push("meta: ")
-                    out.push(metadata_text_parts(mt))
-                    out.push("\n")
-                }
             }
         } else {
             out.push("error_code: ")

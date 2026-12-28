@@ -335,7 +335,7 @@ test "graph rebuild full tsv text sidecar mismatch" {
         let rc_txt = g_run(["graph", "callers", "validateSession", "--root", "/repo", "--format", "text"], "/repo")?
         assert rc_txt == 0
         let txt = g_cap_out()?
-        assert txt.contains("completed:true")
+        assert txt.contains("#done c:true")
         assert txt.contains("# cliffs:")
         g_cap_clear()
         // PPR sidecar corruption triggers regeneration + warning.

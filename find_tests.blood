@@ -68,7 +68,7 @@ test "find concept scoring expansions reasons and facets" {
         assert rc4 == 0
         let out4 = find_cap_out()?
         assert out4.contains("1. src/auth/expiry.ts:1 score=1.000000 [use]")
-        assert out4.contains("completed:true total:3 shown:3 truncated:false")
+        assert out4.contains("#done c:true t:3 tr:false s:3 sk:")
         assert !out4.contains("facets")
     }
 }
@@ -226,7 +226,7 @@ test "find content predicates levels metadata and formats" {
         let rc10 = run_find_args(["find", "--content", "TODO", "--snippet", "--metadata", "--root", "/repo", "--format", "text"], "/repo")?
         assert rc10 == 0
         let out10 = find_cap_out()?
-        assert out10.contains("meta: bytes=")
+        assert out10.contains(";meta=bytes=")
         find_cap_clear()
     }
 }

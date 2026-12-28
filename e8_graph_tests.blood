@@ -121,7 +121,7 @@ test "e8_graph zero caller clean frontier" {
         let rc_txt = e8g_run(["graph", "callers", "isolatedFn", "--root", "/e8clean", "--format", "text"], "/e8clean")?
         assert rc_txt == 1
         let txt = e8g_cap_out()?
-        assert txt.contains("completed:true")
+        assert txt.contains("#done c:true")
         assert !txt.contains("# cliffs:")
     }
 }

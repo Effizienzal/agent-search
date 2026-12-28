@@ -57,7 +57,7 @@ test "cache status clear empty and argument validation" {
         assert rc3 == 0
         let out3 = cache_cap_out()?
         assert out3.contains("/cache bytes=0 entries=0 oldest_ns=-")
-        assert out3.contains("completed:true total:1 shown:1 truncated:false")
+        assert out3.contains("#done c:true t:1 tr:false s:1 sk:")
         cache_cap_clear()
 
         let rc4 = cache_run_cache_args(["cache", "clear", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
