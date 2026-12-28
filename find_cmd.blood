@@ -840,12 +840,15 @@ fn find_reasons_csv(items: Vec<str>) -> str {
             out.push(",")
         }
         let s = items[i]
-        for j in 0..s.len() {
-            let b = s.byte(j)
-            if b == 0x5c || b == 0x2c {
+        let j: u64 = 0
+        while j < s.len() {
+            let d = std.text.decode_char(s, j)
+            let c = d.c
+            if c == 0x5c || c == 0x2c {
                 out.push("\\")
             }
-            out.push(s[j..j + 1])
+            out.push(s[j..j + d.len])
+            j = j + d.len
         }
     }
     out
