@@ -37,6 +37,8 @@ pub struct Options {
     pub cache: str = "auto"
     pub cache_set: bool = false
     pub cache_dir: Option<str> = .None
+    pub max_age_days: Option<u64> = .None
+    pub max_age_days_set: bool = false
     pub stats: bool = false
     pub no_hints: bool = false
     pub quiet: bool = false
@@ -284,6 +286,11 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
         } else if name == "--cache-dir" {
             o.cache_dir = .Some(need_value(args, i, inline, name)?)
             consumed_next = inline is .None
+        } else if name == "--max-age-days" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.max_age_days = .Some(parse_u64_arg(v, name)?)
+            o.max_age_days_set = true
         } else if name == "--stats" {
             o.stats = true
         } else if name == "--no-hints" {
@@ -379,8 +386,11 @@ pub fn validate_command(o: Options) -> () fails { Error } {
     if o.command.is_empty() {
         fail err_hint("INVALID_ARGS", "Missing command", "run agent-search --help for usage")
     }
-    if o.command != "glob" && o.command != "read" {
-        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, read")
+    if o.command != "glob" && o.command != "read" && o.command != "cache" {
+        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, read, cache")
+    }
+    if o.max_age_days_set && o.command != "cache" {
+        fail err_hint("INVALID_ARGS", "--max-age-days applies only to cache prune", "remove --max-age-days")
     }
     if o.command == "glob" {
         if o.level_bits != 0 && o.level_bits != 1 {
@@ -419,6 +429,23 @@ pub fn validate_command(o: Options) -> () fails { Error } {
         if o.expect_hash is .Some(_) && (o.stdin_mode || o.args.len() > 1) {
             fail err_hint("INVALID_ARGS", "--expect-hash applies to a single read", "remove --expect-hash")
         }
+    } else if o.command == "cache" {
+        if o.metadata {
+            fail err_hint("INVALID_ARGS", "--metadata does not apply to cache", "remove --metadata or use --cache-dir to locate the cache path")
+        }
+        if o.args.len() == 0 {
+            fail err_hint("INVALID_ARGS", "cache requires a subcommand", "use cache status, prune, or clear")
+        }
+        let sub = o.args[0]
+        if sub != "status" && sub != "prune" && sub != "clear" {
+            fail err_hint("INVALID_ARGS", "Unsupported cache subcommand: $sub", "use cache status, prune, or clear")
+        }
+        if o.args.len() > 1 {
+            fail err_hint("INVALID_ARGS", "Unexpected argument for cache: ${o.args[1]}", "use cache status, prune, or clear")
+        }
+        if o.max_age_days_set && sub != "prune" {
+            fail err_hint("INVALID_ARGS", "--max-age-days applies only to cache prune", "remove --max-age-days")
+        }
     }
 }
 
@@ -453,5 +480,5 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
 }
 
 pub fn help_text() -> str {
-    "agent-search 1.0.2 — fast native retrieval CLI for coding agents\n\nUsage:\n  agent-search <command> [options] [-- operands]\n\nCommands:\n  glob [patterns...]   Linear-time file discovery by path pattern\n  read PATH[:RANGE]    Exact, context-aware, and batched source retrieval\n\nUniversal flags:\n  --root PATH  --format text|tsv|jsonl  --render textual|grammar|terminal\n  --level location|snippet|full  --loc --snippet --hit --full  --metadata\n  --limit N  --budget TOKENS  --sort path|mtime|size|none\n  --hidden  --no-ignore  --follow  --allow-escape\n  --cache auto|read-only|off  --cache-dir PATH  --stats  --no-hints\n  --quiet  --verbose  --timeout-ms N  --ast-budget-nodes N  --no-graph\n\nGlob flags:\n  --depth N|MIN..MAX|MIN..|..MAX  --tree-summary  --exhaustive\n  --exclude PATTERN  --type LANG  --ext EXT\n\nRead flags:\n  --around N  --complete-unit  --raw  --stdin  --expect-hash HASH\n  --delta-from TOKEN  --force  --max-file-bytes N  --max-bytes N\n  --max-lines N  --max-line-chars N  --max-total-bytes N\n"
+    "agent-search 1.0.2 — fast native retrieval CLI for coding agents\n\nUsage:\n  agent-search <command> [options] [-- operands]\n\nCommands:\n  glob [patterns...]   Linear-time file discovery by path pattern\n  read PATH[:RANGE]    Exact, context-aware, and batched source retrieval\n\nUniversal flags:\n  --root PATH  --format text|tsv|jsonl  --render textual|grammar|terminal\n  --level location|snippet|full  --loc --snippet --hit --full  --metadata\n  --limit N  --budget TOKENS  --sort path|mtime|size|none\n  --hidden  --no-ignore  --follow  --allow-escape\n  --cache auto|read-only|off  --cache-dir PATH  --max-age-days N  --stats  --no-hints\n  --quiet  --verbose  --timeout-ms N  --ast-budget-nodes N  --no-graph\n\nGlob flags:\n  --depth N|MIN..MAX|MIN..|..MAX  --tree-summary  --exhaustive\n  --exclude PATTERN  --type LANG  --ext EXT\n\nRead flags:\n  --around N  --complete-unit  --raw  --stdin  --expect-hash HASH\n  --delta-from TOKEN  --force  --max-file-bytes N  --max-bytes N\n  --max-lines N  --max-line-chars N  --max-total-bytes N\n"
 }

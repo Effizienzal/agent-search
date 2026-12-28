@@ -813,7 +813,7 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
         if sensitive_path || o.cache == "off" {
             delta_reason = .Some("token_unknown".clone())
         } else {
-            let ent = delta_store_lookup(cd, supplied)
+            let ent = delta_store_lookup(cd, supplied, o.cache == "auto")
             if !ent.found || ent.corrupt {
                 delta_reason = .Some("token_unknown".clone())
             } else if ent.path != rt.rel {

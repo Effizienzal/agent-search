@@ -1,0 +1,197 @@
+namespace agent_search
+
+fn cache_run_cache_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_cache(move o, root)?
+}
+
+fn cache_run_read_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_read(move o, root)?
+}
+
+fn cache_cap_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn cache_cap_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn cache_cap_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+test "cache status clear empty and argument validation" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo")?
+
+        let rc = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cache_cap_out()?
+        assert out.contains("\"type\":\"cache_status\"")
+        assert out.contains("\"path\":\"/cache\"")
+        assert out.contains("\"bytes\":0")
+        assert out.contains("\"entries\":0")
+        assert out.contains("\"oldest_ns\":null")
+        assert out.contains("\"command\":\"cache\"")
+        assert out.contains("\"mode\":\"cache\"")
+        assert out.contains("\"total\":1")
+        assert out.contains("\"shown\":1")
+        assert out.contains("\"files_scanned\":0")
+        cache_cap_clear()
+
+        let rc2 = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "tsv"], "/repo")?
+        assert rc2 == 0
+        let out2 = cache_cap_out()?
+        assert out2 == "/cache\t0\t0\t-\n"
+        assert cache_cap_err()?.starts_with("# meta: {")
+        cache_cap_clear()
+
+        let rc3 = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "text"], "/repo")?
+        assert rc3 == 0
+        let out3 = cache_cap_out()?
+        assert out3.contains("/cache bytes=0 entries=0 oldest_ns=-")
+        assert out3.contains("completed:true total:1 shown:1 truncated:false")
+        cache_cap_clear()
+
+        let rc4 = cache_run_cache_args(["cache", "clear", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc4 == 0
+        let out4 = cache_cap_out()?
+        assert out4.contains("\"type\":\"cache_clear\"")
+        assert out4.contains("\"removed\":0")
+        assert out4.contains("\"freed_bytes\":0")
+        cache_cap_clear()
+
+        let rc5 = cache_run_cache_args(["cache", "prune", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc5 == 1
+        let out5 = cache_cap_out()?
+        assert out5.contains("\"type\":\"meta\"")
+        assert out5.contains("\"total\":0")
+        assert out5.contains("\"shown\":0")
+        cache_cap_clear()
+
+        let e = try { let _ = cache_run_cache_args(["cache", "status", "--metadata", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e.code == "INVALID_ARGS"
+        let e2 = try { let _ = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/repo/.cache", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e2.code == "INVALID_ARGS"
+        let e3 = try { let _ = cache_run_cache_args(["cache", "bogus", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e3.code == "INVALID_ARGS"
+        let e4 = try { let _ = cache_run_cache_args(["cache", "status", "--max-age-days", "1", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e4.code == "INVALID_ARGS"
+        let e5 = try { let _ = cache_run_cache_args(["glob", "**", "--max-age-days", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e5.code == "INVALID_ARGS"
+    }
+}
+
+test "cache status prune and clear track delta entries" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("line1\nline2\nline3\n"))?
+
+        let rr = cache_run_read_args(["read", "src/a.txt:1-2", "--root", "/repo", "--format", "jsonl", "--cache", "auto", "--cache-dir", "/cache"], "/repo")?
+        assert rr == 0
+        let rout = cache_cap_out()?
+        let tok = delta_token_for("src/a.txt", "1-2", "line1\nline2")
+        assert rout.contains("\"delta_token\":\"$tok\"")
+        assert std.sys.Fs.exists("/cache/delta")?
+        cache_cap_clear()
+
+        let rc = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cache_cap_out()?
+        assert out.contains("\"type\":\"cache_status\"")
+        assert out.contains("\"entries\":1")
+        assert !out.contains("\"bytes\":0")
+        assert !out.contains("\"oldest_ns\":null")
+        cache_cap_clear()
+
+        let rc2 = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "tsv"], "/repo")?
+        assert rc2 == 0
+        let out2 = cache_cap_out()?
+        assert out2.starts_with("/cache\t")
+        assert out2.contains("\t1\t")
+        cache_cap_clear()
+
+        let rc3 = cache_run_cache_args(["cache", "prune", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc3 == 1
+        cache_cap_clear()
+
+        let rc4 = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc4 == 0
+        assert cache_cap_out()?.contains("\"entries\":1")
+        cache_cap_clear()
+
+        let rc5 = cache_run_cache_args(["cache", "clear", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        let out5 = cache_cap_out()?
+        assert out5.contains("\"type\":\"cache_clear\"")
+        assert out5.contains("\"removed\":1")
+        assert !out5.contains("\"freed_bytes\":0")
+        cache_cap_clear()
+
+        let rc6 = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc6 == 0
+        let out6 = cache_cap_out()?
+        assert out6.contains("\"bytes\":0")
+        assert out6.contains("\"entries\":0")
+        assert out6.contains("\"oldest_ns\":null")
+        cache_cap_clear()
+
+        let rc7 = cache_run_cache_args(["cache", "clear", "--root", "/repo", "--cache-dir", "/cache", "--format", "tsv"], "/repo")?
+        assert rc7 == 0
+        assert cache_cap_out()? == "0\t0\n"
+        cache_cap_clear()
+
+        // Prune an entry with an old last-used timestamp; default age is 30 days.
+        let old_file = "/cache_old/delta/oldentry"
+        std.sys.Fs.make_dir_all("/cache_old/delta")?
+        let old_data = "agent-search-cache-v1\nlast_used_ns=0\nsrc/a.txt\n1-1\nline1"
+        std.sys.Fs.write(old_file, std.bytes.of_str(old_data))?
+        let rcp = cache_run_cache_args(["cache", "prune", "--max-age-days", "0", "--root", "/repo", "--cache-dir", "/cache_old", "--format", "jsonl"], "/repo")?
+        assert rcp == 0
+        let outp = cache_cap_out()?
+        assert outp.contains("\"type\":\"cache_prune_entry\"")
+        assert outp.contains("\"path\":\"$old_file\"")
+        assert outp.contains("\"removed\":true")
+        assert outp.contains("\"freed_bytes\":${old_data.len()}")
+        assert outp.contains("\"total\":1")
+        assert outp.contains("\"shown\":1")
+        assert std.sys.Fs.exists(old_file)? == false
+        cache_cap_clear()
+
+        // Read-only mode never writes cache entries.
+        let rro = cache_run_read_args(["read", "src/a.txt:1-2", "--root", "/repo", "--format", "jsonl", "--cache", "read-only", "--cache-dir", "/cache_ro"], "/repo")?
+        assert rro == 0
+        assert cache_cap_out()?.contains("\"delta_token\":null")
+        assert std.sys.Fs.exists("/cache_ro")? == false
+        cache_cap_clear()
+
+        // Sensitive files are never cached.
+        std.sys.Fs.write("/repo/.env", std.bytes.of_str("SECRET=1\n"))?
+        let rsen = cache_run_read_args(["read", ".env", "--root", "/repo", "--format", "jsonl", "--cache", "auto", "--cache-dir", "/cache_sens"], "/repo")?
+        assert rsen == 0
+        assert cache_cap_out()?.contains("\"delta_token\":null")
+        let rcs = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache_sens", "--format", "jsonl"], "/repo")?
+        assert rcs == 0
+        assert cache_cap_out()?.contains("\"entries\":0")
+        cache_cap_clear()
+
+        // Corrupt stored entries fail closed and are evicted.
+        let rr2 = cache_run_read_args(["read", "src/a.txt:1-2", "--root", "/repo", "--format", "jsonl", "--cache", "auto", "--cache-dir", "/cache_bad"], "/repo")?
+        assert rr2 == 0
+        cache_cap_clear()
+        let hex = tok[3..tok.len()].clone()
+        let bad_file = "/cache_bad/delta/$hex"
+        std.sys.Fs.write(bad_file, std.bytes.of_str("garbage"))?
+        let rr3 = cache_run_read_args(["read", "src/a.txt:1-2", "--delta-from", tok, "--root", "/repo", "--format", "jsonl", "--cache", "read-only", "--cache-dir", "/cache_bad"], "/repo")?
+        assert rr3 == 0
+        assert cache_cap_out()?.contains("\"delta_reason\":\"token_unknown\"")
+        assert std.sys.Fs.exists(bad_file)? == false
+    }
+}

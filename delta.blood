@@ -40,6 +40,22 @@ pub fn resolve_cache_dir(o: Options, root: str) -> str needs { std.sys.Env, std.
     norm
 }
 
+fn delta_token_valid(token: str) -> bool {
+    if !token.starts_with("b3:") || token.len() != 67 {
+        return false
+    }
+    let i: u64 = 3
+    while i < token.len() {
+        let b = token.byte(i)
+        let hex = (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+        if !hex {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
 fn delta_file(cd: str, token: str) -> str {
     let hex = if token.starts_with("b3:") { token[3..token.len()].clone() } else { token.clone() }
     let out = cd.clone()
@@ -48,22 +64,39 @@ fn delta_file(cd: str, token: str) -> str {
     out
 }
 
-pub fn delta_store_write(cd: str, o: Options, token: str, path_rel: str, returned: str, content: str) needs { std.sys.Fs } {
-    if o.cache != "auto" || cd.is_empty() {
-        return
-    }
-    let dir = cd.clone()
-    dir.push("/delta")
-    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
-    let file = delta_file(cd, token)
+fn delta_encode(now_ns: u64, path_rel: str, returned: str, content: str) -> Vec<u8> {
     let data = std.bytes.Bytes.new()
+    data.push_str(CACHE_ENTRY_MAGIC)
+    data.push_str("\nlast_used_ns=")
+    data.push_u64(now_ns)
+    data.push_str("\n")
     data.push_str(path_rel)
     data.push_str("\n")
     data.push_str(returned)
     data.push_str("\n")
     data.push_str(content)
-    let vec = data.into_vec()
+    data.into_vec()
+}
+
+fn delta_put_file(file: str, path_rel: str, returned: str, content: str) needs { std.sys.Fs } {
+    let vec = delta_encode(cache_now_ns(), path_rel, returned, content)
+    if vec.len() > CACHE_MAX_BYTES {
+        return
+    }
     let _ = try { std.sys.Fs.write_atomic(file, vec)? } catch { _ => () }
+}
+
+pub fn delta_store_write(cd: str, o: Options, token: str, path_rel: str, returned: str, content: str) needs { std.sys.Fs } {
+    if o.cache != "auto" || cd.is_empty() || !delta_token_valid(token) || is_sensitive_path(path_rel) {
+        return
+    }
+    cache_ensure_private_dir(cd)
+    let dir = cd.clone()
+    dir.push("/delta")
+    cache_ensure_private_dir(dir)
+    let file = delta_file(cd, token)
+    delta_put_file(file, path_rel, returned, content)
+    cache_enforce_cap(cd)
 }
 
 fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -78,27 +111,50 @@ pub struct DeltaEntry {
     pub content: str = ""
 }
 
-pub fn delta_store_lookup(cd: str, token: str) -> DeltaEntry needs { std.sys.Fs } {
-    if cd.is_empty() {
+pub fn delta_store_lookup(cd: str, token: str, writable: bool) -> DeltaEntry needs { std.sys.Fs } {
+    if cd.is_empty() || !delta_token_valid(token) {
         return DeltaEntry {}
     }
     let file = delta_file(cd, token)
     let text = read_text_opt(file) ?? return DeltaEntry {}
-    let nl1 = text.find("\n") catch { std.NotFound { .. } => return DeltaEntry { found: true, corrupt: true } }
-    let nl2 = text.find_from("\n", nl1 + 1) catch { std.NotFound { .. } => return DeltaEntry { found: true, corrupt: true } }
-    let p = text[0..nl1].clone()
-    let r = text[nl1 + 1..nl2].clone()
-    let c = text[nl2 + 1..text.len()].clone()
+    let magic_len = CACHE_ENTRY_MAGIC.len()
+    let corrupt = text.len() <= magic_len || !text.starts_with(CACHE_ENTRY_MAGIC) || text.byte(magic_len) != 0x0a
+    if corrupt {
+        let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
+        return DeltaEntry { found: true, corrupt: true }
+    }
+    let nl2 = text.find_from("\n", magic_len + 1) catch { std.NotFound { .. } => return DeltaEntry { found: true, corrupt: true } }
+    let header_line = text[magic_len + 1..nl2]
+    let key = "last_used_ns="
+    if !header_line.starts_with(key) {
+        let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
+        return DeltaEntry { found: true, corrupt: true }
+    }
+    let ts_text = header_line[key.len()..header_line.len()]
+    let ts_ok = try { let _ = std.text.parse_u64(ts_text)?; true } catch { _ => false }
+    if !ts_ok {
+        let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
+        return DeltaEntry { found: true, corrupt: true }
+    }
+    let start = nl2 + 1
+    let nl1 = text.find_from("\n", start) catch { std.NotFound { .. } => return DeltaEntry { found: true, corrupt: true } }
+    let nl_body = text.find_from("\n", nl1 + 1) catch { std.NotFound { .. } => return DeltaEntry { found: true, corrupt: true } }
+    let p = text[start..nl1].clone()
+    let r = text[nl1 + 1..nl_body].clone()
+    let c = text[nl_body + 1..text.len()].clone()
     let check = delta_token_for(p, r, c)
     if check != token {
         let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
         return DeltaEntry { found: true, corrupt: true }
     }
+    if writable {
+        delta_put_file(file, p.clone(), r.clone(), c.clone())
+    }
     DeltaEntry { found: true, corrupt: false, path: p, returned: r, content: c }
 }
 
 pub fn delta_evict(cd: str, token: str) needs { std.sys.Fs } {
-    if cd.is_empty() {
+    if cd.is_empty() || !delta_token_valid(token) {
         return
     }
     let file = delta_file(cd, token)

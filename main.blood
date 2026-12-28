@@ -110,6 +110,13 @@ pub fn main() -> u8 {
                         2
                     }
                 }
+            } else if cmd == "cache" {
+                try { run_cache(move opts, root)? } catch {
+                    e => {
+                        emit_error(e, cmd, fmt)
+                        2
+                    }
+                }
             } else {
                 try { run_read(move opts, root)? } catch {
                     e => {
