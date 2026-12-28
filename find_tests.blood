@@ -1,0 +1,283 @@
+namespace agent_search
+
+fn run_find_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_find(move o, root)?
+}
+
+fn find_cap_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn find_cap_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn find_cap_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+test "find concept scoring expansions reasons and facets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src/auth")?
+        std.sys.Fs.write("/repo/src/auth/session.ts", std.bytes.of_str("export function validateSession(id) {\n  const sessionExpires = true;\n  return id;\n}\n"))?
+        std.sys.Fs.write("/repo/src/auth/expiry.ts", std.bytes.of_str("const ttl = 30;\nconst token = 'abc';\n"))?
+        std.sys.Fs.write("/repo/src/auth/config.toml", std.bytes.of_str("timeout = 15\n"))?
+        std.sys.Fs.write("/repo/readme.md", std.bytes.of_str("nothing relevant here\n"))?
+        let rc = run_find_args(["find", "session", "expires", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = find_cap_out()?
+        assert out.contains("\"type\":\"find\"")
+        assert out.contains("\"rank\":1")
+        assert out.contains("\"path\":\"src/auth/expiry.ts\"")
+        assert out.contains("\"score\":1.0")
+        assert out.contains("\"role\":\"use\"")
+        assert out.contains("\"reasons\":[\"2/2\",\"expanded:expires→expiry\",\"expanded:expires→ttl\",\"expanded:session→token\",\"use\"]")
+        assert out.contains("\"path\":\"src/auth/session.ts\"")
+        assert out.contains("\"line\":1")
+        assert out.contains("\"role\":\"def\"")
+        assert out.contains("\"path\":\"src/auth/config.toml\"")
+        assert out.contains("\"role\":\"config\"")
+        assert !out.contains("readme.md")
+        assert out.contains("\"metadata\":null")
+        assert out.contains("\"facets\":{\"by_ext\":{\"toml\":1,\"ts\":2},\"by_role\":{\"config\":1,\"def\":1,\"use\":1}}")
+        assert out.contains("\"completed\":true")
+        assert out.contains("\"skipped_counts\":{")
+        find_cap_clear()
+
+        let rc2 = run_find_args(["find", "session", "expires", "--root", "/repo", "--format", "jsonl", "--limit", "1"], "/repo")?
+        assert rc2 == 0
+        let out2 = find_cap_out()?
+        assert out2.contains("\"shown\":1")
+        assert out2.contains("\"omitted\":2")
+        assert out2.contains("\"truncated\":true")
+        assert out2.contains("hint:") == false
+        find_cap_clear()
+
+        let rc3 = run_find_args(["find", "nope", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 1
+        let out3 = find_cap_out()?
+        assert out3.contains("\"total\":0")
+        assert out3.contains("\"facets\":{\"by_ext\":{},\"by_role\":{}}")
+        find_cap_clear()
+
+        let rc4 = run_find_args(["find", "session", "expires", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc4 == 0
+        let out4 = find_cap_out()?
+        assert out4.contains("1. src/auth/expiry.ts:1 score=1.000000 [use]")
+        assert out4.contains("completed:true total:3 shown:3 truncated:false")
+        assert !out4.contains("facets")
+    }
+}
+
+test "find exact predicates sensitive and mixed mode" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src/deep")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("const needle = 1;\n"))?
+        std.sys.Fs.write("/repo/src/b.js", std.bytes.of_str(""))?
+        std.sys.Fs.write("/repo/src/deep/c.ts", std.bytes.of_str("const other = 2;\n"))?
+        std.sys.Fs.write("/repo/.env", std.bytes.of_str("SECRET=1\n"))?
+        std.sys.Fs.write("/repo/src/secret.pem", std.bytes.of_str("KEY\n"))?
+        let rc = run_find_args(["find", "--name", "*.ts", "--root", "/repo", "--format", "jsonl", "--hidden"], "/repo")?
+        assert rc == 0
+        let out = find_cap_out()?
+        assert out.contains("\"path\":\"src/a.ts\"")
+        assert out.contains("\"path\":\"src/deep/c.ts\"")
+        assert out.contains("\"line\":1")
+        assert out.contains("\"scope\":null")
+        assert out.contains("\"scope_method\":\"none\"")
+        assert out.contains("\"score\":1.0")
+        assert out.contains("\"role\":\"unknown\"")
+        assert out.contains("\"reasons\":[\"--name\"]")
+        assert out.contains("\"snippet\":null")
+        assert out.contains("\"expanded\":null")
+        assert !out.contains(".env")
+        assert !out.contains("secret.pem")
+        assert out.contains("\"sensitive\":2")
+        assert out.contains("\"total\":2")
+        find_cap_clear()
+
+        let rc2 = run_find_args(["find", "--type", "ts", "--size", "0..20", "--depth", "2", "--path", "src/*", "--exclude", "**/deep/**", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = find_cap_out()?
+        assert out2.contains("src/a.ts")
+        assert !out2.contains("deep/c.ts")
+        assert out2.contains("\"--depth\"") && out2.contains("\"--size\"") && out2.contains("\"--type\"") && out2.contains("\"--path\"") && out2.contains("\"--exclude\"")
+        find_cap_clear()
+
+        let rc3 = run_find_args(["find", "--empty", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = find_cap_out()?
+        assert out3.contains("src/b.js")
+        assert !out3.contains("src/a.ts")
+        find_cap_clear()
+
+        let rc4 = run_find_args(["find", "--nonempty", "--ext", "ts", "--root", "/repo", "--format", "jsonl", "--exclude", "**/deep/**"], "/repo")?
+        assert rc4 == 0
+        let out4 = find_cap_out()?
+        assert out4.contains("src/a.ts")
+        find_cap_clear()
+
+        // Mixed mode: words rank inside the hard predicate set, zero-score rows included.
+        let rc5 = run_find_args(["find", "needle", "--name", "*.ts", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        let out5 = find_cap_out()?
+        assert out5.contains("\"path\":\"src/a.ts\"")
+        assert out5.contains("\"path\":\"src/deep/c.ts\"")
+        assert out5.contains("\"score\":1.0")
+        assert out5.contains("\"score\":0.0")
+        let ia = out5.find("\"path\":\"src/a.ts\"") catch { std.NotFound { .. } => 99999 }
+        let ic = out5.find("\"path\":\"src/deep/c.ts\"") catch { std.NotFound { .. } => 99999 }
+        assert ia < ic
+        assert out5.contains("\"total\":2")
+        find_cap_clear()
+    }
+}
+
+test "find content predicates levels metadata and formats" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/code.ts", std.bytes.of_str("fn alpha() {\n  let x = 1;\n  let y = needle + x;\n  return y;\n}\n\nfn beta() {\n  return needle2;\n}\n"))?
+        std.sys.Fs.write("/repo/src/mixed.txt", std.bytes.of_str("alpha one\nneedle here\nbeta needle alpha\n"))?
+        std.sys.Fs.write("/repo/src/bin.dat", std.bytes.of_str("a"))?
+        std.sys.Fs.write("/repo/src/todo.py", std.bytes.of_str("# TODO: fix\nvalue = 1\n"))?
+        let rc = run_find_args(["find", "--content", "needle", "--same-line", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        // bin.dat is invalid utf8 fallback? single byte 'a' is valid text, not binary.
+        assert rc == 0
+        let out = find_cap_out()?
+        assert out.contains("\"path\":\"src/code.ts\"")
+        assert out.contains("\"line\":3")
+        assert out.contains("\"path\":\"src/mixed.txt\"")
+        assert out.contains("\"reasons\":[\"--content\",\"--same-line\"]")
+        assert !out.contains("todo.py")
+        find_cap_clear()
+
+        let rc2 = run_find_args(["find", "--content", "alpha", "--content", "beta", "--same-line", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = find_cap_out()?
+        assert out2.contains("src/mixed.txt")
+        assert !out2.contains("src/code.ts")
+        find_cap_clear()
+
+        let rc3 = run_find_args(["find", "--content", "needle|TODO", "--regex", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = find_cap_out()?
+        assert out3.contains("src/code.ts")
+        assert out3.contains("src/todo.py")
+        find_cap_clear()
+
+        let rc4 = run_find_args(["find", "--content", "needle", "--snippet", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc4 == 0
+        let out4 = find_cap_out()?
+        assert out4.contains("\"snippet\":\"fn alpha() {\\n  let x = 1;\\n  let y = needle + x;\\n  return y;\\n}\"")
+        assert out4.contains("\"untrusted_repo_content\":true")
+        assert out4.contains("\"expanded\":false")
+        assert out4.contains("\"complete_unit\":false")
+        find_cap_clear()
+
+        let rc5 = run_find_args(["find", "--content", "needle", "--full", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        let out5 = find_cap_out()?
+        assert out5.contains("\"expanded\":true")
+        assert out5.contains("\"complete_unit\":true")
+        assert out5.contains("\"scope\":\"1-5\"")
+        assert out5.contains("\"snippet\":\"fn alpha() {")
+        find_cap_clear()
+
+        let rc6 = run_find_args(["find", "--content", "needle", "--full", "--max-lines", "2", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc6 == 0
+        let out6 = find_cap_out()?
+        assert out6.contains("\"reason\":\"exceeds_budget\"")
+        assert out6.contains("\"truncated\":true")
+        assert out6.contains("\"complete_unit\":false")
+        find_cap_clear()
+
+        let rc7 = run_find_args(["find", "--name", "code.ts", "--metadata", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc7 == 0
+        let out7 = find_cap_out()?
+        assert out7.contains("\"metadata\":{\"bytes\":")
+        assert out7.contains("\"lang\":\"typescript\"")
+        assert out7.contains("\"encoding\":\"utf-8\"")
+        assert out7.contains("\"eol\":\"lf\"")
+        assert out7.contains("\"hash\":\"b3:")
+        assert out7.contains("\"files_scanned\":1")
+        find_cap_clear()
+
+        let rc8 = run_find_args(["find", "--content", "TODO", "--root", "/repo", "--format", "tsv"], "/repo")?
+        assert rc8 == 0
+        let tsv = find_cap_out()?
+        let err = find_cap_err()?
+        assert tsv.contains("1\tsrc/todo.py\t1\t-\tnone\t1.000000\tunknown\t--content\t-\tfalse\t-\t-\t-\tfalse")
+        assert err.starts_with("# meta: {")
+        assert err.contains("\"facets\":{\"by_ext\":{\"py\":1},\"by_role\":{\"unknown\":1}}")
+        find_cap_clear()
+
+        let rc9 = run_find_args(["find", "--content", "TODO", "--snippet", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc9 == 0
+        let out9 = find_cap_out()?
+        assert out9.contains("UNTRUSTED REPOSITORY CONTENT BEGIN ")
+        assert out9.contains("1:# TODO: fix")
+        assert out9.contains("UNTRUSTED REPOSITORY CONTENT END ")
+        find_cap_clear()
+
+        let rc10 = run_find_args(["find", "--content", "TODO", "--snippet", "--metadata", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc10 == 0
+        let out10 = find_cap_out()?
+        assert out10.contains("meta: bytes=")
+        find_cap_clear()
+    }
+}
+
+test "find time size validation and budget" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("alpha needle\n"))?
+        std.sys.Fs.write("/repo/src/b.ts", std.bytes.of_str("beta needle\n"))?
+        let rc = run_find_args(["find", "--modified-since", "@0", "--mtime", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = find_cap_out()?
+        assert out.contains("\"total\":2")
+        find_cap_clear()
+
+        let rc2 = run_find_args(["find", "--modified-since", "7d", "--mtime", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        // Clock.Fixed wall = epoch 0, threshold negative -> files with mtime 0 pass.
+        assert rc2 == 0
+        let out2 = find_cap_out()?
+        assert out2.contains("time_sensitive")
+        find_cap_clear()
+
+        let rc3 = run_find_args(["find", "--modified-since", "@4000000000", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 1
+        find_cap_clear()
+
+        let e4 = try { let _ = run_find_args(["find", "needle", "--root", "/repo", "--format", "jsonl", "--budget", "1"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e4.code == "RESOURCE_LIMIT"
+        find_cap_clear()
+
+        let rc5 = run_find_args(["find", "needle", "--root", "/repo", "--format", "jsonl", "--budget", "10000"], "/repo")?
+        assert rc5 == 0
+        let out5 = find_cap_out()?
+        assert out5.contains("\"total\":2")
+        assert out5.contains("\"warnings\":[]")
+        find_cap_clear()
+
+        let e1 = try { let _ = run_find_args(["find", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e1.code == "INVALID_ARGS"
+        let e2 = try { let _ = run_find_args(["find", "--empty", "--nonempty", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e2.code == "INVALID_ARGS"
+        let e3 = try { let _ = run_find_args(["find", "--sort", "path", "--name", "*.ts", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e3.code == "INVALID_ARGS"
+        let e5 = try { let _ = run_find_args(["find", "--regex", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e5.code == "INVALID_ARGS"
+        let e6 = try { let _ = run_find_args(["find", "--size", "20..10", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e6.code == "INVALID_ARGS"
+        let e7 = try { let _ = run_find_args(["find", "--content", "[", "--regex", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e7.code == "INVALID_REGEX"
+        let e8 = try { let _ = run_find_args(["find", "--content", "", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e8.code == "INVALID_PATTERN"
+        find_cap_clear()
+    }
+}

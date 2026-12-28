@@ -9,6 +9,13 @@ pub struct DepthRange {
     pub unbounded: bool
 }
 
+@derive(Copy)
+pub struct SizeRange {
+    pub min: u64
+    pub max: u64
+    pub unbounded: bool
+}
+
 pub struct Options {
     pub command: str = ""
     pub args: Vec<str> = Vec.new<str>()
@@ -72,6 +79,21 @@ pub struct Options {
     pub max_line_chars_set: bool = false
     pub max_total_bytes_set: bool = false
 
+    // Find-specific options.
+    pub find_name: Vec<str> = Vec.new<str>()
+    pub find_path: Vec<str> = Vec.new<str>()
+    pub find_size: SizeRange = SizeRange { min: 0, max: 0, unbounded: true }
+    pub find_size_set: bool = false
+    pub empty_only: bool = false
+    pub nonempty_only: bool = false
+    pub changed: bool = false
+    pub changed_base: Option<str> = .None
+    pub modified_since: Option<str> = .None
+    pub mtime_only: bool = false
+    pub content_filters: Vec<str> = Vec.new<str>()
+    pub content_regex: bool = false
+    pub content_same_line: bool = false
+
     pub help: bool = false
     pub version: bool = false
     pub config_warnings: Vec<str> = Vec.new<str>()
@@ -126,6 +148,53 @@ fn push_csv(mut out: Vec<str>, val: str) {
         if !p.is_empty() {
             out.push(p.clone())
         }
+    }
+}
+
+fn parse_size_number(val: str, flag: str) -> u64 fails { Error } {
+    let s = val.trim()
+    if s.is_empty() {
+        fail err_hint("INVALID_ARGS", "Invalid value for $flag: empty", "expected bytes or N KiB/MiB")
+    }
+    let low = std.text.lower(s)
+    let mult: u64 = if low.ends_with("kib") {
+        1024
+    } else if low.ends_with("mib") {
+        1048576
+    } else if low.ends_with("gib") {
+        1073741824
+    } else {
+        1
+    }
+    let cut = if mult == 1024 { 3 } else if mult == 1048576 { 3 } else if mult == 1073741824 { 3 } else { 0 }
+    let num_part = if cut > 0 { s[0..s.len() - cut].trim().clone() } else { s.clone() }
+    let n = parse_u64_arg(num_part, flag)?
+    if mult == 1 {
+        n
+    } else if n > std.u64.MAX / mult {
+        fail err_hint("INVALID_ARGS", "Invalid value for $flag: overflow", "use a smaller size")
+    } else {
+        n * mult
+    }
+}
+
+fn parse_size_range(val: str) -> SizeRange fails { Error } {
+    let dots = val.find("..") catch { std.NotFound { .. } => val.len() }
+    if dots == val.len() {
+        let n = parse_size_number(val, "--size")?
+        return SizeRange { min: n, max: n, unbounded: false }
+    }
+    let left = val[0..dots].clone()
+    let right = val[dots + 2..val.len()].clone()
+    let min: u64 = if left.is_empty() { 0 } else { parse_size_number(left, "--size")? }
+    if right.is_empty() {
+        SizeRange { min: min, max: 0, unbounded: true }
+    } else {
+        let max = parse_size_number(right, "--size")?
+        if max < min {
+            fail err_hint("INVALID_ARGS", "Invalid --size range: reversed bounds", "use MIN..MAX with MIN <= MAX")
+        }
+        SizeRange { min: min, max: max, unbounded: false }
     }
 }
 
@@ -292,6 +361,44 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             o.quiet = true
         } else if name == "--verbose" {
             o.verbose = true
+        } else if name == "--name" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.find_name.push(v)
+        } else if name == "--path" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.find_path.push(v)
+        } else if name == "--size" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.find_size = parse_size_range(v)?
+            o.find_size_set = true
+        } else if name == "--empty" {
+            o.empty_only = true
+        } else if name == "--nonempty" {
+            o.nonempty_only = true
+        } else if name == "--changed" {
+            o.changed = true
+        } else if name == "--changed-base" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.changed_base = .Some(v)
+            o.changed = true
+        } else if name == "--modified-since" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.modified_since = .Some(v)
+        } else if name == "--mtime" {
+            o.mtime_only = true
+        } else if name == "--content" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.content_filters.push(v)
+        } else if name == "--regex" {
+            o.content_regex = true
+        } else if name == "--same-line" {
+            o.content_same_line = true
         } else if name == "--depth" {
             let v = need_value(args, i, inline, name)?
             consumed_next = inline is .None
@@ -379,8 +486,8 @@ pub fn validate_command(o: Options) -> () fails { Error } {
     if o.command.is_empty() {
         fail err_hint("INVALID_ARGS", "Missing command", "run agent-search --help for usage")
     }
-    if o.command != "glob" && o.command != "read" {
-        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, read")
+    if o.command != "glob" && o.command != "read" && o.command != "find" {
+        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, read, find")
     }
     if o.command == "glob" {
         if o.level_bits != 0 && o.level_bits != 1 {
@@ -419,6 +526,26 @@ pub fn validate_command(o: Options) -> () fails { Error } {
         if o.expect_hash is .Some(_) && (o.stdin_mode || o.args.len() > 1) {
             fail err_hint("INVALID_ARGS", "--expect-hash applies to a single read", "remove --expect-hash")
         }
+    } else if o.command == "find" {
+        if o.sort is .Some(_) {
+            fail err_hint("INVALID_ARGS", "--sort does not apply to find", "find results are rank-ordered")
+        }
+        if o.tree_summary || o.exhaustive || o.around is .Some(_) || o.complete_unit || o.raw || o.stdin_mode || o.expect_hash is .Some(_) || o.delta_from is .Some(_) || o.force {
+            fail err_hint("INVALID_ARGS", "Flag does not apply to find", "remove the incompatible flag")
+        }
+        if o.empty_only && o.nonempty_only {
+            fail err_hint("INVALID_ARGS", "--empty and --nonempty cannot be combined", "choose one")
+        }
+        if (o.content_regex || o.content_same_line) && o.content_filters.len() == 0 {
+            fail err_hint("INVALID_ARGS", "--regex and --same-line require --content", "add --content PATTERN")
+        }
+        if o.mtime_only && o.modified_since is .None {
+            fail err_hint("INVALID_ARGS", "--mtime requires --modified-since", "add --modified-since TIME")
+        }
+        let has_pred = o.find_name.len() > 0 || o.find_path.len() > 0 || o.exclude.len() > 0 || o.ext_filter.len() > 0 || o.type_filter.len() > 0 || o.find_size_set || o.depth_set || o.empty_only || o.nonempty_only || o.changed || o.modified_since is .Some(_) || o.content_filters.len() > 0
+        if o.args.len() == 0 && !has_pred {
+            fail err_hint("INVALID_ARGS", "find requires bare query words or at least one predicate", "pass words or flags such as --name, --content, or --modified-since")
+        }
     }
 }
 
@@ -448,6 +575,14 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
     } else if o.command == "read" {
         if o.budget is .None {
             o.budget = .Some(0)
+        }
+    } else if o.command == "find" {
+        let concept = o.args.len() > 0
+        if o.limit is .None {
+            o.limit = .Some(if concept { 10 } else { 100 })
+        }
+        if o.budget is .None {
+            o.budget = .Some(if concept { 1200 } else { 0 })
         }
     }
 }
