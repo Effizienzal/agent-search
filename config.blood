@@ -62,6 +62,8 @@ fn string_array(v: toml.Value, key: str) -> Option<Vec<str>> {
 fn default_limit_for(command: str) -> Option<u64> {
     if command == "glob" {
         .Some(200)
+    } else if command == "grep" {
+        .Some(50)
     } else if command == "read" {
         .Some(0)
     } else {
