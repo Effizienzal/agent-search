@@ -1,0 +1,407 @@
+namespace agent_search
+
+fn run_grep_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_grep(move o, root)?
+}
+
+fn cap_clear_grep() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn cap_out_grep() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn cap_err_grep() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+test "grep pattern modes and errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("Hello world\nhello there\nfoobar foo\na.b\naxb\n"))?
+        std.sys.Fs.write("/repo/src/b.txt", std.bytes.of_str("HELLO\n"))?
+
+        let rc = run_grep_args(["grep", "hello", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        assert out.contains("\"type\":\"grep\"")
+        assert out.contains("\"path\":\"src/a.txt\",\"line\":1,\"col\":1")
+        assert out.contains("\"path\":\"src/a.txt\",\"line\":2,\"col\":1")
+        assert out.contains("\"path\":\"src/b.txt\",\"line\":1,\"col\":1")
+        assert out.contains("\"text\":null")
+        assert out.contains("\"scope\":null")
+        assert out.contains("\"kind\":null")
+        assert out.contains("\"kind_method\":\"none\"")
+        assert out.contains("\"total\":3")
+        cap_clear_grep()
+
+        let rc2 = run_grep_args(["grep", "Hello", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        assert cap_out_grep()?.contains("\"total\":1")
+        cap_clear_grep()
+
+        let rc3 = run_grep_args(["grep", "-i", "Hello", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        assert cap_out_grep()?.contains("\"total\":3")
+        cap_clear_grep()
+
+        let rc4 = run_grep_args(["grep", "-F", "a.b", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc4 == 0
+        let out4 = cap_out_grep()?
+        assert out4.contains("\"total\":1")
+        assert out4.contains("\"line\":4")
+        cap_clear_grep()
+
+        let rc5 = run_grep_args(["grep", "a.b", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        assert cap_out_grep()?.contains("\"total\":2")
+        cap_clear_grep()
+
+        let rc6 = run_grep_args(["grep", "-w", "foo", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc6 == 0
+        let out6 = cap_out_grep()?
+        assert out6.contains("\"total\":1")
+        assert out6.contains("\"col\":8")
+        cap_clear_grep()
+
+        let rc7 = run_grep_args(["grep", "--regex", "h(e)llo", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc7 == 0
+        assert cap_out_grep()?.contains("\"total\":3")
+        cap_clear_grep()
+
+        let e = try { let _ = run_grep_args(["grep", "(a)\\1", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e.code == "PATTERN_COMPLEXITY"
+        cap_clear_grep()
+        let e2 = try { let _ = run_grep_args(["grep", "(?=a)", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e2.code == "PATTERN_COMPLEXITY"
+        cap_clear_grep()
+        let e3 = try { let _ = run_grep_args(["grep", "(?<=a)", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e3.code == "PATTERN_COMPLEXITY"
+        cap_clear_grep()
+        let e4 = try { let _ = run_grep_args(["grep", "[", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e4.code == "INVALID_REGEX"
+        cap_clear_grep()
+        let e5 = try { let _ = run_grep_args(["grep", "", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e5.code == "INVALID_PATTERN"
+        cap_clear_grep()
+        let e6 = try { let _ = run_grep_args(["grep", "x", "-F", "-E", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e6.code == "INVALID_ARGS"
+        cap_clear_grep()
+
+        let rc8 = run_grep_args(["grep", "", "--allow-empty-pattern", "--path", "src/a.txt", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc8 == 0
+        let out8 = cap_out_grep()?
+        // "Hello world" has 11 scalar positions (0..len inclusive).
+        assert out8.contains("\"line\":1,\"col\":1")
+        assert out8.contains("\"line\":1,\"col\":12")
+        assert out8.contains("\"total\":")
+        cap_clear_grep()
+    }
+}
+
+test "grep levels metadata scope and kind" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let code = "export function validateSession(user) {\n  const token = \"validateSession\";\n  // validateSession comment\n  return validateSession(user);\n}\n\nfunction other() {\n  return 1;\n}\n"
+        std.sys.Fs.write("/repo/src/code.ts", std.bytes.of_str(code))?
+        let long_line = "LONG"
+        for _i in 0..190 {
+            long_line.push("x")
+        }
+        let lines = "a\nb\nc\nd\ne\n$long_line\n"
+        std.sys.Fs.write("/repo/src/long.txt", std.bytes.of_str(lines))?
+
+        let rc = run_grep_args(["grep", "validateSession", "--scope", "--kind", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        assert out.contains("\"line\":1,\"col\":17")
+        assert out.contains("\"scope\":\"1-6\",\"scope_method\":\"heuristic\"")
+        assert out.contains("\"kind\":\"def\",\"kind_method\":\"heuristic\"")
+        assert out.contains("\"line\":2,\"col\":18")
+        assert out.contains("\"kind\":\"string\"")
+        assert out.contains("\"line\":3,\"col\":6")
+        assert out.contains("\"kind\":\"comment\"")
+        assert out.contains("\"line\":4,\"col\":10")
+        assert out.contains("\"kind\":\"use\"")
+        cap_clear_grep()
+
+        let rc2 = run_grep_args(["grep", "validateSession", "--filter-kind", "string,comment", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = cap_out_grep()?
+        assert out2.contains("\"kind\":\"string\"")
+        assert out2.contains("\"kind\":\"comment\"")
+        assert !out2.contains("\"kind\":\"def\"")
+        assert out2.contains("\"total\":2")
+        cap_clear_grep()
+
+        let rc3 = run_grep_args(["grep", "validateSession", "--snippet", "--snippet-lines", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = cap_out_grep()?
+        assert out3.contains("\"text\":\"export function validateSession(user) {\\n  const token = ")
+        assert out3.contains("\"expanded\":false")
+        assert out3.contains("\"complete_unit\":false")
+        cap_clear_grep()
+
+        let rc4 = run_grep_args(["grep", "validateSession", "--full", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc4 == 0
+        let out4 = cap_out_grep()?
+        assert out4.contains("\"expanded\":true")
+        assert out4.contains("\"complete_unit\":true")
+        assert out4.contains("return validateSession(user);\\n}")
+        cap_clear_grep()
+
+        let rc4b = run_grep_args(["grep", "LONG", "--full", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc4b == 0
+        let out4b = cap_out_grep()?
+        assert out4b.contains("\"reason\":\"boundary_unknown\"")
+        assert out4b.contains("\"expanded\":false")
+        assert out4b.contains("\"complete_unit\":false")
+        cap_clear_grep()
+
+        let rc5 = run_grep_args(["grep", "LONG", "--snippet", "--max-line-len", "10", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        let out5 = cap_out_grep()?
+        assert out5.contains("LONGxxxxxx…")
+        assert out5.contains("\"truncated\":true")
+        assert out5.contains("cap_reached:max_line_len")
+        assert out5.contains("\"untrusted_repo_content\":true")
+        cap_clear_grep()
+
+        let rc6 = run_grep_args(["grep", "LONG", "--metadata", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc6 == 0
+        let out6 = cap_out_grep()?
+        assert out6.contains("\"metadata\":{\"bytes\":")
+        assert out6.contains("\"lang\":\"other\"")
+        assert out6.contains("\"encoding\":\"utf-8\"")
+        assert out6.contains("\"eol\":\"lf\"")
+        assert out6.contains("\"hash\":\"b3:")
+        cap_clear_grep()
+
+        let rc7 = run_grep_args(["grep", "validateSession", "--kind", "--snippet", "--snippet-lines", "0", "--metadata", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc7 == 0
+        let out7 = cap_out_grep()?
+        assert out7.contains("src/code.ts:1 | def")
+        assert out7.contains("UNTRUSTED REPOSITORY CONTENT BEGIN ")
+        assert out7.contains("UNTRUSTED REPOSITORY CONTENT END ")
+        assert out7.contains("meta: bytes=")
+        assert out7.contains("completed:true total:4 shown:4")
+        cap_clear_grep()
+
+        let rc8 = run_grep_args(["grep", "validateSession", "--kind", "--root", "/repo", "--format", "tsv"], "/repo")?
+        assert rc8 == 0
+        let out8 = cap_out_grep()?
+        let err8 = cap_err_grep()?
+        assert err8.starts_with("# meta: {")
+        assert out8.contains("src/code.ts\t1\t17\t-\tnone\tdef\theuristic\t-\tfalse\t-")
+        cap_clear_grep()
+
+        let rc9 = run_grep_args(["grep", "validateSession", "--root", "/repo", "--format", "text", "--render", "grammar"], "/repo")?
+        assert rc9 == 0
+        let out9 = cap_out_grep()?
+        assert out9.contains("@src/code.ts:1")
+        assert out9.contains("#done c:true")
+        cap_clear_grep()
+        let e = try { let _ = run_grep_args(["grep", "validateSession", "--render", "grammar", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e.code == "INVALID_ARGS"
+        cap_clear_grep()
+    }
+}
+
+test "grep counts filters limits and budget" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("foo\nfoo bar\nbar\n"))?
+        std.sys.Fs.write("/repo/src/b.ts", std.bytes.of_str("foo\n"))?
+        std.sys.Fs.write("/repo/src/c.py", std.bytes.of_str("foo foo foo\nfoo\n"))?
+
+        let rc = run_grep_args(["grep", "foo", "--counts", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        let ic = out.find("src/c.py") catch { std.NotFound { .. } => 99999 }
+        let ia = out.find("src/a.ts") catch { std.NotFound { .. } => 99999 }
+        let ib = out.find("src/b.ts") catch { std.NotFound { .. } => 99999 }
+        assert ic < ia
+        assert ia < ib
+        assert out.contains("\"type\":\"grep_count\",\"path\":\"src/c.py\",\"count\":4")
+        assert out.contains("\"type\":\"grep_count\",\"path\":\"src/a.ts\",\"count\":2")
+        assert out.contains("\"mode\":\"counts\"")
+        assert out.contains("\"total\":7")
+        assert out.contains("\"shown\":3")
+        assert out.contains("\"omitted\":0")
+        cap_clear_grep()
+
+        let rcl = run_grep_args(["grep", "foo", "--counts", "--limit", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rcl == 0
+        let outcl = cap_out_grep()?
+        assert outcl.contains("src/c.py")
+        assert outcl.contains("\"shown\":1")
+        assert outcl.contains("\"omitted\":3")
+        assert outcl.contains("\"truncated\":true")
+        cap_clear_grep()
+
+        let rc2 = run_grep_args(["grep", "foo", "--ext", "ts", "--exclude", "*b.ts", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = cap_out_grep()?
+        assert out2.contains("src/a.ts")
+        assert !out2.contains("src/b.ts")
+        assert !out2.contains("src/c.py")
+        assert out2.contains("\"total\":2")
+        cap_clear_grep()
+
+        let rc3 = run_grep_args(["grep", "foo", "--type", "python", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = cap_out_grep()?
+        assert out3.contains("src/c.py")
+        assert !out3.contains("src/a.ts")
+        cap_clear_grep()
+
+        let rc4 = run_grep_args(["grep", "foo", "--path", "src/a.ts", "--per-file", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc4 == 0
+        let out4 = cap_out_grep()?
+        assert out4.contains("\"shown\":1")
+        assert out4.contains("\"total\":2")
+        assert out4.contains("\"omitted\":1")
+        assert out4.contains("\"truncated\":true")
+        cap_clear_grep()
+
+        let rc5 = run_grep_args(["grep", "foo", "--limit", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        let out5 = cap_out_grep()?
+        assert out5.contains("\"completed\":true")
+        assert out5.contains("\"total\":7")
+        assert out5.contains("\"shown\":1")
+        assert out5.contains("\"omitted\":6")
+        cap_clear_grep()
+
+        let rc6 = run_grep_args(["grep", "foo", "--sort", "none", "--limit", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc6 == 0
+        let out6 = cap_out_grep()?
+        assert out6.contains("\"completed\":false")
+        assert out6.contains("\"total\":null")
+        assert out6.contains("time_sensitive")
+        cap_clear_grep()
+
+        let e = try { let _ = run_grep_args(["grep", "foo", "--budget", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e.code == "RESOURCE_LIMIT"
+        cap_clear_grep()
+
+        let rc6b = run_grep_args(["grep", "foo", "--budget", "200", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc6b == 0
+        let out6b = cap_out_grep()?
+        assert out6b.contains("cap_reached:budget")
+        assert out6b.contains("\"truncated\":true")
+        cap_clear_grep()
+
+        let e2 = try { let _ = run_grep_args(["grep", "foo", "--sort", "mtime", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e2.code == "INVALID_ARGS"
+        cap_clear_grep()
+        let rc7 = run_grep_args(["grep", "zzz", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc7 == 1
+        let out7 = cap_out_grep()?
+        assert out7.contains("\"completed\":true")
+        assert out7.contains("\"total\":0")
+        assert out7.contains("\"shown\":0")
+        cap_clear_grep()
+    }
+}
+
+test "grep safety traversal encodings and explicit operands" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/node_modules/pkg")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("needle\n"))?
+        std.sys.Fs.write("/repo/src/ignored.ts", std.bytes.of_str("needle\n"))?
+        std.sys.Fs.write("/repo/.gitignore", std.bytes.of_str("ignored.ts\n"))?
+        std.sys.Fs.write("/repo/node_modules/pkg/index.js", std.bytes.of_str("needle\n"))?
+        std.sys.Fs.write("/repo/.git/config", std.bytes.of_str("needle token\n"))?
+        std.sys.Fs.write("/repo/.env", std.bytes.of_str("NEEDLE=1\n"))?
+        let bin = std.bytes.Bytes.new()
+        bin.push_byte(0)
+        bin.push_str("needle\n")
+        std.sys.Fs.write("/repo/src/bin.dat", bin.into_vec())?
+        let u16 = std.bytes.Bytes.new()
+        u16.push_byte(0xff)
+        u16.push_byte(0xfe)
+        for b in 0.."needle\n".len() {
+            let ch = "needle\n".byte(b)
+            u16.push_byte(ch)
+            u16.push_byte(0)
+        }
+        std.sys.Fs.write("/repo/src/u16.txt", u16.into_vec())?
+
+        let rc = run_grep_args(["grep", "needle", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        assert out.contains("src/a.ts")
+        assert out.contains("src/u16.txt")
+        assert !out.contains("ignored.ts")
+        assert !out.contains("node_modules")
+        assert !out.contains(".git")
+        assert !out.contains(".env")
+        assert !out.contains("bin.dat")
+        assert out.contains("\"ignored\":2")
+        assert out.contains("\"binary\":1")
+        assert out.contains("\"generated\":1")
+        assert out.contains("\"hidden\":2")
+        assert out.contains("\"sensitive\":0")
+        cap_clear_grep()
+
+        let rc2 = run_grep_args(["grep", "needle", "--root", "/repo", "--hidden", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = cap_out_grep()?
+        assert out2.contains("\"sensitive\":1")
+        assert !out2.contains("SECRET")
+        assert !out2.contains("NEEDLE=1")
+        cap_clear_grep()
+
+        let rc3 = run_grep_args(["grep", "needle", "node_modules/pkg", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = cap_out_grep()?
+        assert out3.contains("node_modules/pkg/index.js")
+        assert out3.contains("\"total\":1")
+        cap_clear_grep()
+
+        let rc4 = run_grep_args(["grep", "needle", ".git", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc4 == 1
+        let out4 = cap_out_grep()?
+        assert out4.contains("\"total\":0")
+        assert out4.contains("\"ignored\":1")
+        assert !out4.contains(".git/config")
+        cap_clear_grep()
+
+        let rc5 = run_grep_args(["grep", "NEEDLE", ".env", "--metadata", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc5 == 0
+        let out5 = cap_out_grep()?
+        assert out5.contains("\"path\":\".env\"")
+        assert out5.contains("\"sensitive\":true")
+        assert out5.contains("\"untrusted_repo_content\":false")
+        cap_clear_grep()
+
+        let rc6 = run_grep_args(["grep", "needle", "--encoding", "none", "--path", "src/bin.dat", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc6 == 0
+        let out6 = cap_out_grep()?
+        assert out6.contains("src/bin.dat")
+        assert out6.contains("\"total\":1")
+        assert out6.contains("control_chars")
+        cap_clear_grep()
+
+        let e = try { let _ = run_grep_args(["grep", "needle", "src/missing.ts", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e.code == "PATH_NOT_FOUND"
+        cap_clear_grep()
+        let e2 = try { let _ = run_grep_args(["grep", "needle", "../outside", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e2.code == "PATH_ESCAPE"
+        cap_clear_grep()
+        let rc7 = run_grep_args(["grep", "needle", "--root", "/repo", "--format", "tsv"], "/repo")?
+        assert rc7 == 0
+        assert cap_err_grep()?.starts_with("# meta: {")
+        let tsv = cap_out_grep()?
+        assert tsv.contains("src/a.ts\t1\t1\t")
+        cap_clear_grep()
+    }
+}

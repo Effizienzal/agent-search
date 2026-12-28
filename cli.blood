@@ -96,6 +96,26 @@ pub struct Options {
     pub content_regex: bool = false
     pub content_same_line: bool = false
 
+    // Grep-specific options.
+    pub fixed: bool = false
+    pub fixed_set: bool = false
+    pub regex_mode: bool = false
+    pub regex_set: bool = false
+    pub ignore_case: bool = false
+    pub smart_case: bool = true
+    pub word: bool = false
+    pub allow_empty_pattern: bool = false
+    pub scope: bool = false
+    pub counts: bool = false
+    pub kind: bool = false
+    pub filter_kind: Vec<str> = Vec.new<str>()
+    pub path_filter: Vec<str> = Vec.new<str>()
+    pub encoding: str = "auto"
+    pub max_line_len: u64 = 160
+    pub max_line_len_set: bool = false
+    pub per_file: u64 = 0
+    pub grep_flag_used: bool = false
+
     pub help: bool = false
     pub version: bool = false
     pub config_warnings: Vec<str> = Vec.new<str>()
@@ -244,6 +264,74 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             o.help = true
         } else if name == "--version" || name == "-V" {
             o.version = true
+        } else if name == "--fixed" || name == "-F" {
+            if o.regex_set {
+                fail err_hint("INVALID_ARGS", "Conflicting pattern flags: --fixed and --regex", "pass only one of -F or -E")
+            }
+            o.fixed = true
+            o.fixed_set = true
+            o.grep_flag_used = true
+        } else if name == "--regex" || name == "-E" {
+            if o.fixed_set {
+                fail err_hint("INVALID_ARGS", "Conflicting pattern flags: --fixed and --regex", "pass only one of -F or -E")
+            }
+            o.regex_mode = true
+            o.regex_set = true
+            o.content_regex = true
+            if name == "-E" {
+                o.grep_flag_used = true
+            }
+        } else if name == "--smart-case" || name == "-S" {
+            o.smart_case = true
+            o.grep_flag_used = true
+        } else if name == "--ignore-case" || name == "-i" {
+            o.ignore_case = true
+            o.grep_flag_used = true
+        } else if name == "--word" || name == "-w" {
+            o.word = true
+            o.grep_flag_used = true
+        } else if name == "--allow-empty-pattern" {
+            o.allow_empty_pattern = true
+            o.grep_flag_used = true
+        } else if name == "--scope" {
+            o.scope = true
+            o.grep_flag_used = true
+        } else if name == "--counts" {
+            o.counts = true
+            o.grep_flag_used = true
+        } else if name == "--kind" {
+            o.kind = true
+            o.grep_flag_used = true
+        } else if name == "--filter-kind" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.kind = true
+            o.grep_flag_used = true
+            push_csv(mut o.filter_kind, v)
+        } else if name == "--path" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.path_filter.push(v.clone())
+            o.find_path.push(v)
+        } else if name == "--encoding" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v != "auto" && v != "utf-8" && v != "utf-16" && v != "none" {
+                fail err_hint("INVALID_ARGS", "Invalid --encoding: $v", "use auto, utf-8, utf-16, or none")
+            }
+            o.grep_flag_used = true
+            o.encoding = v
+        } else if name == "--max-line-len" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.max_line_len = parse_u64_arg(v, name)?
+            o.max_line_len_set = true
+            o.grep_flag_used = true
+        } else if name == "--per-file" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            o.per_file = parse_u64_arg(v, name)?
+            o.grep_flag_used = true
         } else if name == "--root" {
             o.root = .Some(need_value(args, i, inline, name)?)
             consumed_next = inline is .None
@@ -372,10 +460,6 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             let v = need_value(args, i, inline, name)?
             consumed_next = inline is .None
             o.find_name.push(v)
-        } else if name == "--path" {
-            let v = need_value(args, i, inline, name)?
-            consumed_next = inline is .None
-            o.find_path.push(v)
         } else if name == "--size" {
             let v = need_value(args, i, inline, name)?
             consumed_next = inline is .None
@@ -402,8 +486,6 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             let v = need_value(args, i, inline, name)?
             consumed_next = inline is .None
             o.content_filters.push(v)
-        } else if name == "--regex" {
-            o.content_regex = true
         } else if name == "--same-line" {
             o.content_same_line = true
         } else if name == "--depth" {
@@ -493,13 +575,31 @@ pub fn validate_command(o: Options) -> () fails { Error } {
     if o.command.is_empty() {
         fail err_hint("INVALID_ARGS", "Missing command", "run agent-search --help for usage")
     }
-    if o.command != "glob" && o.command != "read" && o.command != "cache" && o.command != "find" {
-        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, read, find, cache, mcp")
+    if o.command != "glob" && o.command != "read" && o.command != "cache" && o.command != "find" && o.command != "grep" {
+        fail err_hint("INVALID_ARGS", "Unsupported command: ${o.command}", "supported commands: glob, grep, read, find, cache, mcp")
     }
     if o.max_age_days_set && o.command != "cache" {
         fail err_hint("INVALID_ARGS", "--max-age-days applies only to cache prune", "remove --max-age-days")
     }
-    if o.command == "glob" {
+    if o.command == "grep" {
+        if o.fixed_set && o.regex_set {
+            fail err_hint("INVALID_ARGS", "Conflicting pattern flags: --fixed and --regex", "pass only one of -F or -E")
+        }
+        if o.sort is .Some(v) {
+            if v != "path" && v != "none" {
+                fail err_hint("INVALID_ARGS", "Invalid --sort for grep: $v", "use path or none")
+            }
+        }
+        if o.tree_summary || o.exhaustive || o.depth_set || o.around is .Some(_) || o.complete_unit || o.raw || o.stdin_mode || o.expect_hash is .Some(_) || o.delta_from is .Some(_) || o.force || o.max_file_bytes_set || o.max_bytes_set || o.max_lines_set || o.max_line_chars_set || o.max_total_bytes_set {
+            fail err_hint("INVALID_ARGS", "Flag does not apply to grep", "remove the glob/read-specific flag")
+        }
+        if o.args.len() == 0 {
+            fail err_hint("INVALID_ARGS", "grep requires a pattern", "usage: agent-search grep PATTERN [PATH...]")
+        }
+    } else if o.command == "glob" {
+        if o.grep_flag_used {
+            fail err_hint("INVALID_ARGS", "Grep-only flag used with glob", "remove the grep-specific flag")
+        }
         if o.level_bits != 0 && o.level_bits != 1 {
             fail err_hint("INVALID_ARGS", "glob supports only --level location", "use --loc or omit --level")
         }
@@ -515,6 +615,9 @@ pub fn validate_command(o: Options) -> () fails { Error } {
             fail err_hint("INVALID_ARGS", "Read-only flag used with glob", "remove the read-specific flag")
         }
     } else if o.command == "read" {
+        if o.grep_flag_used {
+            fail err_hint("INVALID_ARGS", "Grep-only flag used with read", "remove the grep-specific flag")
+        }
         if o.level_bits != 0 && o.level_bits != 3 {
             fail err_hint("INVALID_ARGS", "read supports only --level full", "use --full, or exact path:range selectors")
         }
@@ -592,6 +695,16 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
     if o.command == "glob" {
         if o.limit is .None {
             o.limit = .Some(200)
+        }
+        if o.sort is .None {
+            o.sort = .Some("path".clone())
+        }
+        if o.budget is .None {
+            o.budget = .Some(0)
+        }
+    } else if o.command == "grep" {
+        if o.limit is .None {
+            o.limit = .Some(50)
         }
         if o.sort is .None {
             o.sort = .Some("path".clone())

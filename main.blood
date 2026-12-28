@@ -102,6 +102,13 @@ fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.
                     2
                 }
             }
+        } else if cmd == "grep" {
+            try { run_grep(move opts, root)? } catch {
+                e => {
+                    emit_error(e, cmd, fmt)
+                    2
+                }
+            }
         } else if cmd == "find" {
             try { run_find(move opts, root)? } catch {
                 e => {
