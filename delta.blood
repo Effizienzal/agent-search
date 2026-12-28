@@ -1,0 +1,193 @@
+namespace agent_search
+
+pub fn delta_token_for(path_rel: str, returned: str, content: str) -> str {
+    let payload = ""
+    payload.push(path_rel)
+    payload.push("\n")
+    payload.push(returned)
+    payload.push("\n")
+    payload.push(content)
+    blake3_token(std.bytes.of_str(payload))
+}
+
+pub fn resolve_cache_dir(o: Options, root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let raw = ""
+    if o.cache_dir is .Some(cd) {
+        raw = expand_tilde(cd)
+    } else {
+        let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if !xdg.is_empty() {
+            raw = xdg.clone()
+            raw.push("/agent-search")
+        } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() {
+                raw = ".agent-search-cache".clone()
+            } else {
+                raw = home.clone()
+                raw.push("/.cache/agent-search")
+            }
+        }
+    }
+    let cwd_res: Option<str> = try { Option.Some(std.sys.Fs.resolve(".")?) } catch { _ => .None }
+    let cwd = cwd_res ?? "/"
+    let abs = if is_abs_path(raw) { raw.clone() } else { abs_join(cwd, raw) }
+    let resolved: Option<str> = try { Option.Some(std.sys.Fs.resolve(abs)?) } catch { _ => .None }
+    let norm = if resolved is .Some(rp) { normalize_abs_lexical(rp) } else { normalize_abs_lexical(abs) }
+    if is_under_abs(norm, root) || norm == root {
+        fail err_hint("INVALID_ARGS", "Cache directory resolves inside --root: $norm", "place the cache outside the repository")
+    }
+    norm
+}
+
+fn delta_file(cd: str, token: str) -> str {
+    let hex = if token.starts_with("b3:") { token[3..token.len()].clone() } else { token.clone() }
+    let out = cd.clone()
+    out.push("/delta/")
+    out.push(hex)
+    out
+}
+
+pub fn delta_store_write(cd: str, o: Options, token: str, path_rel: str, returned: str, content: str) needs { std.sys.Fs } {
+    if o.cache != "auto" || cd.is_empty() {
+        return
+    }
+    let dir = cd.clone()
+    dir.push("/delta")
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let file = delta_file(cd, token)
+    let data = std.bytes.Bytes.new()
+    data.push_str(path_rel)
+    data.push_str("\n")
+    data.push_str(returned)
+    data.push_str("\n")
+    data.push_str(content)
+    let vec = data.into_vec()
+    let _ = try { std.sys.Fs.write_atomic(file, vec)? } catch { _ => () }
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+pub struct DeltaEntry {
+    pub found: bool = false
+    pub corrupt: bool = false
+    pub path: str = ""
+    pub returned: str = ""
+    pub content: str = ""
+}
+
+pub fn delta_store_lookup(cd: str, token: str) -> DeltaEntry needs { std.sys.Fs } {
+    if cd.is_empty() {
+        return DeltaEntry {}
+    }
+    let file = delta_file(cd, token)
+    let text = read_text_opt(file) ?? return DeltaEntry {}
+    let nl1 = text.find("\n") catch { std.NotFound { .. } => return DeltaEntry { found: true, corrupt: true } }
+    let nl2 = text.find_from("\n", nl1 + 1) catch { std.NotFound { .. } => return DeltaEntry { found: true, corrupt: true } }
+    let p = text[0..nl1].clone()
+    let r = text[nl1 + 1..nl2].clone()
+    let c = text[nl2 + 1..text.len()].clone()
+    let check = delta_token_for(p, r, c)
+    if check != token {
+        let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
+        return DeltaEntry { found: true, corrupt: true }
+    }
+    DeltaEntry { found: true, corrupt: false, path: p, returned: r, content: c }
+}
+
+pub fn delta_evict(cd: str, token: str) needs { std.sys.Fs } {
+    if cd.is_empty() {
+        return
+    }
+    let file = delta_file(cd, token)
+    let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
+}
+
+pub struct DeltaApplied {
+    pub content: str = ""
+    pub omitted: Vec<OmittedRange> = Vec.new<OmittedRange>()
+}
+
+pub fn apply_delta(old_start: u64, old_end: u64, old_content: str, new_start: u64, new_end: u64, new_content: str) -> DeltaApplied {
+    let old_n = if old_end >= old_start { old_end - old_start + 1 } else { 0 }
+    let new_n = if new_end >= new_start { new_end - new_start + 1 } else { 0 }
+    if new_n == 0 {
+        return DeltaApplied { content: "".clone(), omitted: Vec.new<OmittedRange>() }
+    }
+    if old_n == 0 || old_n * new_n > 1000000 {
+        return DeltaApplied { content: new_content.clone(), omitted: Vec.new<OmittedRange>() }
+    }
+    let old_lines = split_keep_lines(old_content, old_n)
+    let new_lines = split_keep_lines(new_content, new_n)
+    let on = old_lines.len()
+    let nn = new_lines.len()
+    let m = nn + 1
+    let dp = Vec.filled<u32>((on + 1) * m, 0u32)
+    let i = on
+    while i > 0 {
+        i = i - 1
+        let j = nn
+        while j > 0 {
+            j = j - 1
+            let idx = i * m + j
+            if old_lines[i] == new_lines[j] {
+                dp[idx] = dp[(i + 1) * m + (j + 1)] + 1
+            } else {
+                let a = dp[(i + 1) * m + j]
+                let b = dp[i * m + j + 1]
+                dp[idx] = if a >= b { a } else { b }
+            }
+        }
+    }
+    let matched_new = Vec.filled<bool>(nn, false)
+    let matched_old = Vec.filled<i64>(nn, -1)
+    let ii: u64 = 0
+    let jj: u64 = 0
+    while ii < on && jj < nn {
+        if old_lines[ii] == new_lines[jj] {
+            matched_new[jj] = true
+            matched_old[jj] = ii.to_i64()
+            ii = ii + 1
+            jj = jj + 1
+        } else {
+            let down = dp[(ii + 1) * m + jj]
+            let right = dp[ii * m + jj + 1]
+            if down >= right {
+                ii = ii + 1
+            } else {
+                jj = jj + 1
+            }
+        }
+    }
+    let added = Vec.new<str>()
+    for k in 0..nn {
+        if !matched_new[k] {
+            added.push(new_lines[k].clone())
+        }
+    }
+    let acontent = join_lines(added)
+    let omitted = Vec.new<OmittedRange>()
+    let k: u64 = 0
+    while k < nn {
+        if matched_new[k] {
+            let j0 = k
+            let o0 = matched_old[k].to_u64()
+            let prev_o = o0
+            let kk = k + 1
+            while kk < nn && matched_new[kk] && matched_old[kk].to_u64() == prev_o + 1 {
+                prev_o = prev_o + 1
+                kk = kk + 1
+            }
+            let j1 = kk - 1
+            let old_range = "${old_start + o0}-${old_start + prev_o}"
+            let new_range = "${new_start + j0}-${new_start + j1}"
+            omitted.push(OmittedRange { old: old_range, new: new_range })
+            k = kk
+        } else {
+            k = k + 1
+        }
+    }
+    DeltaApplied { content: acontent, omitted: omitted }
+}

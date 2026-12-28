@@ -1,0 +1,454 @@
+namespace agent_search
+
+@derive(Copy)
+pub struct SkipCounts {
+    pub ignored: u64 = 0
+    pub hidden: u64 = 0
+    pub binary: u64 = 0
+    pub generated: u64 = 0
+    pub too_large: u64 = 0
+    pub permission_denied: u64 = 0
+    pub sensitive: u64 = 0
+}
+
+pub fn skip_add(mut c: SkipCounts, code: u8) {
+    if code == 1 {
+        c.ignored = c.ignored + 1
+    } else if code == 2 {
+        c.hidden = c.hidden + 1
+    } else if code == 3 {
+        c.sensitive = c.sensitive + 1
+    } else if code == 4 {
+        c.generated = c.generated + 1
+    } else if code == 5 {
+        c.binary = c.binary + 1
+    } else if code == 6 {
+        c.too_large = c.too_large + 1
+    } else if code == 7 {
+        c.permission_denied = c.permission_denied + 1
+    }
+}
+
+pub fn skip_total(c: SkipCounts) -> u64 {
+    c.ignored + c.hidden + c.binary + c.generated + c.too_large + c.permission_denied + c.sensitive
+}
+
+pub struct IgnoreRule {
+    pub base: str
+    pub pattern: GlobPattern
+    pub negation: bool
+}
+
+pub struct IgnoreSet {
+    pub rules: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+    pub generated: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+}
+
+fn read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+fn parse_ignore_lines(mut set: IgnoreSet, base: str, text: str) {
+    let lines = split_raw_lines(text)
+    for i in 0..lines.len() {
+        let raw = strip_cr(lines[i])
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let line = trimmed.clone()
+        if line.starts_with("\\#") {
+            line = line[1..line.len()].clone()
+        }
+        let neg = line.starts_with("!")
+        if neg {
+            line = line[1..line.len()].clone()
+            if line.is_empty() {
+                continue
+            }
+        }
+        let pats = compile_glob(line, false)
+        for p in move pats {
+            set.rules.push(IgnoreRule { base: base.clone(), pattern: p, negation: neg })
+        }
+    }
+}
+
+fn parse_gitattributes(mut set: IgnoreSet, base: str, text: str) {
+    let lines = split_raw_lines(text)
+    for i in 0..lines.len() {
+        let raw = strip_cr(lines[i])
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let fields = trimmed.split(" ")
+        if fields.len() < 2 {
+            continue
+        }
+        let pat = fields[0].trim()
+        let generated = false
+        for fi in 1..fields.len() {
+            let f = fields[fi].trim()
+            if f.is_empty() {
+                continue
+            }
+            if f == "linguist-generated" || f == "linguist-generated=true" || f == "linguist-vendored" || f == "linguist-vendored=true" {
+                generated = true
+            }
+        }
+        if generated {
+            let pats = compile_glob(pat, false)
+            for p in move pats {
+                set.generated.push(IgnoreRule { base: base.clone(), pattern: p, negation: false })
+            }
+        }
+    }
+}
+
+pub fn add_config_patterns(mut set: IgnoreSet, patterns: Vec<str>) {
+    for i in 0..patterns.len() {
+        let raw = patterns[i].trim()
+        if raw.is_empty() {
+            continue
+        }
+        let neg = raw.starts_with("!")
+        let line = if neg { raw[1..raw.len()].clone() } else { raw.clone() }
+        let pats = compile_glob(line, false)
+        for p in move pats {
+            set.rules.push(IgnoreRule { base: "".clone(), pattern: p, negation: neg })
+        }
+    }
+}
+
+pub fn load_ignore_dir(mut set: IgnoreSet, dir_abs: str, base: str) needs { std.sys.Fs } {
+    let p1 = dir_abs.clone()
+    p1.push("/.gitignore")
+    if read_small(p1) is .Some(t) {
+        parse_ignore_lines(mut set, base.clone(), t)
+    }
+    let p2 = dir_abs.clone()
+    p2.push("/.ignore")
+    if read_small(p2) is .Some(t) {
+        parse_ignore_lines(mut set, base.clone(), t)
+    }
+    let p3 = dir_abs.clone()
+    p3.push("/.agent-searchignore")
+    if read_small(p3) is .Some(t) {
+        parse_ignore_lines(mut set, base.clone(), t)
+    }
+    let p4 = dir_abs.clone()
+    p4.push("/.gitattributes")
+    if read_small(p4) is .Some(t) {
+        parse_gitattributes(mut set, base.clone(), t)
+    }
+}
+
+fn rule_matches(r: IgnoreRule, rel: str, is_dir: bool) -> bool {
+    let sub = ""
+    if r.base.is_empty() {
+        sub = rel.clone()
+    } else if rel.len() > r.base.len() && rel.starts_with(r.base) && rel.byte(r.base.len()) == 0x2f {
+        sub = rel[r.base.len() + 1..rel.len()].clone()
+    } else {
+        return false
+    }
+    let opts = GlobOptions { hidden: true }
+    glob_matches(r.pattern, sub, is_dir, opts)
+}
+
+fn is_vendor_dir(name: str) -> bool {
+    name == "node_modules"
+        || name == "vendor"
+        || name == "dist"
+        || name == "build"
+        || name == "target"
+        || name == ".venv"
+        || name == "__pycache__"
+        || name == "coverage"
+}
+
+fn is_lockfile(name: str) -> bool {
+    if name == "package-lock.json" || name == "npm-shrinkwrap.json" || name == "yarn.lock"
+        || name == "pnpm-lock.yaml" || name == "Cargo.lock" || name == "go.sum"
+        || name == "Gopkg.lock" || name == "poetry.lock" || name == "Pipfile.lock"
+        || name == "composer.lock" || name == "Gemfile.lock" || name == "flake.lock"
+        || name == "bun.lock" || name == "bun.lockb" || name == "uv.lock"
+        || name == "gradle.lockfile" {
+        return true
+    }
+    name.ends_with(".lock")
+}
+
+fn is_generated_name(name: str) -> bool {
+    name.ends_with(".min.js") || name.ends_with(".min.css") || name.ends_with(".map")
+}
+
+/// Returns 0 include, 1 ignored, 2 hidden, 3 sensitive, 4 generated.
+pub fn classify_path(rel: str, is_dir: bool, o: Options, set: IgnoreSet, exclude_sensitive: bool) -> u8 {
+    if is_vcs_path(rel) {
+        return 1
+    }
+    if !o.no_ignore {
+        let ignored = false
+        for i in 0..set.rules.len() {
+            let r = set.rules[i]
+            if rule_matches(r, rel, is_dir) {
+                ignored = !r.negation
+            }
+        }
+        if ignored {
+            return 1
+        }
+    }
+    let base = basename(rel)
+    if !o.hidden && base.len() > 0 && base.byte(0) == 0x2e {
+        return 2
+    }
+    if exclude_sensitive && is_sensitive_path(rel) {
+        return 3
+    }
+    if !o.no_ignore {
+        if is_dir && is_vendor_dir(base) {
+            return 4
+        }
+        if !is_dir && (is_lockfile(base) || is_generated_name(base)) {
+            return 4
+        }
+        for i in 0..set.generated.len() {
+            if rule_matches(set.generated[i], rel, is_dir) {
+                return 4
+            }
+        }
+    }
+    0
+}
+
+pub struct WalkedEntry {
+    pub rel: str
+    pub abs: str
+    pub size: u64
+    pub mtime_ns: i64
+    pub is_dir: bool
+    pub sensitive: bool
+}
+
+pub struct ListOutcome {
+    pub ok: bool
+    pub denied: bool
+    pub entries: Vec<std.sys.DirEntry>
+}
+
+fn list_safe(dir: str) -> ListOutcome needs { std.sys.Fs } {
+    try {
+        let es = std.sys.Fs.list(dir)?
+        ListOutcome { ok: true, denied: false, entries: es }
+    } catch {
+        e => match e.kind {
+            .Denied => ListOutcome { ok: false, denied: true, entries: Vec.new() },
+            .NotPermitted => ListOutcome { ok: false, denied: true, entries: Vec.new() },
+            _ => ListOutcome { ok: false, denied: false, entries: Vec.new() },
+        }
+    }
+}
+
+pub struct StatOutcome {
+    pub ok: bool
+    pub denied: bool
+    pub stat: std.sys.Stat
+}
+
+fn stat_safe(path: str) -> StatOutcome needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        StatOutcome { ok: true, denied: false, stat: st }
+    } catch {
+        e => match e.kind {
+            .Denied => StatOutcome { ok: false, denied: true, stat: std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } },
+            .NotPermitted => StatOutcome { ok: false, denied: true, stat: std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } },
+            _ => StatOutcome { ok: false, denied: false, stat: std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } },
+        }
+    }
+}
+
+pub struct ResolveOutcome {
+    pub ok: bool
+    pub path: str
+}
+
+fn resolve_safe(path: str) -> ResolveOutcome needs { std.sys.Fs } {
+    try { ResolveOutcome { ok: true, path: std.sys.Fs.resolve(path)? } } catch {
+        _ => ResolveOutcome { ok: false, path: "" }
+    }
+}
+
+pub struct WalkState {
+    pub entries: Vec<WalkedEntry> = Vec.new<WalkedEntry>()
+    pub counts: SkipCounts = SkipCounts {}
+    pub ignore: IgnoreSet = IgnoreSet {}
+    pub files_scanned: u64 = 0
+    pub entries_enumerated: u64 = 0
+    pub timed_out: bool = false
+    pub deadline_ns: u64 = 0
+    pub timed: bool = false
+    pub visited_dirs: Vec<str> = Vec.new<str>()
+    pub exclude_sensitive: bool = false
+}
+
+fn deadline_hit(state: WalkState) -> bool {
+    state.timed && std.perf.now_ns() >= state.deadline_ns
+}
+
+fn walk_dir(root: str, dir_rel: str, dir_abs: str, dir_depth: u64, o: Options, mut state: WalkState) needs { std.sys.Fs } {
+    if deadline_hit(state) {
+        state.timed_out = true
+        return
+    }
+    if !o.depth.unbounded && dir_depth >= o.depth.max {
+        return
+    }
+    let lo = list_safe(dir_abs)
+    if !lo.ok {
+        if lo.denied {
+            state.counts.permission_denied = state.counts.permission_denied + 1
+        } else {
+            state.counts.ignored = state.counts.ignored + 1
+        }
+        return
+    }
+    let es = lo.entries
+    for k in 0..es.len() {
+        if deadline_hit(state) {
+            state.timed_out = true
+            return
+        }
+        let name = es[k].name
+        let entry_kind = es[k].kind
+        let rel = join_rel(dir_rel, name)
+        let entry_depth = dir_depth + 1
+        let abs = dir_abs.clone()
+        abs.push("/")
+        abs.push(name)
+        state.entries_enumerated = state.entries_enumerated + 1
+
+        if entry_kind is .Symlink {
+            // Classify the link path itself first for name-based ignores.
+            let link_code = classify_path(rel, false, o, state.ignore, state.exclude_sensitive)
+            if link_code == 1 {
+                state.counts.ignored = state.counts.ignored + 1
+                continue
+            }
+            let ro = resolve_safe(abs)
+            if !ro.ok {
+                state.counts.ignored = state.counts.ignored + 1
+                continue
+            }
+            let target = ro.path
+            let inside = is_under_abs(target, root)
+            if !inside && !(o.follow && o.allow_escape) {
+                state.counts.ignored = state.counts.ignored + 1
+                continue
+            }
+            if !o.follow {
+                state.counts.ignored = state.counts.ignored + 1
+                continue
+            }
+            let so = stat_safe(target)
+            if !so.ok {
+                if so.denied { state.counts.permission_denied = state.counts.permission_denied + 1 } else { state.counts.ignored = state.counts.ignored + 1 }
+                continue
+            }
+            let st = so.stat
+            let target_is_dir = st.kind is .Dir
+            let target_is_file = st.kind is .File
+            if !target_is_dir && !target_is_file {
+                state.counts.ignored = state.counts.ignored + 1
+                continue
+            }
+            let code = classify_path(rel, target_is_dir, o, state.ignore, state.exclude_sensitive)
+            if code != 0 {
+                skip_add(mut state.counts, code)
+                continue
+            }
+            if target_is_dir {
+                if !o.depth.unbounded && entry_depth >= o.depth.max {
+                    let sens = is_sensitive_path(rel)
+                    state.entries.push(WalkedEntry { rel: rel.clone(), abs: target.clone(), size: st.len, mtime_ns: st.modified.ns, is_dir: true, sensitive: sens })
+                    continue
+                }
+                if state.visited_dirs.contains(target) {
+                    state.counts.ignored = state.counts.ignored + 1
+                    continue
+                }
+                state.visited_dirs.push(target.clone())
+                state.entries.push(WalkedEntry { rel: rel.clone(), abs: target.clone(), size: st.len, mtime_ns: st.modified.ns, is_dir: true, sensitive: is_sensitive_path(rel) })
+                if !o.no_ignore {
+                    load_ignore_dir(mut state.ignore, target, rel)
+                }
+                walk_dir(root, rel, target, entry_depth, o, mut state)
+            } else {
+                let sens = is_sensitive_path(rel) || is_sensitive_path(target)
+                state.entries.push(WalkedEntry { rel: rel.clone(), abs: target.clone(), size: st.len, mtime_ns: st.modified.ns, is_dir: false, sensitive: sens })
+            }
+            continue
+        }
+
+        if !(entry_kind is .Dir) && !(entry_kind is .File) {
+            state.counts.ignored = state.counts.ignored + 1
+            continue
+        }
+        let is_dir = entry_kind is .Dir
+        let code = classify_path(rel, is_dir, o, state.ignore, state.exclude_sensitive)
+        if code != 0 {
+            skip_add(mut state.counts, code)
+            continue
+        }
+        if is_dir {
+            let so = stat_safe(abs)
+            if !so.ok {
+                if so.denied { state.counts.permission_denied = state.counts.permission_denied + 1 } else { state.counts.ignored = state.counts.ignored + 1 }
+                continue
+            }
+            let st = so.stat
+            if state.visited_dirs.contains(abs) {
+                state.counts.ignored = state.counts.ignored + 1
+                continue
+            }
+            state.visited_dirs.push(abs.clone())
+            state.entries.push(WalkedEntry { rel: rel.clone(), abs: abs.clone(), size: st.len, mtime_ns: st.modified.ns, is_dir: true, sensitive: is_sensitive_path(rel) })
+            if !o.depth.unbounded && entry_depth >= o.depth.max {
+                continue
+            }
+            if !o.no_ignore {
+                load_ignore_dir(mut state.ignore, abs, rel)
+            }
+            walk_dir(root, rel, abs, entry_depth, o, mut state)
+        } else {
+            let so = stat_safe(abs)
+            if !so.ok {
+                if so.denied { state.counts.permission_denied = state.counts.permission_denied + 1 } else { state.counts.ignored = state.counts.ignored + 1 }
+                continue
+            }
+            let st = so.stat
+            state.entries.push(WalkedEntry {
+                rel: rel.clone(),
+                abs: abs.clone(),
+                size: st.len,
+                mtime_ns: st.modified.ns,
+                is_dir: false,
+                sensitive: is_sensitive_path(rel),
+            })
+        }
+    }
+}
+
+pub fn walk_tree(root: str, o: Options, mut state: WalkState) needs { std.sys.Fs } {
+    if !o.no_ignore {
+        add_config_patterns(mut state.ignore, o.ignore_patterns)
+        load_ignore_dir(mut state.ignore, root, "")
+    }
+    state.timed = o.timeout_ms > 0
+    state.deadline_ns = std.perf.now_ns() + o.timeout_ms * 1000000
+    state.visited_dirs.push(root.clone())
+    walk_dir(root, "", root, 0, o, mut state)
+}

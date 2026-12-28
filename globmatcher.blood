@@ -1,0 +1,407 @@
+namespace agent_search
+
+pub struct CpRange {
+    pub lo: u32
+    pub hi: u32
+}
+
+pub struct SegTok {
+    /// 0 literal, 1 any-one, 2 star, 3 character class
+    pub kind: u8
+    pub cp: u32
+    pub neg: bool
+    pub ranges: Vec<CpRange>
+}
+
+pub struct GlobSeg {
+    pub raw: str
+    pub toks: Vec<SegTok>
+    pub is_double_star: bool
+    pub starts_dot: bool
+}
+
+pub struct GlobPattern {
+    pub raw: str
+    pub negate: bool
+    pub dir_only: bool
+    pub anchored: bool
+    pub segs: Vec<GlobSeg>
+}
+
+pub struct GlobOptions {
+    pub hidden: bool
+}
+
+fn is_meta_byte(b: u8) -> bool {
+    b == 0x2a || b == 0x3f || b == 0x5b || b == 0x5c || b == 0x7b || b == 0x2c || b == 0x7d || b == 0x21
+}
+
+pub fn utf8_step_len(first: u8) -> u64 {
+    if first < 0x80 {
+        1
+    } else if first < 0xe0 {
+        2
+    } else if first < 0xf0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn compile_segment(raw: str) -> GlobSeg {
+    let toks = Vec.new<SegTok>()
+    let starts_dot = raw.len() > 0 && (raw.byte(0) == 0x2e || (raw.len() >= 2 && raw.byte(0) == 0x5c && raw.byte(1) == 0x2e))
+    let is_double_star = raw == "**"
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0x5c && i + 1 < raw.len() {
+            let d = std.text.decode_char(raw, i + 1)
+            toks.push(SegTok { kind: 0, cp: d.c.to_u64().to_u32(), neg: false, ranges: Vec.new<CpRange>() })
+            i = i + 1 + d.len
+        } else if b == 0x2a {
+            let last_star = false
+            if toks.len() > 0 {
+                last_star = toks[toks.len() - 1].kind == 2
+            }
+            if !last_star {
+                toks.push(SegTok { kind: 2, cp: 0, neg: false, ranges: Vec.new<CpRange>() })
+            }
+            i = i + 1
+        } else if b == 0x3f {
+            toks.push(SegTok { kind: 1, cp: 0, neg: false, ranges: Vec.new<CpRange>() })
+            i = i + 1
+        } else if b == 0x5b {
+            let j = i + 1
+            let neg = false
+            if j < raw.len() && (raw.byte(j) == 0x21 || raw.byte(j) == 0x5e) {
+                neg = true
+                j = j + 1
+            }
+            let ranges = Vec.new<CpRange>()
+            let first = true
+            let closed = false
+            while j < raw.len() {
+                if raw.byte(j) == 0x5d && !first {
+                    closed = true
+                    j = j + 1
+                    break
+                }
+                first = false
+                let lo: u32 = 0
+                if raw.byte(j) == 0x5c && j + 1 < raw.len() {
+                    let d = std.text.decode_char(raw, j + 1)
+                    lo = d.c.to_u64().to_u32()
+                    j = j + 1 + d.len
+                } else {
+                    let d = std.text.decode_char(raw, j)
+                    lo = d.c.to_u64().to_u32()
+                    j = j + d.len
+                }
+                if j + 1 < raw.len() && raw.byte(j) == 0x2d && raw.byte(j + 1) != 0x5d {
+                    j = j + 1
+                    let hi: u32 = 0
+                    if raw.byte(j) == 0x5c && j + 1 < raw.len() {
+                        let d = std.text.decode_char(raw, j + 1)
+                        hi = d.c.to_u64().to_u32()
+                        j = j + 1 + d.len
+                    } else {
+                        let d = std.text.decode_char(raw, j)
+                        hi = d.c.to_u64().to_u32()
+                        j = j + d.len
+                    }
+                    ranges.push(CpRange { lo: lo, hi: hi })
+                } else {
+                    ranges.push(CpRange { lo: lo, hi: lo })
+                }
+            }
+            if closed {
+                toks.push(SegTok { kind: 3, cp: 0, neg: neg, ranges: ranges })
+                i = j
+            } else {
+                toks.push(SegTok { kind: 0, cp: 0x5b, neg: false, ranges: Vec.new<CpRange>() })
+                i = i + 1
+            }
+        } else {
+            let d = std.text.decode_char(raw, i)
+            toks.push(SegTok { kind: 0, cp: d.c.to_u64().to_u32(), neg: false, ranges: Vec.new<CpRange>() })
+            i = i + d.len
+        }
+    }
+    GlobSeg { raw: raw.clone(), toks: toks, is_double_star: is_double_star, starts_dot: starts_dot }
+}
+
+fn class_matches(tok: SegTok, cp: u32) -> bool {
+    let hit = false
+    for i in 0..tok.ranges.len() {
+        let r = tok.ranges[i]
+        if cp >= r.lo && cp <= r.hi {
+            hit = true
+            break
+        }
+    }
+    if tok.neg { !hit } else { hit }
+}
+
+/// Linear-time segment match (DP over scalars, no backtracking).
+fn seg_match(seg: GlobSeg, text: str, hidden: bool) -> bool {
+    if text.len() > 0 && text.byte(0) == 0x2e && !seg.starts_dot && !hidden {
+        return false
+    }
+    let cps = Vec.new<u32>()
+    let i0: u64 = 0
+    while i0 < text.len() {
+        let d = std.text.decode_char(text, i0)
+        cps.push(d.c.to_u64().to_u32())
+        i0 = i0 + d.len
+    }
+    let m = seg.toks.len()
+    let dp = Vec.filled<bool>(m + 1, false)
+    dp[0] = true
+    for j in 1..=m {
+        if seg.toks[j - 1].kind == 2 {
+            dp[j] = dp[j - 1]
+        }
+    }
+    for k in 0..cps.len() {
+        let cp = cps[k]
+        let next = Vec.filled<bool>(m + 1, false)
+        for j in 1..=m {
+            let tk = seg.toks[j - 1]
+            if tk.kind == 2 {
+                next[j] = dp[j] || next[j - 1]
+            } else if tk.kind == 1 {
+                next[j] = dp[j - 1]
+            } else if tk.kind == 0 {
+                next[j] = dp[j - 1] && tk.cp == cp
+            } else {
+                next[j] = dp[j - 1] && class_matches(tk, cp)
+            }
+        }
+        for j in 0..=m {
+            dp[j] = next[j]
+        }
+    }
+    dp[m]
+}
+
+fn split_segments(pattern: str) -> Vec<GlobSeg> {
+    let out = Vec.new<GlobSeg>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= pattern.len() {
+        if i == pattern.len() || pattern.byte(i) == 0x2f {
+            if i > start {
+                let part = pattern[start..i].clone()
+                out.push(compile_segment(part))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn brace_expand_into(p: str, mut out: Vec<str>, depth: u64) -> bool {
+    if out.len() >= 64 || depth > 8 {
+        return false
+    }
+    // Find first unescaped '{'.
+    let open_at: i64 = -1
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 0x5c && i + 1 < p.len() {
+            i = i + 2
+        } else if p.byte(i) == 0x7b {
+            open_at = i.to_i64()
+            break
+        } else {
+            i = i + 1
+        }
+    }
+    if open_at < 0 {
+        out.push(p.clone())
+        return true
+    }
+    let oa = open_at.to_u64()
+    // Find matching '}' and top-level commas.
+    let level: u64 = 0
+    let close_at: i64 = -1
+    let commas = Vec.new<u64>()
+    let k = oa
+    while k < p.len() {
+        let b = p.byte(k)
+        if b == 0x5c && k + 1 < p.len() {
+            k = k + 2
+        } else if b == 0x7b {
+            level = level + 1
+            k = k + 1
+        } else if b == 0x7d {
+            level = level - 1
+            if level == 0 {
+                close_at = k.to_i64()
+                break
+            }
+            k = k + 1
+        } else if b == 0x2c && level == 1 {
+            commas.push(k)
+            k = k + 1
+        } else {
+            k = k + 1
+        }
+    }
+    if close_at < 0 {
+        out.push(p.clone())
+        return true
+    }
+    let ca = close_at.to_u64()
+    let prefix = p[0..oa]
+    let inner_start = oa + 1
+    // Split alternatives.
+    let alts = Vec.new<str>()
+    let seg_start = inner_start
+    for ci in 0..commas.len() {
+        let c = commas[ci]
+        alts.push(p[seg_start..c].clone())
+        seg_start = c + 1
+    }
+    alts.push(p[seg_start..ca].clone())
+    let suffix = p[ca + 1..p.len()]
+    for ai in 0..alts.len() {
+        let combined = ""
+        combined.push(prefix)
+        combined.push(alts[ai])
+        combined.push(suffix)
+        if !brace_expand_into(combined, mut out, depth + 1) {
+            return false
+        }
+        if out.len() >= 64 {
+            return false
+        }
+    }
+    true
+}
+
+fn compile_one(pattern: str, negate: bool) -> Vec<GlobPattern> {
+    let out = Vec.new<GlobPattern>()
+    let p = pattern.clone()
+    let neg = negate
+    if p.len() > 0 && p.byte(0) == 0x21 {
+        neg = !neg
+        p = p[1..p.len()].clone()
+    }
+    if p.starts_with("./") {
+        p = p[2..p.len()].clone()
+    }
+    let dir_only = false
+    if p.ends_with("/") && p.len() > 1 {
+        dir_only = true
+        p = p[0..p.len() - 1].clone()
+        while p.ends_with("/") && p.len() > 1 {
+            p = p[0..p.len() - 1].clone()
+        }
+    }
+    let expanded = Vec.new<str>()
+    if !brace_expand_into(p, mut expanded, 0) {
+        return out
+    }
+    for ei in 0..expanded.len() {
+        let alt = expanded[ei]
+        let ap = alt.clone()
+        if ap.starts_with("./") {
+            ap = ap[2..ap.len()].clone()
+        }
+        let anchored = ap.contains("/")
+        let segs = split_segments(ap)
+        out.push(GlobPattern {
+            raw: ap.clone(),
+            negate: neg,
+            dir_only: dir_only,
+            anchored: anchored,
+            segs: segs,
+        })
+    }
+    out
+}
+
+pub fn compile_glob(pattern: str, force_negate: bool) -> Vec<GlobPattern> {
+    compile_one(pattern, force_negate)
+}
+
+fn split_path(rel: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rel.len() {
+        if i == rel.len() || rel.byte(i) == 0x2f {
+            if i > start {
+                out.push(rel[start..i].clone())
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn match_segments(segs: Vec<GlobSeg>, parts: Vec<str>, hidden: bool) -> bool {
+    let m = segs.len()
+    let dp = Vec.filled<bool>(m + 1, false)
+    dp[0] = true
+    for j in 1..=m {
+        if segs[j - 1].is_double_star {
+            dp[j] = dp[j - 1]
+        }
+    }
+    for pi in 0..parts.len() {
+        let part = parts[pi]
+        let next = Vec.filled<bool>(m + 1, false)
+        for j in 1..=m {
+            let sg = segs[j - 1]
+            if sg.is_double_star {
+                let can_consume = !(part.len() > 0 && part.byte(0) == 0x2e && !hidden)
+                next[j] = next[j - 1] || (can_consume && dp[j])
+            } else {
+                next[j] = dp[j - 1] && seg_match(sg, part, hidden)
+            }
+        }
+        for j in 0..=m {
+            dp[j] = next[j]
+        }
+    }
+    dp[m]
+}
+
+pub fn glob_matches(pat: GlobPattern, rel: str, is_dir: bool, opts: GlobOptions) -> bool {
+    if pat.dir_only && !is_dir {
+        return false
+    }
+    if rel.is_empty() {
+        return false
+    }
+    if pat.anchored {
+        let parts = split_path(rel)
+        match_segments(pat.segs, parts, opts.hidden)
+    } else {
+        if pat.segs.len() == 0 {
+            return false
+        }
+        let parts = split_path(rel)
+        if parts.len() > 1 && !opts.hidden {
+            for i in 0..parts.len() - 1 {
+                let seg = parts[i]
+                if seg.len() > 0 && seg.byte(0) == 0x2e {
+                    return false
+                }
+            }
+        }
+        let base = parts[parts.len() - 1]
+        seg_match(pat.segs[0], base, opts.hidden)
+    }
+}
+
+/// Match exclusion/ignore-style pattern where pattern may contain slashes.
+/// `base_rel` is empty at root; patterns are relative to it.
+pub fn glob_match_rel(pat: GlobPattern, rel_in_base: str, is_dir: bool, opts: GlobOptions) -> bool {
+    glob_matches(pat, rel_in_base, is_dir, opts)
+}

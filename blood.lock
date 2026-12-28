@@ -1,0 +1,21 @@
+# Build lock for agent-search v1.0.2 (see spec §1 / II.1).
+# The compiler and first-party package commits are pinned to the same release.
+lock_version = 1
+schema = "1.0.2"
+toolchain = "0.0.25"
+compiler = { name = "blood", version = "0.0.25", tag = "v0.0.25", commit = "427981f4d5a53da52eaa1f70b75170bd23c2de46" }
+package_lock = "package.lock"
+packages = [
+  { name = "regex", version = "0.1.0", tag = "v0.0.25", commit = "427981f4d5a53da52eaa1f70b75170bd23c2de46", hash = "blake3:e872fa29f55fc1729be6d6f2e55ee4ea6b66c0b7a0e097bbde3ee8ccb839b60d" },
+  { name = "toml", version = "0.1.0", tag = "v0.0.25", commit = "427981f4d5a53da52eaa1f70b75170bd23c2de46", hash = "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c" },
+]
+probes = [
+  {
+    name = "core-cli",
+    status = "passing",
+    harness = "probes/core_probe.sh",
+    harness_sha256 = "6fcb4288c40fcb5190e43cd949eaf1a38aec0d324bbb3740c0393395193a6133",
+    output = "probes/core_probe.out",
+    output_sha256 = "689dcdd3b86793f3b658852f126dc4ba7fad8b5744851438d9229e1cf3482312",
+  },
+]

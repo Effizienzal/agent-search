@@ -1,0 +1,44 @@
+namespace agent_search
+
+fn gmatch(pattern: str, rel: str, is_dir: bool, hidden: bool) -> bool {
+    let pats = compile_glob(pattern, false)
+    let opts = GlobOptions { hidden: hidden }
+    for pi in 0..pats.len() {
+        if glob_matches(pats[pi], rel, is_dir, opts) {
+            return true
+        }
+    }
+    false
+}
+
+test "glob basics" {
+    assert gmatch("*.ts", "src/auth/session.ts", false, false)
+    assert !gmatch("*.ts", "src/auth/session.tsx", false, false)
+    assert gmatch("src/*.ts", "src/a.ts", false, false)
+    assert !gmatch("src/*.ts", "src/auth/a.ts", false, false)
+    assert gmatch("src/**/*.ts", "src/a.ts", false, false)
+    assert gmatch("src/**/*.ts", "src/auth/a.ts", false, false)
+    assert gmatch("src/**/*.ts", "src/auth/deep/a.ts", false, false)
+    assert gmatch("**/*.{ts,tsx}", "src/auth/session.tsx", false, false)
+    assert gmatch("**/*.{ts,tsx}", "session.ts", false, false)
+    assert gmatch("[a-z]?.ts", "a1.ts", false, false)
+    assert !gmatch("[a-z]?.ts", "A1.ts", false, false)
+    assert gmatch("[!a]?.ts", "b1.ts", false, false)
+    assert !gmatch("[!a]?.ts", "a1.ts", false, false)
+    assert gmatch("a/**b", "a/xxb", false, false)
+    assert gmatch("a/\\*.ts", "a/*.ts", false, false)
+    assert !gmatch("a/\\*.ts", "a/x.ts", false, false)
+    assert !gmatch("*", ".hidden", false, false)
+    assert gmatch(".*", ".hidden", false, false)
+    assert gmatch("*.ts", ".dir/a.ts", false, true)
+    assert !gmatch("*.ts", ".dir/a.ts", false, false)
+    assert gmatch("dir/", "dir", true, false)
+    assert !gmatch("dir/", "dir", false, false)
+}
+
+test "glob brace nested" {
+    assert gmatch("src/{a,{b,c}}/*.ts", "src/c/x.ts", false, false)
+    assert gmatch("[]a].txt", "].txt", false, false)
+    assert gmatch("[]a].txt", "a.txt", false, false)
+    assert !gmatch("[]a].txt", "b.txt", false, false)
+}

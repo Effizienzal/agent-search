@@ -1,0 +1,1434 @@
+namespace agent_search
+
+pub struct TargetSpec {
+    pub path: str = ""
+    pub kind: str = "whole"
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub open_end: bool = false
+}
+
+fn selector_path_hint(token: str) -> str {
+    let colon = token.rfind(":") catch { std.NotFound { .. } => token.len() }
+    if colon > 0 && colon < token.len() {
+        token[0..colon].clone()
+    } else {
+        token.clone()
+    }
+}
+
+fn parse_range_part(right: str) -> TargetSpec fails { Error } {
+    let spec = TargetSpec {}
+    if right.is_empty() {
+        fail err_hint("INVALID_RANGE", "Empty range selector", "use path:N, path:A-B, or path:A-")
+    }
+    let dash = right.find("-") catch { std.NotFound { .. } => right.len() }
+    if dash == right.len() {
+        let n = parse_range_u64(right) ?? {
+            fail err_hint("INVALID_RANGE", "Invalid range selector: $right", "use numeric line selectors")
+        }
+        if n < 1 {
+            fail err_hint("INVALID_RANGE", "Line number must be >= 1: $right", "line numbers are 1-based")
+        }
+        spec.kind = "line".clone()
+        spec.start = n
+        spec.end = n
+        return spec
+    }
+    let dash2 = right.find_from("-", dash + 1) catch { std.NotFound { .. } => right.len() }
+    if dash2 < right.len() {
+        fail err_hint("INVALID_RANGE", "Invalid range selector: $right", "use path:A-B or path:A-")
+    }
+    let left = right[0..dash]
+    let rpart = right[dash + 1..right.len()]
+    let a = parse_range_u64(left) ?? {
+        fail err_hint("INVALID_RANGE", "Invalid range selector: $right", "use numeric line selectors")
+    }
+    if a < 1 {
+        fail err_hint("INVALID_RANGE", "Line number must be >= 1: $right", "line numbers are 1-based")
+    }
+    spec.kind = "range".clone()
+    spec.start = a
+    if rpart.is_empty() {
+        spec.open_end = true
+        spec.end = 0
+    } else {
+        let b = parse_range_u64(rpart) ?? {
+            fail err_hint("INVALID_RANGE", "Invalid range selector: $right", "use numeric line selectors")
+        }
+        if b < a {
+            fail err_hint("INVALID_RANGE", "Reversed range selector: $right", "use A-B with A <= B")
+        }
+        spec.end = b
+        spec.open_end = false
+    }
+    spec
+}
+
+pub fn parse_selector(token: str) -> TargetSpec fails { Error } {
+    let spec = TargetSpec {}
+    let colon = token.rfind(":") catch { std.NotFound { .. } => token.len() }
+    if colon == token.len() || colon == 0 {
+        spec.path = token.clone()
+        spec.kind = "whole".clone()
+        return spec
+    }
+    spec.path = token[0..colon].clone()
+    let right = token[colon + 1..token.len()]
+    let parsed = parse_range_part(right)?
+    parsed.path = spec.path.clone()
+    parsed
+}
+
+pub struct ResolveTarget {
+    pub ok: bool = false
+    pub not_found: bool = false
+    pub denied: bool = false
+    pub escape: bool = false
+    pub special: bool = false
+    pub rel: str = ""
+    pub abs: str = ""
+}
+
+fn retry_respelling(root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let parts = split_path_parts(rel)
+    if parts.len() == 0 {
+        return .None
+    }
+    let cur = ""
+    let changed = false
+    for pi in 0..parts.len() {
+        let comp = parts[pi]
+        let parent_abs = if cur.is_empty() { root.clone() } else { abs_join(root, cur) }
+        let exact = abs_join(parent_abs.clone(), comp)
+        let ok_exact = try { std.sys.Fs.exists(exact)? } catch { _ => false }
+        if ok_exact {
+            cur = join_rel(cur, comp)
+            continue
+        }
+        let entries = try { std.sys.Fs.list(parent_abs)? } catch { _ => return .None }
+        let key = decompose_key(comp)
+        let matches = Vec.new<str>()
+        for i in 0..entries.len() {
+            let nm = entries[i].name
+            if nm != comp && decompose_key(nm) == key {
+                matches.push(nm.clone())
+            }
+        }
+        if matches.len() != 1 {
+            return .None
+        }
+        cur = join_rel(cur, matches[0])
+        changed = true
+    }
+    if changed {
+        .Some(cur)
+    } else {
+        .None
+    }
+}
+
+pub struct ResolveOutcome2 {
+    pub ok: bool = false
+    pub denied: bool = false
+    pub path: str = ""
+}
+
+fn resolve_abs_safe(path: str) -> ResolveOutcome2 needs { std.sys.Fs } {
+    try {
+        let p = std.sys.Fs.resolve(path)?
+        ResolveOutcome2 { ok: true, path: p }
+    } catch {
+        e => match e.kind {
+            .Denied => ResolveOutcome2 { denied: true },
+            .NotPermitted => ResolveOutcome2 { denied: true },
+            _ => ResolveOutcome2 {},
+        }
+    }
+}
+
+fn resolve_target(root: str, raw_path: str, o: Options) -> ResolveTarget needs { std.sys.Fs } {
+    let out = ResolveTarget {}
+    if raw_path.is_empty() {
+        out.not_found = true
+        return out
+    }
+    let target_abs = ""
+    if is_abs_path(raw_path) {
+        let lex = normalize_abs_lexical(raw_path)
+        let ro = resolve_abs_safe(raw_path)
+        if ro.ok {
+            let rp = ro.path
+            if !is_under_abs(rp, root) && !o.allow_escape {
+                out.escape = true
+                out.rel = raw_path.clone()
+                return out
+            }
+            if is_under_abs(rp, root) {
+                if rp == root {
+                    out.rel = ""
+                } else {
+                    out.rel = rp[root.len() + 1..rp.len()].clone()
+                }
+            } else {
+                out.rel = rp.clone()
+            }
+            target_abs = rp
+        } else if ro.denied {
+            out.denied = true
+            out.rel = raw_path.clone()
+            return out
+        } else {
+            if !is_under_abs(lex, root) {
+                if !o.allow_escape {
+                    out.escape = true
+                    out.rel = raw_path.clone()
+                    return out
+                }
+                out.not_found = true
+                out.rel = raw_path.clone()
+                return out
+            }
+            if lex == root {
+                out.special = true
+                out.rel = ""
+                return out
+            }
+            let rel_lex = lex[root.len() + 1..lex.len()].clone()
+            out.rel = rel_lex.clone()
+            let retry = retry_respelling(root, rel_lex)
+            if retry is .Some(nrel) {
+                let ro2 = resolve_abs_safe(abs_join(root, nrel))
+                if ro2.ok {
+                    let rp = ro2.path
+                    if !is_under_abs(rp, root) && !o.allow_escape {
+                        out.escape = true
+                        return out
+                    }
+                    out.rel = nrel
+                    target_abs = rp
+                } else {
+                    out.not_found = true
+                    return out
+                }
+            } else {
+                out.not_found = true
+                return out
+            }
+        }
+    } else {
+        let cleaned = clean_rel(raw_path)
+        if cleaned is .None {
+            out.escape = true
+            out.rel = raw_path.clone()
+            return out
+        }
+        let rel0 = cleaned ?? ""
+        if rel0.is_empty() {
+            out.special = true
+            out.rel = ""
+            return out
+        }
+        out.rel = rel0.clone()
+        let abs0 = abs_join(root, rel0)
+        let ro = resolve_abs_safe(abs0)
+        if ro.ok {
+            let rp = ro.path
+            if !is_under_abs(rp, root) && !o.allow_escape {
+                out.escape = true
+                out.rel = raw_path.clone()
+                return out
+            }
+            target_abs = rp
+        } else if ro.denied {
+            out.denied = true
+            return out
+        } else {
+            let retry = retry_respelling(root, rel0)
+            if retry is .Some(nrel) {
+                let ro2 = resolve_abs_safe(abs_join(root, nrel))
+                if ro2.ok {
+                    let rp = ro2.path
+                    if !is_under_abs(rp, root) && !o.allow_escape {
+                        out.escape = true
+                        return out
+                    }
+                    out.rel = nrel
+                    target_abs = rp
+                } else if ro2.denied {
+                    out.denied = true
+                    return out
+                } else {
+                    out.not_found = true
+                    return out
+                }
+            } else {
+                out.not_found = true
+                return out
+            }
+        }
+    }
+    let so = stat_safe(target_abs)
+    if !so.ok {
+        if so.denied {
+            out.denied = true
+        } else {
+            out.not_found = true
+        }
+        return out
+    }
+    if !(so.stat.kind is .File) {
+        out.special = true
+        out.abs = target_abs.clone()
+        return out
+    }
+    out.ok = true
+    out.abs = target_abs.clone()
+    out
+}
+
+fn range_str_for_spec(spec: TargetSpec) -> Option<str> {
+    if spec.kind == "line" {
+        .Some("${spec.start}-${spec.start}")
+    } else if spec.kind == "range" {
+        if spec.open_end {
+            .Some("${spec.start}-")
+        } else {
+            .Some("${spec.start}-${spec.end}")
+        }
+    } else {
+        .None
+    }
+}
+
+fn make_error_row(index: u64, path: str, requested: Option<str>, status: str, error_code: str, base_token: Option<str>, suggestions: Vec<str>) -> ReadRow {
+    let row = ReadRow {}
+    row.entry_index = index
+    row.status = status.clone()
+    row.path = path.clone()
+    row.requested = requested.clone()
+    row.error_code = .Some(error_code.clone())
+    row.base_token = base_token.clone()
+    row.did_you_mean = suggestions.clone()
+    row
+}
+
+fn error_code_for_batch(e: Error) -> str {
+    if e.code == "PATH_NOT_FOUND" || e.code == "BINARY_FILE" || e.code == "INVALID_RANGE" || e.code == "RESOURCE_LIMIT" || e.code == "PERMISSION_DENIED" || e.code == "SPECIAL_FILE" || e.code == "HASH_MISMATCH" {
+        e.code.clone()
+    } else {
+        "INTERNAL_ERROR".clone()
+    }
+}
+
+pub struct Sugg {
+    pub dist: u64
+    pub path: str
+}
+
+fn cmp_sugg(a: Sugg, b: Sugg) -> Ordering {
+    if a.dist < b.dist {
+        .Less
+    } else if a.dist > b.dist {
+        .Greater
+    } else {
+        std.text.cmp(a.path, b.path)
+    }
+}
+
+fn suggest_paths(root: str, target_rel: str, o: Options) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let st = WalkState { exclude_sensitive: false }
+    walk_tree(root, o, mut st)
+    let cands = Vec.new<Sugg>()
+    for i in 0..st.entries.len() {
+        let e = st.entries[i]
+        if e.is_dir {
+            continue
+        }
+        let d_opt = std.text.damerau_levenshtein(target_rel, e.rel, 3)
+        if d_opt is .Some(d) {
+            if d <= 2 {
+                cands.push(Sugg { dist: d, path: e.rel.clone() })
+            }
+        }
+    }
+    cands.sort_by { (a, b) -> Ordering => cmp_sugg(a, b) }
+    let n = if cands.len() < 5 { cands.len() } else { 5 }
+    for i in 0..n {
+        out.push(cands[i].path.clone())
+    }
+    out
+}
+
+fn normalize_hash(h: str) -> str {
+    let low = std.text.lower(h.trim())
+    if low.starts_with("b3:") {
+        low
+    } else {
+        let out = "b3:"
+        out.push(low)
+        out
+    }
+}
+
+fn lines_byte_len(lines: Vec<str>, from_idx: u64, to_idx: u64) -> u64 {
+    let n: u64 = 0
+    for i in from_idx..=to_idx {
+        if i > from_idx {
+            n = n + 1
+        }
+        n = n + lines[i].len()
+    }
+    n
+}
+
+pub struct ReadOutcome {
+    pub row: ReadRow = ReadRow {}
+    pub warnings: Vec<str> = Vec.new<str>()
+    pub error: Option<Error> = .None
+    pub consumed_bytes: u64 = 0
+}
+
+fn finalize_error_outcome(out: ReadOutcome, move e: Error, style_status: str) -> ReadOutcome {
+    let code = error_code_for_batch(e)
+    let req = out.row.requested.clone()
+    let path = out.row.path.clone()
+    let idx = out.row.entry_index
+    let base = out.row.base_token.clone()
+    let sugg = out.row.did_you_mean.clone()
+    let status = if style_status == "auto" {
+        if e.code == "PATH_NOT_FOUND" {
+            "not_found".clone()
+        } else if e.code == "BINARY_FILE" {
+            "binary".clone()
+        } else if e.code == "INVALID_RANGE" {
+            "range_oob".clone()
+        } else {
+            "error".clone()
+        }
+    } else {
+        style_status.clone()
+    }
+    let row = make_error_row(idx, path, req, status, code, base, sugg)
+    let res = ReadOutcome {}
+    res.row = row
+    if res.row.status == "not_found" && res.row.base_token is .Some(_) {
+        res.row.delta_reason = .Some("token_unknown".clone())
+    }
+    res.warnings = out.warnings.clone()
+    res.error = .Some(e)
+    res
+}
+
+fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bool, remaining_total: u64, cd: str, expect_single: bool) -> ReadOutcome needs { std.sys.Fs } {
+    let out = ReadOutcome {}
+    out.row.entry_index = entry_index
+    out.row.path = spec.path.clone()
+    out.row.base_token = o.delta_from.clone()
+    let rt = resolve_target(root, spec.path, o)
+    if rt.escape {
+        let e = err_hint("PATH_ESCAPE", "Path escapes --root: ${spec.path}", "use a path inside the repository")
+        out.row.requested = range_str_for_spec(spec)
+        return finalize_error_outcome(out, move e, "error")
+    }
+    if rt.denied {
+        let e = err_hint("PERMISSION_DENIED", "Permission denied: ${spec.path}", "")
+        out.row.requested = range_str_for_spec(spec)
+        return finalize_error_outcome(out, move e, "error")
+    }
+    if rt.special {
+        let e = err_hint("SPECIAL_FILE", "Not a regular file: ${spec.path}", "pass a regular text file")
+        out.row.requested = range_str_for_spec(spec)
+        return finalize_error_outcome(out, move e, "error")
+    }
+    if rt.not_found {
+        let e = err_hint("PATH_NOT_FOUND", "Path not found: ${spec.path}", "check the path and --root")
+        out.row.requested = .None
+        if batch {
+            let rel_for_sugg = rt.rel.clone()
+            out.row.did_you_mean = suggest_paths(root, rel_for_sugg, o)
+        }
+        return finalize_error_outcome(out, move e, "auto")
+    }
+    out.row.path = rt.rel.clone()
+    let sensitive_path = is_sensitive_path(rt.rel) || is_sensitive_path(rt.abs)
+    let so = stat_safe(rt.abs)
+    if !so.ok {
+        if so.denied {
+            let e = err_hint("PERMISSION_DENIED", "Permission denied: ${spec.path}", "")
+            out.row.requested = range_str_for_spec(spec)
+            return finalize_error_outcome(out, move e, "error")
+        }
+        let e = err_hint("PATH_NOT_FOUND", "Path not found: ${spec.path}", "check the path and --root")
+        out.row.requested = .None
+        if batch {
+            out.row.did_you_mean = suggest_paths(root, rt.rel, o)
+        }
+        return finalize_error_outcome(out, move e, "auto")
+    }
+    let ranged = spec.kind != "whole"
+    if !ranged && !o.force && so.stat.len > o.max_file_bytes {
+        let e = err_hint("RESOURCE_LIMIT", "File exceeds max_file_bytes (${so.stat.len} bytes)", "use --force or --max-file-bytes N")
+        out.row.requested = .None
+        return finalize_error_outcome(out, move e, "error")
+    }
+    let spool_cap: u64 = if ranged {
+        let base: u64 = 16777216
+        if base < o.max_bytes { o.max_bytes } else { base }
+    } else if o.force {
+        o.max_bytes
+    } else {
+        o.max_file_bytes
+    }
+    let sp = spool_file(rt.abs, spool_cap)
+    if !sp.ok {
+        if sp.permission_denied || sp.denied {
+            let e = err_hint("PERMISSION_DENIED", "Permission denied: ${spec.path}", "")
+            out.row.requested = range_str_for_spec(spec)
+            return finalize_error_outcome(out, move e, "error")
+        }
+        if sp.special {
+            let e = err_hint("SPECIAL_FILE", "Not a regular file: ${spec.path}", "pass a regular text file")
+            out.row.requested = range_str_for_spec(spec)
+            return finalize_error_outcome(out, move e, "error")
+        }
+        if sp.not_found {
+            let e = err_hint("PATH_NOT_FOUND", "Path not found: ${spec.path}", "check the path and --root")
+            out.row.requested = .None
+            if batch {
+                out.row.did_you_mean = suggest_paths(root, rt.rel, o)
+            }
+            return finalize_error_outcome(out, move e, "auto")
+        }
+        let e = err_hint("INTERNAL_ERROR", "Failed to read ${spec.path}", "check file permissions")
+        out.row.requested = range_str_for_spec(spec)
+        return finalize_error_outcome(out, move e, "error")
+    }
+    let raw = sp.data.view_of()
+    let src = decode_source(raw)
+    if src.fallback {
+        out.warnings.push("fallback:encoding".clone())
+    }
+    let row_hash = sp.hash.clone()
+    if src.binary {
+        let e = err_hint("BINARY_FILE", "Binary file rejected: ${spec.path}", "binary files are never lossy-decoded")
+        out.row.requested = range_str_for_spec(spec)
+        out.row.metadata = .None
+        return finalize_error_outcome(out, move e, "binary")
+    }
+    if o.expect_hash is .Some(expected) {
+        let want = normalize_hash(expected)
+        let got = normalize_hash(sp.hash)
+        if want != got {
+            let e = err_hint("HASH_MISMATCH", "File hash mismatch: expected $want, got $got", "re-read the file before reading")
+            out.row.requested = range_str_for_spec(spec)
+            return finalize_error_outcome(out, move e, "error")
+        }
+    }
+    let lines = split_raw_lines(src.text)
+    let available_lines = lines.len()
+    let utf16 = src.encoding == "utf-16le" || src.encoding == "utf-16be"
+    let total_lines = if sp.overflow && !utf16 {
+        sp.lf_count + sp.crlf_count + if sp.total_bytes > 0 && sp.last_byte != 0x0a { 1 } else { 0 }
+    } else {
+        lines.len()
+    }
+    let eol_all = if sp.overflow && !utf16 {
+        if sp.crlf_count > 0 && sp.lf_count > 0 { "mixed".clone() } else if sp.crlf_count > 0 { "crlf".clone() } else if sp.lf_count > 0 { "lf".clone() } else { "none".clone() }
+    } else {
+        detect_eol(src.text)
+    }
+    let eof_nl = if sp.overflow && !utf16 {
+        sp.total_bytes > 0 && sp.last_byte == 0x0a
+    } else {
+        eof_newline(src.text)
+    }
+    let meta_opt: Option<FileMeta> = .None
+    if o.metadata {
+        meta_opt = .Some(FileMeta {
+            bytes: sp.total_bytes,
+            lines: total_lines,
+            lang: extension_lang(rt.rel),
+            encoding: src.encoding,
+            eol: eol_all.clone(),
+            hash: row_hash.clone(),
+            mtime_ns: sp.stat.modified.ns,
+            sensitive: sensitive_path,
+        })
+    }
+    out.row.metadata = meta_opt
+    out.row.hash = .Some(row_hash.clone())
+    out.row.eol = eol_all.clone()
+    out.row.eof_newline = eof_nl
+
+    if total_lines == 0 {
+        if spec.kind != "whole" {
+            let e = err_hint("INVALID_RANGE", "Line range is outside empty file: ${spec.path}", "the file has 0 lines")
+            out.row.requested = range_str_for_spec(spec)
+            return finalize_error_outcome(out, move e, "range_oob")
+        }
+        out.row.status = "ok".clone()
+        out.row.empty = true
+        out.row.requested = .None
+        out.row.returned = .None
+        out.row.eol = "none".clone()
+        out.row.eof_newline = false
+        out.row.reached_eof = true
+        out.row.source_complete = true
+        out.row.untrusted_repo_content = false
+        out.row.content = "".clone()
+        out.row.delta_token = .None
+        return out
+    }
+
+    let req_start: u64 = 0
+    let req_end: u64 = 0
+    let requested: Option<str> = .None
+    let clamped = false
+    if spec.kind == "whole" {
+        req_start = 1
+        req_end = total_lines
+        requested = .Some("1-$total_lines".clone())
+    } else if spec.kind == "line" {
+        if spec.start < 1 || spec.start > total_lines {
+            let e = err_hint("INVALID_RANGE", "Line ${spec.start} is outside file (${total_lines} lines)", "use a line within 1-$total_lines")
+            out.row.requested = range_str_for_spec(spec)
+            return finalize_error_outcome(out, move e, "range_oob")
+        }
+        req_start = spec.start
+        req_end = spec.start
+        requested = .Some("${spec.start}-${spec.start}")
+    } else {
+        if spec.start < 1 || spec.start > total_lines {
+            let e = err_hint("INVALID_RANGE", "Range starts outside file (${total_lines} lines)", "use a range within 1-$total_lines")
+            out.row.requested = range_str_for_spec(spec)
+            return finalize_error_outcome(out, move e, "range_oob")
+        }
+        req_start = spec.start
+        if spec.open_end {
+            req_end = total_lines
+            requested = .Some("${spec.start}-$total_lines")
+        } else {
+            if spec.end > total_lines {
+                req_end = total_lines
+                clamped = true
+                requested = .Some("${spec.start}-${spec.end}")
+            } else {
+                req_end = spec.end
+                requested = .Some("${spec.start}-${spec.end}")
+            }
+        }
+    }
+
+    let is_context = o.around is .Some(_) || o.complete_unit
+    let target_start: u64 = 0
+    let target_end: u64 = 0
+    let expanded = false
+    let complete_unit = false
+    let boundary_method = "none".clone()
+    let boundary_confidence: Option<f64> = .None
+    let unit_range: Option<str> = .None
+    let reason: Option<str> = .None
+    let requested_final = requested.clone()
+    if is_context {
+        if spec.kind != "line" {
+            let e = err_hint("INVALID_ARGS", "--around/--complete-unit require path:LINE", "pass a single line selector")
+            out.row.requested = requested_final
+            return finalize_error_outcome(out, move e, "error")
+        }
+        let around_n = o.around ?? 0
+        let ws = if spec.start > around_n { spec.start - around_n } else { 1 }
+        let we = spec.start + around_n
+        if we > total_lines {
+            we = total_lines
+        }
+        requested_final = .Some("$ws-$we")
+        let br = find_boundary(lines.clone(), spec.start)
+        if br.verified {
+            let unit_start = br.unit_start
+            let unit_end = br.unit_end
+            let ur = "$unit_start-$unit_end"
+            unit_range = .Some(ur.clone())
+            boundary_method = "heuristic".clone()
+            boundary_confidence = .Some(0.9)
+            let unit_lines_n = unit_end - unit_start + 1
+            let unit_bytes = lines_byte_len(lines, unit_start - 1, unit_end - 1)
+            let eff_max = if batch {
+                if o.max_bytes < remaining_total { o.max_bytes } else { remaining_total }
+            } else {
+                o.max_bytes
+            }
+            let max_lines_ok = o.max_lines == 0 || unit_lines_n <= o.max_lines
+            let fits = unit_bytes <= eff_max && max_lines_ok
+            if fits {
+                let ret_start = if ws < unit_start { ws } else { unit_start }
+                let ret_end = if we > unit_end { we } else { unit_end }
+                target_start = ret_start
+                target_end = ret_end
+                expanded = ret_start != ws || ret_end != we
+                complete_unit = true
+                reason = .None
+            } else {
+                target_start = ws
+                target_end = we
+                expanded = false
+                complete_unit = false
+                reason = .Some("exceeds_budget".clone())
+            }
+        } else {
+            target_start = ws
+            target_end = we
+            boundary_method = "none".clone()
+            boundary_confidence = .None
+            unit_range = .None
+            reason = .Some("boundary_unknown".clone())
+        }
+    } else {
+        target_start = req_start
+        target_end = req_end
+    }
+
+    let allowed_bytes: u64 = if batch {
+        if o.max_bytes < remaining_total { o.max_bytes } else { remaining_total }
+    } else {
+        o.max_bytes
+    }
+    let allowed_lines: u64 = if o.max_lines == 0 { 18446744073709551615 } else { o.max_lines }
+    let emit_end = if target_end > available_lines { available_lines } else { target_end }
+    let emitted = Vec.new<str>()
+    let line_truncs = Vec.new<LineTrunc>()
+    let bytes_used: u64 = 0
+    let line_clamped_any = false
+    let cut_line: Option<u64> = .None
+    let cut_reason = "".clone()
+    let line_no = target_start
+    while line_no <= emit_end {
+        if emitted.len() >= allowed_lines {
+            cut_line = .Some(line_no)
+            cut_reason = "max_lines".clone()
+            break
+        }
+        let orig_line = lines[line_no - 1]
+        let emit_line = orig_line.clone()
+        if !o.raw {
+            let orig_chars = scalar_count(orig_line)
+            if orig_chars > o.max_line_chars {
+                emit_line = take_scalars(orig_line, o.max_line_chars)
+                line_truncs.push(LineTrunc { line: line_no, char_offset: 0, original_chars: orig_chars, emitted_chars: o.max_line_chars })
+                line_clamped_any = true
+            }
+        }
+        let add: u64 = emit_line.len() + if emitted.len() > 0 { 1 } else { 0 }
+        if bytes_used + add > allowed_bytes {
+            cut_line = .Some(line_no)
+            if batch && remaining_total <= o.max_bytes {
+                cut_reason = "max_total_bytes".clone()
+            } else {
+                cut_reason = "max_bytes".clone()
+            }
+            break
+        }
+        emitted.push(emit_line.clone())
+        bytes_used = bytes_used + add
+        line_no = line_no + 1
+    }
+    let content = join_lines(emitted)
+    if sp.overflow && cut_line is .None && emit_end < target_end {
+        cut_line = .Some(emit_end + 1)
+        if o.force {
+            cut_reason = "max_bytes".clone()
+        } else {
+            cut_reason = "max_file_bytes".clone()
+        }
+    }
+    let entry_truncated = cut_line is .Some(_)
+    let truncated = entry_truncated || line_clamped_any
+    let truncated_by: Option<str> = if entry_truncated { .Some(cut_reason.clone()) } else { .None }
+    let emitted_n = emitted.len()
+    let last_line: u64 = if emitted_n > 0 { target_start + emitted_n - 1 } else { 0 }
+    let returned_str: Option<str> = if emitted_n > 0 {
+        .Some("$target_start-$last_line")
+    } else if target_end >= target_start {
+        .None
+    } else {
+        .None
+    }
+    let next_start_line: Option<u64> = if entry_truncated { cut_line } else { .None }
+    let reached_eof = total_lines > 0 && emitted_n > 0 && last_line >= total_lines
+    let source_complete = !truncated
+    if line_clamped_any || entry_truncated {
+        complete_unit = false
+    }
+
+    out.row.status = "ok".clone()
+    out.row.requested = requested_final
+    out.row.returned = returned_str.clone()
+    out.row.expanded = expanded
+    out.row.complete_unit = complete_unit
+    out.row.boundary_method = boundary_method
+    out.row.boundary_confidence = boundary_confidence
+    out.row.unit_range = unit_range
+    out.row.reason = reason
+    out.row.clamped = clamped
+    out.row.empty = false
+    out.row.eol = eol_all.clone()
+    out.row.eof_newline = eof_nl
+    out.row.hash = .Some(row_hash.clone())
+    out.row.truncated = truncated
+    out.row.truncated_by = truncated_by.clone()
+    out.row.reached_eof = reached_eof
+    out.row.source_complete = source_complete
+    out.row.next_start_line = next_start_line
+    out.row.line_truncations = line_truncs.clone()
+    if sp.overflow {
+        if out.row.truncated_by is .None {
+            if !ranged && !o.force {
+                out.row.truncated_by = .Some("max_file_bytes".clone())
+            } else {
+                out.row.truncated_by = .Some("max_bytes".clone())
+            }
+        }
+        out.row.truncated = true
+        out.row.source_complete = false
+        out.row.complete_unit = false
+        out.row.reached_eof = false
+        if out.row.next_start_line is .None && emitted_n > 0 {
+            out.row.next_start_line = .Some(last_line)
+        }
+    }
+    // Delta handling.
+    let ret_string = if returned_str is .Some(v) { "$v" } else { "".clone() }
+    let delta_eligible = !out.row.truncated && !line_clamped_any && !o.raw && !sensitive_path && returned_str is .Some(_)
+    let full_token = if delta_eligible {
+        delta_token_for(rt.rel, ret_string, content)
+    } else {
+        "".clone()
+    }
+    let final_content = content.clone()
+    let omitted_delta = Vec.new<OmittedRange>()
+    let delta_applied = false
+    let delta_reason: Option<str> = .None
+    if o.delta_from is .Some(supplied) {
+        if sensitive_path || o.cache == "off" {
+            delta_reason = .Some("token_unknown".clone())
+        } else {
+            let ent = delta_store_lookup(cd, supplied)
+            if !ent.found || ent.corrupt {
+                delta_reason = .Some("token_unknown".clone())
+            } else if ent.path != rt.rel {
+                delta_reason = .Some("token_mismatch".clone())
+            } else if !delta_eligible {
+                delta_reason = .Some("token_unknown".clone())
+            } else {
+                let old_bounds = range_bounds(ent.returned)
+                let new_bounds = range_bounds(ret_string)
+                let applied = apply_delta(old_bounds.0, old_bounds.1, ent.content, new_bounds.0, new_bounds.1, content)
+                final_content = applied.content
+                omitted_delta = applied.omitted
+                delta_applied = true
+                delta_reason = .Some("applied".clone())
+            }
+        }
+    }
+    let delta_token_out: Option<str> = .None
+    if delta_eligible && !sensitive_path && o.cache == "auto" {
+        delta_token_out = .Some(full_token.clone())
+        delta_store_write(cd, o, full_token, rt.rel, ret_string, content)
+    }
+    if delta_applied {
+        out.row.content = final_content.clone()
+        out.row.untrusted_repo_content = final_content.len() > 0
+        out.row.omitted_ranges = omitted_delta.clone()
+        out.row.delta_applied = true
+        out.row.delta_reason = delta_reason
+        out.row.delta_token = delta_token_out
+    } else {
+        out.row.content = final_content.clone()
+        out.row.untrusted_repo_content = final_content.len() > 0
+        out.row.delta_applied = false
+        out.row.delta_reason = delta_reason
+        out.row.delta_token = delta_token_out
+    }
+    out.consumed_bytes = final_content.len()
+    if has_control_content(final_content) || has_control(rt.rel) {
+        out.warnings.push("control_chars".clone())
+    }
+    out
+}
+
+fn render_prefixed(content: str, start_line: u64, count: u64) -> str {
+    let ls = split_keep_lines(content, count)
+    let out = ""
+    for i in 0..ls.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push("${start_line + i}:")
+        out.push(ls[i])
+    }
+    out
+}
+
+fn read_payload_text(row: ReadRow, raw_mode: bool) -> str {
+    let id = marker_id(row.content)
+    if row.returned is .None {
+        return wrap_untrusted_with_id(row.content, id)
+    }
+    let ret = row.returned ?? ""
+    let bounds = range_bounds(ret)
+    let count = if bounds.1 >= bounds.0 { bounds.1 - bounds.0 + 1 } else { 1 }
+    if raw_mode {
+        wrap_untrusted_with_id(row.content, id)
+    } else {
+        wrap_untrusted_with_id(render_prefixed(row.content, bounds.0, count), id)
+    }
+}
+
+fn render_read_single_text(row: ReadRow, style: str, raw_mode: bool) -> str {
+    let out = ""
+    let path_e = ctl_escape(row.path)
+    if row.empty {
+        let eline = "(empty file · 0 lines · hash:${row.hash ?? ""})"
+        if style == "grammar" && row.metadata is .Some(mt) {
+            eline.push(";meta=")
+            eline.push(metadata_text_parts(mt))
+        }
+        out.push(eline)
+        out.push("\n")
+        if row.metadata is .Some(mt) {
+            if style != "grammar" {
+                out.push("meta: ")
+                out.push(metadata_text_parts(mt))
+                out.push("\n")
+            }
+        }
+        return out
+    }
+    let ret = row.returned ?? ""
+    let hdr = "== $path_e $ret =="
+    if style == "grammar" && row.metadata is .Some(mt) {
+        hdr.push(";meta=")
+        hdr.push(metadata_text_parts(mt))
+    }
+    out.push(hdr)
+    out.push("\n")
+    if row.expanded || row.complete_unit || row.reason is .Some(_) || row.truncated {
+        let req = row.requested ?? ""
+        out.push("requested: $req → returned: $ret (expanded: ")
+        out.push(json_bool(row.expanded))
+        out.push(", complete_unit: ")
+        out.push(json_bool(row.complete_unit))
+        out.push(", boundary_method: ")
+        out.push(ctl_escape(row.boundary_method))
+        out.push(")")
+        if row.truncated {
+            out.push(" truncated: true")
+            if row.truncated_by is .Some(tb) {
+                out.push(" truncated_by: ")
+                out.push(ctl_escape(tb))
+            }
+        }
+        out.push("\n")
+    }
+    if row.delta_applied {
+        out.push(read_payload_text(row, raw_mode))
+        out.push("\n")
+    } else {
+        out.push(read_payload_text(row, raw_mode))
+        out.push("\n")
+    }
+    if row.metadata is .Some(mt) {
+        if style != "grammar" {
+            out.push("meta: ")
+            out.push(metadata_text_parts(mt))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn render_read_batch_text(rows: Vec<ReadRow>, raw_mode: bool, style: str) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let path_e = ctl_escape(row.path)
+        let bhdr = "== $path_e [${row.status}] =="
+        if style == "grammar" && row.metadata is .Some(mt) {
+            bhdr.push(";meta=")
+            bhdr.push(metadata_text_parts(mt))
+        }
+        out.push(bhdr)
+        out.push("\n")
+        if row.status == "ok" {
+            if row.empty {
+                out.push("(empty file · 0 lines · hash:${row.hash ?? ""})\n")
+            } else {
+                if row.expanded || row.complete_unit || row.reason is .Some(_) || row.truncated {
+                    let req = row.requested ?? ""
+                    let ret = row.returned ?? ""
+                    out.push("requested: $req → returned: $ret (expanded: ")
+                    out.push(json_bool(row.expanded))
+                    out.push(", complete_unit: ")
+                    out.push(json_bool(row.complete_unit))
+                    out.push(", boundary_method: ")
+                    out.push(ctl_escape(row.boundary_method))
+                    out.push(")")
+                    if row.truncated {
+                        out.push(" truncated: true")
+                        if row.truncated_by is .Some(tb) {
+                            out.push(" truncated_by: ")
+                            out.push(ctl_escape(tb))
+                        }
+                    }
+                    out.push("\n")
+                }
+                out.push(read_payload_text(row, raw_mode))
+                out.push("\n")
+            }
+            if row.metadata is .Some(mt) {
+                if style != "grammar" {
+                    out.push("meta: ")
+                    out.push(metadata_text_parts(mt))
+                    out.push("\n")
+                }
+            }
+        } else {
+            out.push("error_code: ")
+            out.push(ctl_escape(row.error_code ?? "INTERNAL_ERROR"))
+            out.push("\n")
+            if row.did_you_mean.len() > 0 {
+                out.push("did_you_mean: ")
+                for j in 0..row.did_you_mean.len() {
+                    if j > 0 {
+                        out.push(", ")
+                    }
+                    out.push(ctl_escape(row.did_you_mean[j]))
+                }
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+pub struct StdinItem {
+    pub index: u64 = 0
+    pub spec: TargetSpec = TargetSpec {}
+    pub error: Option<Error> = .None
+}
+
+fn parse_range_field(range_val: str) -> TargetSpec fails { Error } {
+    parse_range_part(range_val)?
+}
+
+fn parse_json_item(line: str, index: u64) -> StdinItem {
+    let item = StdinItem {}
+    item.index = index
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes)
+    let path_opt: Option<str> = try { cur.opt_str("path")? } catch { _ => {
+        item.error = .Some(err_hint("INTERNAL_ERROR", "Malformed JSONL read item", "use {\"path\":...}"))
+        return item
+    } }
+    if path_opt is .None {
+        item.error = .Some(err_hint("INTERNAL_ERROR", "JSONL read item missing path", "include a path field"))
+        return item
+    }
+    let p = path_opt ?? ""
+    let range_opt: Option<str> = try { cur.opt_str("range")? } catch { _ => .None }
+    let line_opt: Option<i64> = try { cur.opt_i64("line")? } catch { _ => .None }
+    if range_opt is .Some(_) && line_opt is .Some(_) {
+        item.error = .Some(err_hint("INVALID_RANGE", "JSONL item sets both range and line", "set at most one of range or line"))
+        return item
+    }
+    let spec = TargetSpec {}
+    spec.path = "$p"
+    item.spec.path = "$p"
+    if range_opt is .Some(rv) {
+        let rs = parse_range_field("$rv") catch {
+            e => {
+                item.error = .Some(e)
+                return item
+            }
+        }
+        spec.kind = rs.kind.clone()
+        spec.start = rs.start
+        spec.end = rs.end
+        spec.open_end = rs.open_end
+    } else if line_opt is .Some(lv) {
+        if lv < 1 {
+            item.error = .Some(err_hint("INVALID_RANGE", "Line number must be >= 1", "line numbers are 1-based"))
+            return item
+        }
+        spec.kind = "line".clone()
+        spec.start = lv.to_u64()
+        spec.end = spec.start
+    }
+    item.spec = spec
+    item
+}
+
+fn parse_stdin_items(text: str) -> Vec<StdinItem> {
+    let items = Vec.new<StdinItem>()
+    let raw_lines = split_raw_lines(text)
+    let idx: u64 = 0
+    for li in 0..raw_lines.len() {
+        let line = strip_cr(raw_lines[li])
+        let trim = line.trim()
+        if trim.is_empty() {
+            continue
+        }
+        if idx >= 1000 {
+            let it = StdinItem {}
+            it.index = idx
+            it.error = .Some(err_hint("RESOURCE_LIMIT", "read --stdin is limited to 1000 entries", "split the batch into smaller requests"))
+            items.push(it)
+            idx = idx + 1
+            continue
+        }
+        if trim.starts_with("{") {
+            items.push(parse_json_item(trim, idx))
+        } else {
+            let it = StdinItem {}
+            it.index = idx
+            let parsed = parse_selector(trim) catch {
+                e => {
+                    it.spec.path = selector_path_hint(trim)
+                    it.error = .Some(e)
+                    items.push(it)
+                    idx = idx + 1
+                    continue
+                }
+            }
+            it.spec = parsed
+            items.push(it)
+        }
+        idx = idx + 1
+    }
+    items
+}
+
+fn write_stdout_read(s: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail map_io(e) }
+}
+
+fn write_stderr_read(s: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { e => fail map_io(e) }
+}
+
+fn emit_stats_read(o: Options, start_ns: u64) needs { std.sys.Stdio } fails { Error } {
+    if o.stats {
+        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000
+        write_stderr_read("# stats: {\"elapsed_ms\":$elapsed_ms,\"cache_hit\":false,\"snapshot_id\":0}\n")?
+    }
+}
+
+pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let started = std.perf.now_ns()
+    let cd = ""
+    if o.cache != "off" {
+        cd = resolve_cache_dir(o, root)?
+    }
+    let fmt = if o.format is .Some(f) { "$f" } else { "tsv".clone() }
+    let style = o.render
+    let batch = o.stdin_mode || o.args.len() > 1
+    let base_warnings = o.config_warnings.clone()
+    if batch {
+        let items = Vec.new<StdinItem>()
+        if o.stdin_mode {
+            let stdin_cap: u64 = 16777216
+            let sb = try { std.sys.Stdio.read_all_bytes(stdin_cap)? } catch { e => fail map_io(e) }
+            let stext = try { sb.to_str()? } catch { _ => fail err_hint("ENCODING_ERROR", "stdin is not valid UTF-8", "pass UTF-8 selectors") }
+            let parsed = parse_stdin_items(stext)
+            for i in 0..parsed.len() {
+                items.push(parsed[i].clone())
+            }
+        } else {
+            for ai in 0..o.args.len() {
+                let it = StdinItem {}
+                it.index = ai
+                let parsed = parse_selector(o.args[ai]) catch {
+                    e => {
+                        it.spec.path = selector_path_hint(o.args[ai])
+                        it.error = .Some(e)
+                        items.push(it)
+                        continue
+                    }
+                }
+                it.spec = parsed
+                items.push(it)
+            }
+        }
+        let rows = Vec.new<ReadRow>()
+        let remaining = o.max_total_bytes
+        let budget_exhausted = false
+        let meta_truncated = false
+        let hard_error = false
+        let any_ok = false
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.error is .Some(e) {
+                let status = if e.code == "INVALID_RANGE" { "error".clone() } else { "error".clone() }
+                let row = make_error_row(it.index, it.spec.path.clone(), range_str_for_spec(it.spec), status, error_code_for_batch(e), o.delta_from.clone(), Vec.new<str>())
+                rows.push(row)
+                hard_error = true
+                continue
+            }
+            if budget_exhausted {
+                let row = make_error_row(it.index, it.spec.path.clone(), range_str_for_spec(it.spec), "skipped_budget".clone(), "RESOURCE_LIMIT".clone(), o.delta_from.clone(), Vec.new<str>())
+                rows.push(row)
+                hard_error = true
+                meta_truncated = true
+                continue
+            }
+            let outcome = read_one(root, o, it.spec.clone(), it.index, true, remaining, cd, false)
+            for wi in 0..outcome.warnings.len() {
+                base_warnings.push(outcome.warnings[wi].clone())
+            }
+            let r = outcome.row
+            if r.status == "ok" {
+                any_ok = true
+                if r.truncated_by is .Some(tb) {
+                    if tb == "max_total_bytes" {
+                        budget_exhausted = true
+                        meta_truncated = true
+                    }
+                }
+                if outcome.consumed_bytes >= remaining {
+                    remaining = 0
+                } else {
+                    remaining = remaining - outcome.consumed_bytes
+                }
+                if remaining == 0 && outcome.consumed_bytes > 0 {
+                    // Next non-empty entry will be marked max_total_bytes/skipped_budget.
+                }
+            } else if r.status == "binary" || r.status == "range_oob" || r.status == "skipped_budget" || r.status == "error" {
+                hard_error = true
+            }
+            if r.truncated {
+                meta_truncated = true
+            }
+            rows.push(r)
+        }
+        let shown = rows.len()
+        let total = items.len()
+        let meta = OutputMeta {
+            command: "read".clone(),
+            mode: "entries".clone(),
+            completed: true,
+            total: .Some(total),
+            shown: shown,
+            files_scanned: total,
+            truncated: meta_truncated,
+            omitted: 0,
+            timed_out: false,
+            stale: 0,
+            skipped: SkipCounts {},
+            warnings: sort_dedup_warnings(base_warnings),
+        }
+        // CLI token budget for batch: convert rows that cross into empty truncated rows.
+        if o.budget is .Some(b) {
+            if b > 0 {
+                let prefix = Vec.new<u64>()
+                prefix.push(0)
+                for i in 0..rows.len() {
+                    let s = if fmt == "jsonl" { read_row_json(rows[i]) } else if fmt == "tsv" { read_row_tsv(rows[i]) } else { render_read_batch_text(single_vec(rows[i]), o.raw, style) }
+                    let s2 = s
+                    s2.push("\n")
+                    prefix.push(prefix[i] + s2.len())
+                }
+                let est_all = (prefix[rows.len()] + batch_fixed_bytes(meta, fmt, style) + 3) / 4
+                if est_all > b {
+                    let w = meta.warnings.clone()
+                    w.push("cap_reached:budget".clone())
+                    for i in 0..rows.len() {
+                        let r = rows[i].clone()
+                        if r.status == "ok" && !r.empty && !r.truncated {
+                            let req = r.requested ?? ""
+                            r.content = "".clone()
+                            r.truncated = true
+                            r.truncated_by = .Some("budget".clone())
+                            r.omitted_ranges.push(OmittedRange { old: req.clone(), new: req.clone() })
+                            r.delta_applied = false
+                            r.delta_token = .None
+                            r.untrusted_repo_content = false
+                            rows[i] = r
+                        }
+                    }
+                    meta.truncated = true
+                    meta.warnings = sort_dedup_warnings(w)
+                }
+            }
+        }
+        // Render batch.
+        if fmt == "jsonl" {
+            let out = ""
+            for i in 0..rows.len() {
+                out.push(read_row_json(rows[i]))
+                out.push("\n")
+            }
+            out.push(meta_record_jsonl(meta))
+            out.push("\n")
+            write_stdout_read(out)?
+        } else if fmt == "tsv" {
+            let out = ""
+            for i in 0..rows.len() {
+                out.push(read_row_tsv(rows[i]))
+                out.push("\n")
+            }
+            if out.len() > 0 {
+                write_stdout_read(out)?
+            }
+            let err = "# meta: "
+            err.push(meta_json(meta))
+            err.push("\n")
+            write_stderr_read(err)?
+        } else {
+            let out = render_read_batch_text(rows, o.raw, style)
+            out.push(footer_text(meta, style))
+            out.push("\n")
+            if !o.no_hints && !o.quiet {
+                if hint_for(meta) is .Some(hs) {
+                    out.push(hs)
+                    out.push("\n")
+                }
+            }
+            write_stdout_read(out)?
+        }
+        emit_stats_read(o, started)?
+        if hard_error {
+            return 2
+        }
+        if !any_ok {
+            return 1
+        }
+        return 0
+    }
+
+    // Single read.
+    let spec = parse_selector(o.args[0])?
+    let outcome = read_one(root, o, spec, 0, false, o.max_total_bytes, cd, true)
+    if outcome.error is .Some(e) {
+        fail e
+    }
+    let row = outcome.row
+    for wi in 0..outcome.warnings.len() {
+        base_warnings.push(outcome.warnings[wi].clone())
+    }
+    let meta = OutputMeta {
+        command: "read".clone(),
+        mode: "entries".clone(),
+        completed: true,
+        total: .Some(1),
+        shown: 1,
+        files_scanned: 1,
+        truncated: row.truncated,
+        omitted: 0,
+        timed_out: false,
+        stale: 0,
+        skipped: SkipCounts {},
+        warnings: sort_dedup_warnings(base_warnings),
+    }
+    if o.budget is .Some(b) {
+        if b > 0 {
+            let est_full = single_output_tokens(row, meta, fmt, style, o)
+            if est_full > b {
+                let req = row.requested ?? ""
+                row.content = "".clone()
+                row.truncated = true
+                row.truncated_by = .Some("budget".clone())
+                row.omitted_ranges.push(OmittedRange { old: req.clone(), new: req.clone() })
+                row.delta_applied = false
+                row.delta_token = .None
+                row.untrusted_repo_content = false
+                row.source_complete = false
+                row.complete_unit = false
+                meta.truncated = true
+                let w = meta.warnings.clone()
+                w.push("cap_reached:budget".clone())
+                meta.warnings = sort_dedup_warnings(w)
+
+            }
+        }
+    }
+    if fmt == "jsonl" {
+        let out = ""
+        out.push(read_row_json(row))
+        out.push("\n")
+        out.push(meta_record_jsonl(meta))
+        out.push("\n")
+        write_stdout_read(out)?
+    } else if fmt == "tsv" {
+        let out = read_row_tsv(row)
+        out.push("\n")
+        write_stdout_read(out)?
+        let err = "# meta: "
+        err.push(meta_json(meta))
+        err.push("\n")
+        write_stderr_read(err)?
+    } else {
+        let out = render_read_single_text(row, style, o.raw)
+        out.push(footer_text(meta, style))
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(meta) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        write_stdout_read(out)?
+    }
+    emit_stats_read(o, started)?
+    0
+}
+
+fn single_vec(row: ReadRow) -> Vec<ReadRow> {
+    let v = Vec.new<ReadRow>()
+    v.push(row.clone())
+    v
+}
+
+fn batch_fixed_bytes(m: OutputMeta, fmt: str, style: str) -> u64 {
+    if fmt == "jsonl" {
+        let s = meta_record_jsonl(m)
+        s.push("\n")
+        return s.len()
+    }
+    if fmt == "tsv" {
+        let s = "# meta: "
+        s.push(meta_json(m))
+        s.push("\n")
+        return s.len()
+    }
+    let s = footer_text(m, style)
+    s.push("\n")
+    if m.truncated {
+        s.push("hint: truncated - raise --limit\n")
+    }
+    s.len()
+}
+
+fn single_output_tokens(row: ReadRow, m: OutputMeta, fmt: str, style: str, o: Options) -> u64 {
+    if fmt == "jsonl" {
+        let s = read_row_json(row)
+        s.push("\n")
+        s.push(meta_record_jsonl(m))
+        s.push("\n")
+        return token_estimate(s)
+    }
+    if fmt == "tsv" {
+        let s = read_row_tsv(row)
+        s.push("\n# meta: ")
+        s.push(meta_json(m))
+        s.push("\n")
+        return token_estimate(s)
+    }
+    let s = render_read_single_text(row, style, o.raw)
+    s.push(footer_text(m, style))
+    s.push("\n")
+    if m.truncated && !o.no_hints && !o.quiet {
+        s.push("hint: truncated - raise --limit\n")
+    }
+    token_estimate(s)
+}

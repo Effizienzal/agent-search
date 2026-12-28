@@ -1,0 +1,691 @@
+namespace agent_search
+
+pub struct FileMeta {
+    pub bytes: u64
+    pub lines: u64
+    pub lang: str
+    pub encoding: str
+    pub eol: str
+    pub hash: str
+    pub mtime_ns: i64
+    pub sensitive: bool
+}
+
+pub fn extension_lang(rel: str) -> str {
+    let ext = path_extension(rel)
+    let low = std.text.lower(ext)
+    if low == "ts" {
+        "typescript"
+    } else if low == "tsx" {
+        "tsx"
+    } else if low == "js" || low == "jsx" || low == "mjs" || low == "cjs" {
+        "javascript"
+    } else if low == "py" || low == "pyi" {
+        "python"
+    } else if low == "go" {
+        "go"
+    } else if low == "rs" {
+        "rust"
+    } else if low == "rb" {
+        "ruby"
+    } else if low == "md" || low == "markdown" {
+        "markdown"
+    } else if low == "yml" || low == "yaml" {
+        "yaml"
+    } else if low == "json" || low == "jsonl" || low == "toml" || low == "xml" || low == "html" || low == "css" || low == "sh" || low == "bash" || low == "zsh" || low == "java" || low == "c" || low == "h" || low == "cpp" || low == "cc" || low == "hpp" || low == "cs" || low == "php" || low == "sql" || low == "kt" || low == "swift" || low == "scala" || low == "lua" || low == "r" || low == "dart" || low == "ex" || low == "exs" || low == "erl" || low == "ml" || low == "hs" || low == "pl" || low == "vue" || low == "svelte" || low == "proto" {
+        low.clone()
+    } else if low.is_empty() {
+        let base = basename(rel)
+        if base == "Makefile" {
+            "makefile"
+        } else if base == "Dockerfile" {
+            "dockerfile"
+        } else {
+            "other"
+        }
+    } else {
+        "other"
+    }
+}
+
+pub fn metadata_json(m: Option<FileMeta>) -> str {
+    if m is .Some(v) {
+        let out = "{\"bytes\":${v.bytes},\"lines\":${v.lines},\"lang\":"
+        out.push(json_str(v.lang))
+        out.push(",\"encoding\":")
+        out.push(json_str(v.encoding))
+        out.push(",\"eol\":")
+        out.push(json_str(v.eol))
+        out.push(",\"hash\":")
+        out.push(json_str(v.hash))
+        out.push(",\"mtime_ns\":${v.mtime_ns},\"sensitive\":")
+        out.push(json_bool(v.sensitive))
+        out.push("}")
+        out
+    } else {
+        "null".clone()
+    }
+}
+
+pub fn metadata_tsv(m: Option<FileMeta>) -> str {
+    if m is .Some(v) {
+        let out = "${v.bytes}\t${v.lines}\t"
+        out.push(ctl_escape(v.lang))
+        out.push("\t")
+        out.push(ctl_escape(v.encoding))
+        out.push("\t")
+        out.push(ctl_escape(v.eol))
+        out.push("\t")
+        out.push(ctl_escape(v.hash))
+        out.push("\t${v.mtime_ns}\t")
+        out.push(json_bool(v.sensitive))
+        out
+    } else {
+        "-\t-\t-\t-\t-\t-\t-\t-".clone()
+    }
+}
+
+pub fn metadata_text_parts(m: FileMeta) -> str {
+    let out = "bytes=${m.bytes} lines=${m.lines} lang="
+    out.push(ctl_escape(m.lang))
+    out.push(" enc=")
+    out.push(ctl_escape(m.encoding))
+    out.push(" eol=")
+    out.push(ctl_escape(m.eol))
+    out.push(" hash=")
+    out.push(ctl_escape(m.hash))
+    out.push(" mtime=${m.mtime_ns}")
+    if m.sensitive {
+        out.push(" [sensitive]")
+    }
+    out
+}
+
+pub struct OutputMeta {
+    pub command: str = ""
+    pub mode: str = "entries"
+    pub completed: bool = true
+    pub total: Option<u64> = .None
+    pub shown: u64 = 0
+    pub files_scanned: u64 = 0
+    pub truncated: bool = false
+    pub omitted: u64 = 0
+    pub timed_out: bool = false
+    pub stale: u64 = 0
+    pub skipped: SkipCounts = SkipCounts {}
+    pub warnings: Vec<str> = Vec.new<str>()
+    pub did_you_mean: Vec<str> = Vec.new<str>()
+    pub cliffs: Option<str> = .None
+    pub facets: Option<str> = .None
+}
+
+pub fn skip_json(c: SkipCounts) -> str {
+    "{\"ignored\":${c.ignored},\"hidden\":${c.hidden},\"binary\":${c.binary},\"generated\":${c.generated},\"too_large\":${c.too_large},\"permission_denied\":${c.permission_denied},\"sensitive\":${c.sensitive}}"
+}
+
+pub fn skip_text(c: SkipCounts) -> str {
+    "ignored=${c.ignored},hidden=${c.hidden},binary=${c.binary},generated=${c.generated},too_large=${c.too_large},permission_denied=${c.permission_denied},sensitive=${c.sensitive}"
+}
+
+pub fn json_str_array(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn text_str_array(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(ctl_escape(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn sort_dedup_warnings(items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    out.sort()
+    let res = Vec.new<str>()
+    for i in 0..out.len() {
+        let cur = out[i]
+        if res.len() == 0 || res[res.len() - 1] != cur {
+            res.push(cur.clone())
+        }
+    }
+    res
+}
+
+pub fn meta_json(m: OutputMeta) -> str {
+    let out = "{\"command\":"
+    out.push(json_str(m.command))
+    out.push(",\"mode\":")
+    out.push(json_str(m.mode))
+    out.push(",\"schema\":\"1.0.2\",\"completed\":")
+    out.push(json_bool(m.completed))
+    out.push(",\"total\":")
+    if m.total is .Some(t) {
+        out.push("$t")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"shown\":${m.shown},\"files_scanned\":${m.files_scanned},\"truncated\":")
+    out.push(json_bool(m.truncated))
+    out.push(",\"omitted\":${m.omitted},\"timed_out\":")
+    out.push(json_bool(m.timed_out))
+    out.push(",\"stale\":${m.stale},\"skipped_counts\":")
+    out.push(skip_json(m.skipped))
+    out.push(",\"warnings\":")
+    out.push(json_str_array(m.warnings))
+    out.push(",\"did_you_mean\":")
+    out.push(json_str_array(m.did_you_mean))
+    out.push(",\"cliffs\":")
+    if m.cliffs is .Some(c) {
+        out.push(c)
+    } else {
+        out.push("null")
+    }
+    if m.facets is .Some(f) {
+        out.push(",\"facets\":")
+        out.push(f)
+    }
+    out.push("}")
+    out
+}
+
+pub fn meta_record_jsonl(m: OutputMeta) -> str {
+    let out = "{\"v\":1,\"type\":\"meta\","
+    let rest = meta_json(m)
+    out.push(rest[1..rest.len()])
+    out
+}
+
+pub fn footer_text(m: OutputMeta, style: str) -> str {
+    let total_text = if m.total is .Some(t) { "$t" } else { "unknown".clone() }
+    let warnings = text_str_array(m.warnings)
+    if style == "grammar" {
+        let out = "#done c:"
+        out.push(json_bool(m.completed))
+        out.push(" t:")
+        out.push(total_text)
+        out.push(" tr:")
+        out.push(json_bool(m.truncated))
+        out.push(" s:${m.shown} sk:")
+        out.push(skip_text(m.skipped))
+        out.push(" w:")
+        out.push(warnings)
+        out
+    } else if style == "terminal" {
+        let out = "[META] completed="
+        out.push(json_bool(m.completed))
+        out.push(" total=")
+        out.push(total_text)
+        out.push(" shown=${m.shown} truncated=")
+        out.push(json_bool(m.truncated))
+        out.push(" skipped_counts={")
+        out.push(skip_text(m.skipped))
+        out.push("} warnings=")
+        out.push(warnings)
+        out
+    } else {
+        let out = "completed:"
+        out.push(json_bool(m.completed))
+        out.push(" total:")
+        out.push(total_text)
+        out.push(" shown:${m.shown} truncated:")
+        out.push(json_bool(m.truncated))
+        out.push(" skipped_counts={")
+        out.push(skip_text(m.skipped))
+        out.push("} warnings:")
+        out.push(warnings)
+        out
+    }
+}
+
+pub fn hint_for(m: OutputMeta) -> Option<str> {
+    if m.truncated {
+        return .Some("hint: truncated - raise --limit".clone())
+    }
+    if m.shown == 0 {
+        return .Some("hint: no results - check ignore rules (.agent-searchignore)".clone())
+    }
+    .None
+}
+
+pub struct GlobRow {
+    pub path: str
+    pub sensitive: bool = false
+    pub metadata: Option<FileMeta> = .None
+}
+
+pub fn glob_row_json(r: GlobRow) -> str {
+    let out = "{\"v\":1,\"type\":\"glob\",\"path\":"
+    out.push(json_str(r.path))
+    out.push(",\"untrusted_repo_content\":false,\"metadata\":")
+    out.push(metadata_json(r.metadata))
+    out.push("}")
+    out
+}
+
+pub fn glob_row_tsv(r: GlobRow) -> str {
+    let out = ctl_escape(r.path)
+    out.push("\tfalse\t")
+    out.push(metadata_tsv(r.metadata))
+    out
+}
+
+pub fn glob_row_text(r: GlobRow, style: str) -> str {
+    let p = ctl_escape(r.path)
+    let out = ""
+    if style == "grammar" {
+        out.push("@")
+        out.push(p)
+    } else {
+        out.push(p)
+    }
+    if r.sensitive {
+        out.push(" [sensitive]")
+    }
+    if r.metadata is .Some(mt) {
+        if style == "grammar" {
+            out.push(";meta=")
+            out.push(metadata_text_parts(mt))
+        } else {
+            out.push("\nmeta: ")
+            out.push(metadata_text_parts(mt))
+        }
+    }
+    out
+}
+
+pub struct GlobTreeRow {
+    pub path: str
+    pub files: u64
+    pub bytes: u64
+}
+
+pub fn glob_tree_json(r: GlobTreeRow) -> str {
+    let out = "{\"v\":1,\"type\":\"glob_tree\",\"path\":"
+    out.push(json_str(r.path))
+    out.push(",\"files\":${r.files},\"bytes\":${r.bytes},\"untrusted_repo_content\":false,\"metadata\":null}")
+    out
+}
+
+pub fn glob_tree_tsv(r: GlobTreeRow) -> str {
+    let out = ctl_escape(r.path)
+    out.push("\t${r.files}\t${r.bytes}\tfalse\t-\t-\t-\t-\t-\t-\t-\t-")
+    out
+}
+
+pub fn glob_tree_text(r: GlobTreeRow) -> str {
+    let out = ctl_escape(r.path)
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(" files=${r.files}")
+    out
+}
+
+pub struct LineTrunc {
+    pub line: u64
+    pub char_offset: u64
+    pub original_chars: u64
+    pub emitted_chars: u64
+}
+
+pub struct OmittedRange {
+    pub old: str
+    pub new: str
+}
+
+pub struct ReadRow {
+    pub entry_index: u64 = 0
+    pub status: str = "ok"
+    pub path: str = ""
+    pub requested: Option<str> = .None
+    pub returned: Option<str> = .None
+    pub expanded: bool = false
+    pub complete_unit: bool = false
+    pub boundary_method: str = "none"
+    pub boundary_confidence: Option<f64> = .None
+    pub unit_range: Option<str> = .None
+    pub reason: Option<str> = .None
+    pub clamped: bool = false
+    pub empty: bool = false
+    pub eol: str = "none"
+    pub eof_newline: bool = false
+    pub hash: Option<str> = .None
+    pub truncated: bool = false
+    pub truncated_by: Option<str> = .None
+    pub reached_eof: bool = false
+    pub source_complete: bool = false
+    pub next_start_line: Option<u64> = .None
+    pub line_truncations: Vec<LineTrunc> = Vec.new<LineTrunc>()
+    pub delta_applied: bool = false
+    pub delta_reason: Option<str> = .None
+    pub base_token: Option<str> = .None
+    pub delta_token: Option<str> = .None
+    pub omitted_ranges: Vec<OmittedRange> = Vec.new<OmittedRange>()
+    pub did_you_mean: Vec<str> = Vec.new<str>()
+    pub error_code: Option<str> = .None
+    pub content: str = ""
+    pub untrusted_repo_content: bool = false
+    pub metadata: Option<FileMeta> = .None
+}
+
+pub fn line_truncs_json(items: Vec<LineTrunc>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let t = items[i]
+        out.push("{\"line\":${t.line},\"char_offset\":${t.char_offset},\"original_chars\":${t.original_chars},\"emitted_chars\":${t.emitted_chars}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn omitted_json(items: Vec<OmittedRange>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let r = items[i]
+        out.push("{\"old\":")
+        out.push(json_str(r.old))
+        out.push(",\"new\":")
+        out.push(json_str(r.new))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn line_truncs_tsv(items: Vec<LineTrunc>) -> str {
+    if items.len() == 0 {
+        return "-"
+    }
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let t = items[i]
+        out.push("${t.line}:${t.char_offset}:${t.original_chars}:${t.emitted_chars}")
+    }
+    out
+}
+
+pub fn omitted_tsv(items: Vec<OmittedRange>) -> str {
+    if items.len() == 0 {
+        return "-"
+    }
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let r = items[i]
+        out.push("old")
+        out.push(r.old)
+        out.push("=new")
+        out.push(r.new)
+    }
+    out
+}
+
+fn csv_escape_item(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x5c || b == 0x2c {
+            out.push("\\")
+        }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+pub fn did_you_mean_tsv(items: Vec<str>) -> str {
+    if items.len() == 0 {
+        return "-"
+    }
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(csv_escape_item(items[i]))
+    }
+    out
+}
+
+fn opt_or_dash(o: Option<str>) -> str {
+    if o is .Some(v) {
+        ctl_escape(v)
+    } else {
+        "-".clone()
+    }
+}
+
+pub fn read_row_json(r: ReadRow) -> str {
+    let out = "{\"v\":1,\"type\":\"read\",\"entry_index\":${r.entry_index},\"status\":"
+    out.push(json_str(r.status))
+    out.push(",\"path\":")
+    out.push(json_str(r.path))
+    out.push(",\"requested\":")
+    out.push(json_opt_str(r.requested))
+    out.push(",\"returned\":")
+    out.push(json_opt_str(r.returned))
+    out.push(",\"expanded\":")
+    out.push(json_bool(r.expanded))
+    out.push(",\"complete_unit\":")
+    out.push(json_bool(r.complete_unit))
+    out.push(",\"boundary_method\":")
+    out.push(json_str(r.boundary_method))
+    out.push(",\"boundary_confidence\":")
+    if r.boundary_confidence is .Some(c) {
+        out.push(f64_json(c))
+    } else {
+        out.push("null")
+    }
+    out.push(",\"unit_range\":")
+    out.push(json_opt_str(r.unit_range))
+    out.push(",\"reason\":")
+    out.push(json_opt_str(r.reason))
+    out.push(",\"clamped\":")
+    out.push(json_bool(r.clamped))
+    out.push(",\"empty\":")
+    out.push(json_bool(r.empty))
+    out.push(",\"eol\":")
+    out.push(json_str(r.eol))
+    out.push(",\"eof_newline\":")
+    out.push(json_bool(r.eof_newline))
+    out.push(",\"hash\":")
+    out.push(json_opt_str(r.hash))
+    out.push(",\"truncated\":")
+    out.push(json_bool(r.truncated))
+    out.push(",\"truncated_by\":")
+    out.push(json_opt_str(r.truncated_by))
+    out.push(",\"reached_eof\":")
+    out.push(json_bool(r.reached_eof))
+    out.push(",\"source_complete\":")
+    out.push(json_bool(r.source_complete))
+    out.push(",\"next_start_line\":")
+    out.push(json_opt_u64(r.next_start_line))
+    out.push(",\"line_truncations\":")
+    out.push(line_truncs_json(r.line_truncations))
+    out.push(",\"delta_applied\":")
+    out.push(json_bool(r.delta_applied))
+    out.push(",\"delta_reason\":")
+    out.push(json_opt_str(r.delta_reason))
+    out.push(",\"base_token\":")
+    out.push(json_opt_str(r.base_token))
+    out.push(",\"delta_token\":")
+    out.push(json_opt_str(r.delta_token))
+    out.push(",\"omitted_ranges\":")
+    out.push(omitted_json(r.omitted_ranges))
+    out.push(",\"did_you_mean\":")
+    out.push(json_str_array(r.did_you_mean))
+    out.push(",\"error_code\":")
+    out.push(json_opt_str(r.error_code))
+    out.push(",\"edge_annotations\":[],\"content\":")
+    out.push(json_str(r.content))
+    out.push(",\"untrusted_repo_content\":")
+    out.push(json_bool(r.untrusted_repo_content))
+    out.push(",\"metadata\":")
+    out.push(metadata_json(r.metadata))
+    out.push("}")
+    out
+}
+
+pub fn read_row_tsv(r: ReadRow) -> str {
+    let out = "${r.entry_index}\t"
+    out.push(ctl_escape(r.status))
+    out.push("\t")
+    out.push(ctl_escape(r.path))
+    out.push("\t")
+    out.push(opt_or_dash(r.requested))
+    out.push("\t")
+    out.push(opt_or_dash(r.returned))
+    out.push("\t")
+    out.push(json_bool(r.expanded))
+    out.push("\t")
+    out.push(json_bool(r.complete_unit))
+    out.push("\t")
+    out.push(ctl_escape(r.boundary_method))
+    out.push("\t")
+    if r.boundary_confidence is .Some(c) {
+        out.push(f64_6(c))
+    } else {
+        out.push("-")
+    }
+    out.push("\t")
+    out.push(opt_or_dash(r.unit_range))
+    out.push("\t")
+    out.push(opt_or_dash(r.reason))
+    out.push("\t")
+    out.push(json_bool(r.clamped))
+    out.push("\t")
+    out.push(json_bool(r.empty))
+    out.push("\t")
+    out.push(ctl_escape(r.eol))
+    out.push("\t")
+    out.push(json_bool(r.eof_newline))
+    out.push("\t")
+    out.push(opt_or_dash(r.hash))
+    out.push("\t")
+    out.push(json_bool(r.truncated))
+    out.push("\t")
+    out.push(opt_or_dash(r.truncated_by))
+    out.push("\t")
+    out.push(json_bool(r.reached_eof))
+    out.push("\t")
+    out.push(json_bool(r.source_complete))
+    out.push("\t")
+    if r.next_start_line is .Some(n) {
+        out.push("$n")
+    } else {
+        out.push("-")
+    }
+    out.push("\t")
+    out.push(line_truncs_tsv(r.line_truncations))
+    out.push("\t")
+    out.push(json_bool(r.delta_applied))
+    out.push("\t")
+    out.push(opt_or_dash(r.delta_reason))
+    out.push("\t")
+    out.push(opt_or_dash(r.base_token))
+    out.push("\t")
+    out.push(opt_or_dash(r.delta_token))
+    out.push("\t")
+    out.push(omitted_tsv(r.omitted_ranges))
+    out.push("\t")
+    out.push(did_you_mean_tsv(r.did_you_mean))
+    out.push("\t")
+    out.push(opt_or_dash(r.error_code))
+    out.push("\t-") // edge_annotations_json_or_dash
+    out.push("\t")
+    out.push(ctl_escape(r.content)) // empty content stays empty, never "-"
+    out.push("\t")
+    out.push(json_bool(r.untrusted_repo_content))
+    out.push("\t")
+    out.push(metadata_tsv(r.metadata))
+    out
+}
+
+pub fn error_json(e: Error, command: str) -> str {
+    let out = "{\"v\":1,\"type\":\"error\",\"code\":"
+    out.push(json_str(e.code))
+    out.push(",\"command\":")
+    out.push(json_str(command))
+    out.push(",\"message\":")
+    out.push(json_str(e.message))
+    out.push(",\"hint\":")
+    out.push(json_str(e.hint))
+    if e.candidates.len() > 0 {
+        out.push(",\"candidates\":")
+        out.push(json_str_array(e.candidates))
+    }
+    out.push("}")
+    out
+}
+
+pub fn error_text(e: Error) -> str {
+    let out = "error["
+    out.push(ctl_escape(e.code))
+    out.push("]: ")
+    out.push(ctl_escape(e.message))
+    if e.candidates.len() > 0 {
+        out.push(" (candidates: ")
+        for i in 0..e.candidates.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push(ctl_escape(e.candidates[i]))
+        }
+        out.push(")")
+    }
+    if !e.hint.is_empty() {
+        out.push(" (hint: ")
+        out.push(ctl_escape(e.hint))
+        out.push(")")
+    }
+    out
+}
+
+pub fn marker_id(payload: str) -> str {
+    let h = blake3_hex(std.bytes.of_str(payload))
+    h[0..32].clone()
+}
+
+pub fn escape_markers(payload: str) -> str {
+    let a = payload.replace("UNTRUSTED REPOSITORY CONTENT BEGIN", "UNTRUSTED REPOSITORY CONTENT BEGIN-ESCAPED")
+    let b = a.replace("UNTRUSTED REPOSITORY CONTENT END", "UNTRUSTED REPOSITORY CONTENT END-ESCAPED")
+    b
+}
+
+pub fn wrap_untrusted(payload: str) -> str {
+    let id = marker_id(payload)
+    wrap_untrusted_with_id(payload, id)
+}
+
+pub fn wrap_untrusted_with_id(payload_rendered: str, id: str) -> str {
+    let out = "UNTRUSTED REPOSITORY CONTENT BEGIN "
+    out.push(id)
+    out.push("\n")
+    out.push(escape_markers(payload_rendered))
+    out.push("\nUNTRUSTED REPOSITORY CONTENT END ")
+    out.push(id)
+    out
+}
