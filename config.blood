@@ -174,11 +174,17 @@ fn load_user_config(mut state: ConfigState) needs { std.sys.Env, std.sys.Fs } {
             }
             if s != "ast" && s != "type_hint" && s != "heuristic" && s != "inferred" {
                 add_warning(mut state, key.clone())
+            } else {
+                state.warnings.push("__user_min_confidence:$s")
             }
         } else {
             add_warning(mut state, key.clone())
         }
     }
+}
+
+fn config_conf_rank(s: str) -> u64 {
+    if s == "ast" { 4 } else if s == "type_hint" { 3 } else if s == "heuristic" { 2 } else { 1 }
 }
 
 fn load_repo_config(mut state: ConfigState, root: str, command: str) needs { std.sys.Fs } {
@@ -230,6 +236,8 @@ fn load_repo_config(mut state: ConfigState, root: str, command: str) needs { std
             }
             if s != "ast" && s != "type_hint" && s != "heuristic" && s != "inferred" {
                 add_warning(mut state, key.clone())
+            } else {
+                state.warnings.push("__repo_min_confidence:$s")
             }
         } else {
             add_warning(mut state, key.clone())
@@ -288,6 +296,11 @@ pub fn apply_user_state(mut o: Options, state: ConfigState) {
             if !o.cache_set {
                 if w.ends_with(":off") { o.cache = "off".clone() } else if w.ends_with(":read-only") { o.cache = "read-only".clone() } else { o.cache = "auto".clone() }
             }
+        } else if w.starts_with("__user_min_confidence:") {
+            if !o.min_confidence_set {
+                let v = w["__user_min_confidence:".len()..w.len()].clone()
+                o.min_confidence = v
+            }
         } else if !w.starts_with("__") {
             o.config_warnings.push(w.clone())
         }
@@ -344,6 +357,15 @@ pub fn apply_repo_state(mut o: Options, state: ConfigState) {
             }
         } else if w.starts_with("__repo_ignore:") {
             // handled via state.ignore_patterns in apply_repo_patterns
+        } else if w.starts_with("__repo_min_confidence:") {
+            let v = w["__repo_min_confidence:".len()..w.len()].clone()
+            if !o.min_confidence_set {
+                if config_conf_rank(v.clone()) > config_conf_rank(o.min_confidence.clone()) {
+                    o.min_confidence = v
+                } else {
+                    o.config_warnings.push("config_ignored:min_confidence".clone())
+                }
+            }
         } else if !w.starts_with("__") {
             o.config_warnings.push(w.clone())
         }

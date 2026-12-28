@@ -1,0 +1,2698 @@
+namespace agent_search
+
+pub struct GraphRow {
+    pub op: str = ""
+    pub target: str = ""
+    pub node: str = ""
+    pub path: str = ""
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub depth: u64 = 0
+    pub edge_type: str = ""
+    pub provenance: str = ""
+    pub confidence: Option<f64> = .None
+    pub score: Option<i64> = .None
+    pub seed_prov: Option<str> = .None
+    pub metadata: Option<FileMeta> = .None
+}
+
+pub struct StatusRow {
+    pub nodes: u64 = 0
+    pub edges: u64 = 0
+    pub languages: Vec<LangCount> = Vec.new<LangCount>()
+    pub stale: u64 = 0
+    pub schema_version: u64 = 1
+    pub generation: u64 = 0
+    pub db_build_id: str = ""
+}
+
+pub struct LangCount {
+    pub slug: str = ""
+    pub files: u64 = 0
+}
+
+pub struct IndexRow {
+    pub op: str = "index"
+    pub mode: str = "incremental"
+    pub files_indexed: u64 = 0
+    pub edges: u64 = 0
+    pub unresolved: u64 = 0
+    pub generation: u64 = 0
+}
+
+pub struct SymbolRow {
+    pub node_id: str = ""
+    pub path: str = ""
+    pub line: u64 = 1
+    pub col: u64 = 1
+    pub scope: str = ""
+    pub signature: str = ""
+    pub exported: bool = false
+    pub callers: u64 = 0
+    pub callees: u64 = 0
+    pub metadata: Option<FileMeta> = .None
+}
+
+pub struct CliffSite {
+    pub reason: str = ""
+    pub rel_path: str = ""
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub src_node_id: str = ""
+    pub dst_node_id: str = ""
+    pub edge_type: str = ""
+    pub edge_anchored: bool = false
+}
+
+pub struct CliffAccum {
+    pub sites: Vec<CliffSite> = Vec.new<CliffSite>()
+    pub verified_edges: u64 = 0
+    pub capped: bool = false
+    pub stale_files: u64 = 0
+}
+
+pub struct OperandResult {
+    pub found: bool = false
+    pub ambiguous: bool = false
+    pub indices: Vec<u64> = Vec.new<u64>()
+    pub suggestions: Vec<str> = Vec.new<str>()
+}
+
+pub struct FileSpec {
+    pub rel: str = ""
+    pub abs: str = ""
+    pub size: u64 = 0
+    pub mtime_ns: i64 = 0
+}
+
+pub struct ScanResult {
+    pub files: Vec<FileSpec> = Vec.new<FileSpec>()
+    pub stale: u64 = 0
+}
+
+fn gc_write_stdout(s: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail map_io(e) }
+}
+
+fn gc_write_stderr(s: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { e => fail map_io(e) }
+}
+
+fn gc_walk_files(root: str, o: Options) -> Vec<FileSpec> needs { std.sys.Fs } {
+    let wopts = o.clone()
+    wopts.depth = DepthRange { min: 0, max: 0, unbounded: true }
+    wopts.depth_set = false
+    wopts.limit = .None
+    wopts.limit_set = false
+    wopts.budget = .Some(0)
+    wopts.budget_set = false
+    wopts.timeout_ms = 0
+    wopts.timeout_set = false
+    wopts.ext_filter = Vec.new<str>()
+    wopts.type_filter = Vec.new<str>()
+    wopts.exclude = Vec.new<str>()
+    wopts.tree_summary = false
+    wopts.exhaustive = false
+    let st = WalkState {}
+    walk_tree(root, wopts, mut st)
+    let out = Vec.new<FileSpec>()
+    for i in 0..st.entries.len() {
+        let e = st.entries[i]
+        if e.is_dir { continue }
+        if e.sensitive { continue }
+        out.push(FileSpec { rel: e.rel.clone(), abs: e.abs.clone(), size: e.size, mtime_ns: e.mtime_ns })
+    }
+    out
+}
+
+fn gc_find_file_spec(files: Vec<FileSpec>, rel: str) -> i64 {
+    for i in 0..files.len() {
+        if files[i].rel == rel { return i.to_i64() }
+    }
+    -1
+}
+
+fn gc_find_gfile(files: Vec<GraphFile>, wid: str, rel: str) -> i64 {
+    for i in 0..files.len() {
+        if files[i].worktree_id == wid && files[i].rel_path == rel { return i.to_i64() }
+    }
+    -1
+}
+
+fn gc_hash_file(abs: str, cap: u64) -> (bool, bool, str) needs { std.sys.Fs } {
+    let sp = spool_file(abs, cap)
+    if !sp.ok {
+        return (false, false, "".clone())
+    }
+    (true, sp.overflow, sp.hash)
+}
+
+fn gc_scan_files(root: str, o: Options, g: Graph) -> ScanResult needs { std.sys.Fs } {
+    let walked = gc_walk_files(root, o)
+    let wid = g.worktree_id.clone()
+    let res = ScanResult {}
+    res.files = walked.clone()
+    // Absent indexed files are stale too.
+    for fi in 0..g.files.len() {
+        let f = g.files[fi]
+        if f.worktree_id != wid { continue }
+        if gc_find_file_spec(walked.clone(), f.rel_path.clone()) < 0 {
+            res.stale = res.stale + 1
+        }
+    }
+    for wi in 0..walked.len() {
+        let w = walked[wi]
+        let idx = gc_find_gfile(g.files.clone(), wid.clone(), w.rel.clone())
+        if idx < 0 {
+            res.stale = res.stale + 1
+            continue
+        }
+        let gf = g.files[idx.to_u64()]
+        if gf.content_hash == "too_large" {
+            if gf.size_bytes != w.size || gf.mtime_ns != w.mtime_ns {
+                res.stale = res.stale + 1
+            }
+            continue
+        }
+        if gf.size_bytes != w.size || gf.mtime_ns != w.mtime_ns {
+            res.stale = res.stale + 1
+            continue
+        }
+        // Racy window check: re-hash files whose mtime is close to the scan time.
+        let racy = gf.mtime_ns + g.granularity_ns.to_i64() >= g.last_scan_ts
+        if racy {
+            let (ok, overflow, hash) = gc_hash_file(w.abs.clone(), 16777216)
+            if ok && !overflow && hash != gf.content_hash {
+                res.stale = res.stale + 1
+            }
+        }
+    }
+    res
+}
+
+fn gc_slug_map(files: Vec<GraphFile>, wid: str) -> Vec<LangCount> {
+    let out = Vec.new<LangCount>()
+    for fi in 0..files.len() {
+        let f = files[fi]
+        if f.worktree_id != wid { continue }
+        let found: i64 = -1
+        for i in 0..out.len() {
+            if out[i].slug == f.lang_slug { found = i.to_i64() }
+        }
+        if found >= 0 {
+            out[found.to_u64()].files = out[found.to_u64()].files + 1
+        } else {
+            out.push(LangCount { slug: f.lang_slug.clone(), files: 1 })
+        }
+    }
+    // sort by slug
+    let swapped = true
+    while swapped {
+        swapped = false
+        let i: u64 = 0
+        while i + 1 < out.len() {
+            if std.text.cmp(out[i].slug, out[i + 1].slug) == .Greater {
+                let tmp = out[i].clone()
+                out[i] = out[i + 1].clone()
+                out[i + 1] = tmp
+                swapped = true
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
+fn gc_query_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rs = g_db_query(mut db, sql)?
+    if rs.len() == 0 { return 0 }
+    g_cell_i64(rs, 0, 0)
+}
+
+fn gc_unresolved_total(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rs = g_db_query(mut db, "SELECT COALESCE((SELECT SUM(unresolved_count) FROM unresolved_counts), 0)")?
+    if rs.len() == 0 { return 0 }
+    g_cell_i64(rs, 0, 0)
+}
+
+fn gc_insert_file_row(mut db: bsqlite.Database, wid: str, w: FileSpec, rel: str, slug: str, lang: str, is_test: bool, hash: str, text: str, overflow: bool) -> i64 needs { std.sys.Fs } fails { Error } {
+    let _ = g_db_exec_params(mut db, "INSERT INTO files(worktree_id, rel_path, lang, lang_slug, content_hash, mtime_ns, size_bytes, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text(wid.clone()), bsqlite.OwnedVal.text(rel.clone()), bsqlite.OwnedVal.text(lang.clone()), bsqlite.OwnedVal.text(slug.clone()), bsqlite.OwnedVal.text(hash.clone()), bsqlite.OwnedVal.Int(w.mtime_ns), bsqlite.OwnedVal.Int(w.size.to_i64()), bsqlite.OwnedVal.Int(if is_test { 1 } else { 0 })])?
+    let fid = bsqlite.Database.last_insert_rowid(db)
+    let fnid = x_file_node_id(rel.clone())
+    let fname = basename(rel.clone())
+    let _ = g_db_exec_params(mut db, "INSERT INTO nodes(node_id, file_id, kind, name, qname, start_line, unit_start_line, start_col, end_line, signature, is_exported) VALUES (?, ?, 'file', ?, ?, 1, 1, 1, 1, NULL, 0)", [bsqlite.OwnedVal.text(fnid), bsqlite.OwnedVal.Int(fid), bsqlite.OwnedVal.text(fname), bsqlite.OwnedVal.text(rel.clone())])?
+    if !overflow && tier1_lang(slug.clone()) {
+        let x = extract_tier1(rel.clone(), lang.clone(), text.clone())
+        graph_insert_nodes_refs(mut db, wid.clone(), fid, rel.clone(), x)?
+    }
+    fid
+}
+
+fn gc_delete_absent_files(mut db: bsqlite.Database, wid: str, walked: Vec<FileSpec>) -> bool needs { std.sys.Fs } fails { Error } {
+    let files = load_file_rows(mut db)?
+    let changed = false
+    for fi in 0..files.len() {
+        let f = files[fi]
+        if f.worktree_id != wid { continue }
+        if gc_find_file_spec(walked.clone(), f.rel_path.clone()) < 0 {
+            graph_delete_file(mut db, wid.clone(), f.id)?
+            changed = true
+        }
+    }
+    changed
+}
+
+pub struct IndexOutcome {
+    pub row: IndexRow = IndexRow {}
+    pub warnings: Vec<str> = Vec.new<str>()
+    pub files_scanned: u64 = 0
+}
+
+fn gc_index_locked(cache_dir: str, root: str, o: Options, rebuild: bool, full: bool) -> IndexOutcome needs { std.sys.Fs } fails { Error } {
+    let wid = graph_worktree_id(root.clone())
+    let walked = gc_walk_files(root.clone(), o.clone())
+    let cur = graph_read_current(cache_dir.clone())
+    let old_pub = if cur.present { cur.pub_id.clone() } else { "".clone() }
+    let old_build = if cur.present { cur.db_build_id.clone() } else { "".clone() }
+    let old_gen = if cur.present { cur.generation } else { 0 }
+    let old_inferred = false
+    if cur.present && !rebuild {
+        if (try { std.sys.Fs.exists(cur.path.clone())? } catch { _ => false }) {
+            let og = graph_load_from_path(cur.path.clone(), wid.clone())?
+            old_inferred = og.inferred_enabled
+        }
+    }
+    let inferred = old_inferred
+    if o.inferred is .Some(b) {
+        inferred = b
+    }
+    let inferred_toggled = inferred != old_inferred
+    let pub_id = graph_next_pub_id(cache_dir.clone(), root.clone(), old_pub.clone(), old_gen)
+    let parent = dirname(cache_dir.clone())
+    let tmp_dir = g_path_join(parent, ".graph-tmp-${pub_id}")
+    try { std.sys.Fs.make_dir_all(tmp_dir.clone())? } catch { e => fail map_io(e) }
+    let tmp_db = g_path_join(tmp_dir.clone(), "graph.sqlite")
+    let fresh = rebuild || !cur.present || !(try { std.sys.Fs.exists(cur.path.clone())? } catch { _ => false })
+    if !fresh {
+        let existing = try { std.sys.Fs.read(cur.path.clone())? } catch { e => fail map_io(e) }
+        try { std.sys.Fs.write(tmp_db.clone(), existing)? } catch { e => fail map_io(e) }
+    }
+    let build_id = if fresh {
+        graph_next_build_id(root.clone(), old_build.clone(), rebuild)
+    } else {
+        old_build.clone()
+    }
+    let db_res: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(tmp_db.clone())?) } catch { e => fail g_db_error(e) }
+    let db = db_res ?? {
+        fail err_hint("INDEX_UNAVAILABLE", "Could not open graph build database", "check cache directory permissions")
+    }
+    let (edges_n, unresolved_n, new_gen, files_indexed) = {
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(5000))
+        let _ = g_db_exec(mut db, "PRAGMA foreign_keys=ON")?
+        if fresh {
+            graph_init_schema(mut db, build_id.clone(), inferred)?
+        } else {
+            let _ = g_db_exec_params(mut db, "UPDATE meta SET inferred_enabled=? WHERE singleton=1", [bsqlite.OwnedVal.Int(if inferred { 1 } else { 0 })])?
+            if full {
+                let _ = g_db_exec_params(mut db, "DELETE FROM \"references\" WHERE worktree_id=?", [bsqlite.OwnedVal.text(wid.clone())])?
+                let _ = g_db_exec_params(mut db, "DELETE FROM cliff_anchors WHERE worktree_id=?", [bsqlite.OwnedVal.text(wid.clone())])?
+                let _ = g_db_exec_params(mut db, "DELETE FROM files WHERE worktree_id=?", [bsqlite.OwnedVal.text(wid.clone())])?
+            }
+        }
+        let existing_files = load_file_rows(mut db)?
+        let files_indexed: u64 = 0
+        let changed = fresh || full || rebuild || inferred_toggled
+        for ei in 0..existing_files.len() {
+            let ef = existing_files[ei]
+            if ef.worktree_id != wid { continue }
+            if gc_find_file_spec(walked.clone(), ef.rel_path.clone()) < 0 {
+                graph_delete_file(mut db, wid.clone(), ef.id)?
+                changed = true
+            }
+        }
+        for wi in 0..walked.len() {
+            let w = walked[wi]
+            let rel = w.rel.clone()
+            let slug = graph_lang_slug(rel.clone())
+            let lang = graph_tier_lang(slug.clone())
+            let is_test = graph_is_test_path(rel.clone())
+            let eidx = gc_find_gfile(existing_files.clone(), wid.clone(), rel.clone())
+            let ex_id: i64 = -1
+            let ex_hash = ""
+            if eidx >= 0 {
+                ex_id = existing_files[eidx.to_u64()].id
+                ex_hash = existing_files[eidx.to_u64()].content_hash.clone()
+            }
+            if ex_id >= 0 && ex_hash == "too_large" {
+                let ef = existing_files[eidx.to_u64()]
+                if ef.size_bytes == w.size && ef.mtime_ns == w.mtime_ns {
+                    continue
+                }
+            }
+            let sp = spool_file(w.abs.clone(), 16777216)
+            if !sp.ok {
+                continue
+            }
+            let hash = sp.hash.clone()
+            if ex_id >= 0 && ex_hash == hash && !sp.overflow {
+                let ef = existing_files[eidx.to_u64()]
+                if ef.mtime_ns != w.mtime_ns || ef.size_bytes != w.size {
+                    let _ = g_db_exec_params(mut db, "UPDATE files SET mtime_ns=?, size_bytes=? WHERE id=?", [bsqlite.OwnedVal.Int(w.mtime_ns), bsqlite.OwnedVal.Int(w.size.to_i64()), bsqlite.OwnedVal.Int(ex_id)])?
+                    changed = true
+                }
+                continue
+            }
+            let is_binary = false
+            let text = "".clone()
+            if !sp.overflow {
+                let raw = sp.data.view_of()
+                let src = decode_source(raw)
+                is_binary = src.binary
+                text = src.text.clone()
+                if is_binary {
+                    continue
+                }
+            }
+            if ex_id >= 0 {
+                graph_delete_file(mut db, wid.clone(), ex_id)?
+            }
+            let stored_hash = if sp.overflow { "too_large".clone() } else { hash.clone() }
+            let fid = gc_insert_file_row(mut db, wid.clone(), w.clone(), rel.clone(), slug.clone(), lang.clone(), is_test, stored_hash, text, sp.overflow)?
+            changed = true
+            files_indexed = files_indexed + 1
+        }
+        if changed {
+            graph_rebuild_resolution(mut db, wid.clone(), inferred)?
+        }
+        let base_gen = if rebuild { 0 } else { old_gen }
+        let new_gen = base_gen
+        if changed || fresh || full || rebuild || inferred_toggled {
+            new_gen = base_gen + 1
+        }
+        let scan_ns = std.perf.now_ns().to_i64()
+        let _ = g_db_exec_params(mut db, "UPDATE meta SET generation=?, last_scan_ts=?, inferred_enabled=? WHERE singleton=1", [bsqlite.OwnedVal.Int(new_gen.to_i64()), bsqlite.OwnedVal.Int(scan_ns), bsqlite.OwnedVal.Int(if inferred { 1 } else { 0 })])?
+        let _ = g_db_exec_params(mut db, "INSERT OR IGNORE INTO fs_granularity(worktree_id, mount_id, granularity_ns) VALUES (?, 'default', 2000000000)", [bsqlite.OwnedVal.text(wid.clone())])?
+        let edges_n = gc_query_i64(mut db, "SELECT count(*) FROM edges")?
+        let unresolved_n = gc_unresolved_total(mut db)?
+        graph_seal_db(mut db)
+        (edges_n, unresolved_n, new_gen, files_indexed)
+    }
+    graph_publish(cache_dir.clone(), pub_id.clone(), build_id.clone(), new_gen, tmp_db)?
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir.clone())? } catch { _ => () }
+    let langs = gc_slug_map(load_dummy_files_for_warnings(), wid.clone())
+    let _ = langs
+    // Warnings for unsupported languages present in walked files.
+    let warnings = Vec.new<str>()
+    let seen_slugs = Vec.new<str>()
+    for wi in 0..walked.len() {
+        let slug = graph_lang_slug(walked[wi].rel.clone())
+        if graph_tier_lang(slug.clone()) == "other" && !seen_slugs.contains(slug) {
+            seen_slugs.push(slug.clone())
+            warnings.push("unsupported_lang:${slug}")
+        }
+    }
+    let mode = if rebuild || full { "full".clone() } else { "incremental".clone() }
+    let op = if rebuild { "rebuild".clone() } else { "index".clone() }
+    IndexOutcome {
+        row: IndexRow { op: op, mode: mode, files_indexed: files_indexed, edges: edges_n.to_u64(), unresolved: unresolved_n.to_u64(), generation: new_gen },
+        warnings: warnings,
+        files_scanned: files_indexed,
+    }
+}
+
+fn load_dummy_files_for_warnings() -> Vec<GraphFile> {
+    Vec.new<GraphFile>()
+}
+
+pub fn graph_do_index(o: Options, root: str, rebuild: bool, full: bool) -> IndexOutcome needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let cache_dir = graph_cache_dir(o.clone(), root.clone())?
+    try { std.sys.Fs.make_dir_all(cache_dir.clone())? } catch { e => fail map_io(e) }
+    let lock_path = g_path_join(cache_dir.clone(), "graph.lock")
+    // Acquire an exclusive writer lock for the publication critical section.
+    let lock_fd_res: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(lock_path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?) } catch { e => fail map_io(e) }
+    let lock_fd = lock_fd_res ?? fail err_hint("RESOURCE_LIMIT", "Could not open graph writer lock", "check cache directory permissions")
+    defer {
+        let _ = try { std.sys.Fs.lock(lock_fd, .Unlock)? } catch { _ => () }
+        std.sys.Fs.close_quiet(move lock_fd)
+    }
+    try { std.sys.Fs.lock(lock_fd, .Exclusive)? } catch { e => fail err_hint("RESOURCE_LIMIT", "Graph writer lock unavailable: ${e.kind}", "retry the operation") }
+    let out = gc_index_locked(cache_dir, root, o, rebuild, full)?
+    out
+}
+
+fn gc_meta_status(g: Graph, o: Options, root: str) -> StatusRow needs { std.sys.Fs } {
+    let wid = g.worktree_id.clone()
+    let scan = gc_scan_files(root, o, g.clone())
+    StatusRow {
+        nodes: g.nodes.len(),
+        edges: g.edges.len(),
+        languages: gc_slug_map(g.files.clone(), wid),
+        stale: scan.stale,
+        schema_version: g.schema_version,
+        generation: g.generation,
+        db_build_id: g.db_build_id.clone(),
+    }
+}
+
+pub fn graph_status_warnings(g: Graph) -> Vec<str> {
+    let out = Vec.new<str>()
+    let langs = gc_slug_map(g.files.clone(), g.worktree_id.clone())
+    for i in 0..langs.len() {
+        let slug = langs[i].slug
+        if slug != "typescript" && slug != "javascript" && slug != "tsx" && slug != "python" && slug != "go" && slug != "rust" {
+            out.push("unsupported_lang:${slug}")
+        }
+    }
+    out
+}
+
+fn gc_node_file(g: Graph, n: GraphNode) -> GraphFile {
+    for i in 0..g.files.len() {
+        if g.files[i].id == n.file_id { return g.files[i].clone() }
+    }
+    GraphFile {}
+}
+
+fn gc_node_by_id(g: Graph, id: i64) -> i64 {
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].id == id { return i.to_i64() }
+    }
+    -1
+}
+
+fn gc_node_by_node_id(g: Graph, node_id: str) -> i64 {
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].node_id == node_id { return i.to_i64() }
+    }
+    -1
+}
+
+fn gc_file_meta_for(root: str, g: Graph, n: GraphNode) -> Option<FileMeta> needs { std.sys.Fs } {
+    let f = gc_node_file(g.clone(), n)
+    if f.rel_path.is_empty() { return .None }
+    let abs = abs_join(root, f.rel_path.clone())
+    let sp = spool_file(abs, 1048576)
+    let base = FileMeta {
+        bytes: if sp.ok { sp.total_bytes } else { f.size_bytes },
+        lines: if sp.ok { sp.lf_count + sp.crlf_count } else { 0 },
+        lang: f.lang_slug.clone(),
+        encoding: "utf-8".clone(),
+        eol: "lf".clone(),
+        hash: f.content_hash.clone(),
+        mtime_ns: f.mtime_ns,
+        sensitive: is_sensitive_path(f.rel_path.clone()),
+    }
+    .Some(base)
+}
+
+fn gc_lev(a: str, b: str) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0 { return lb }
+    if lb == 0 { return la }
+    let prev = Vec.new<u64>()
+    for j in 0..lb + 1 { prev.push(j) }
+    for i in 1..la + 1 {
+        let cur = Vec.new<u64>()
+        cur.push(i)
+        for j in 1..lb + 1 {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            let m1 = std.num.min(del, ins)
+            cur.push(std.num.min(m1, sub))
+        }
+        prev.clear()
+        for j in 0..cur.len() { prev.push(cur[j]) }
+    }
+    prev[lb]
+}
+
+fn gc_suggest(g: Graph, operand: str) -> Vec<str> {
+    let low = std.text.lower(operand.clone())
+    let cands = Vec.new<str>()
+    let scores = Vec.new<i64>()
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.kind == "file" { continue }
+        let nl = std.text.lower(n.name.clone())
+        let ql = std.text.lower(n.qname.clone())
+        let score: i64 = 99
+        if nl.starts_with(low.clone()) || low.starts_with(nl.clone()) || ql.starts_with(low.clone()) {
+            score = 1
+        } else if nl.contains(low.clone()) || low.contains(nl.clone()) || ql.contains(low.clone()) || low.contains(ql.clone()) {
+            score = 2
+        } else {
+            let d = gc_lev(low.clone(), nl.clone())
+            if d <= 2 {
+                score = 3
+            } else {
+                // common prefix length
+                let cp: u64 = 0
+                let lim = if low.len() < nl.len() { low.len() } else { nl.len() }
+                while cp < lim && low.byte(cp) == nl.byte(cp) && cp < 12 {
+                    cp = cp + 1
+                }
+                if cp >= 3 { score = 4 }
+            }
+        }
+        if score < 99 {
+            // de-dup qname
+            let key = n.qname.clone()
+            let found = false
+            for c in 0..cands.len() {
+                if cands[c] == key {
+                    found = true
+                    if score < scores[c] { scores[c] = score }
+                }
+            }
+            if !found {
+                cands.push(key)
+                scores.push(score)
+            }
+        }
+    }
+    // selection sort by (score, name)
+    let order = Vec.new<u64>()
+    for i in 0..cands.len() { order.push(i) }
+    let swapped = true
+    while swapped {
+        swapped = false
+        let i: u64 = 0
+        while i + 1 < order.len() {
+            let a = order[i]
+            let b = order[i + 1]
+            let greater = false
+            if scores[b] < scores[a] {
+                greater = true
+            } else if scores[b] == scores[a] && std.text.cmp(cands[b], cands[a]) == .Less {
+                greater = true
+            }
+            if greater {
+                let tmp = order[i]
+                order[i] = order[i + 1]
+                order[i + 1] = tmp
+                swapped = true
+            }
+            i = i + 1
+        }
+    }
+    let out = Vec.new<str>()
+    for i in 0..order.len() {
+        if out.len() >= 5 { break }
+        out.push(cands[order[i]].clone())
+    }
+    out
+}
+
+fn gc_node_cmp(g: Graph, a: u64, b: u64) -> Ordering {
+    let na = g.nodes[a]
+    let nb = g.nodes[b]
+    let fa = gc_node_file(g.clone(), na)
+    let fb = gc_node_file(g.clone(), nb)
+    let p = std.text.cmp(fa.rel_path, fb.rel_path)
+    if p != .Equal { return p }
+    if na.start_line != nb.start_line {
+        if na.start_line < nb.start_line { return .Less } else { return .Greater }
+    }
+    if na.start_col != nb.start_col {
+        if na.start_col < nb.start_col { return .Less } else { return .Greater }
+    }
+    std.text.cmp(na.qname, nb.qname)
+}
+
+fn gc_sort_nodes(g: Graph, idxs: Vec<u64>) -> Vec<u64> {
+    let v = idxs.clone()
+    let swapped = true
+    while swapped {
+        swapped = false
+        let i: u64 = 0
+        while i + 1 < v.len() {
+            if gc_node_cmp(g.clone(), v[i], v[i + 1]) == .Greater {
+                let tmp = v[i]
+                v[i] = v[i + 1]
+                v[i + 1] = tmp
+                swapped = true
+            }
+            i = i + 1
+        }
+    }
+    v
+}
+
+fn gc_node_ids_for_error(g: Graph, idxs: Vec<u64>) -> Vec<str> {
+    let sorted = gc_sort_nodes(g.clone(), idxs)
+    let out = Vec.new<str>()
+    for i in 0..sorted.len() {
+        out.push(g.nodes[sorted[i]].node_id.clone())
+    }
+    out
+}
+
+fn gc_resolve_operand(g: Graph, operand: str, prefer_file: bool) -> OperandResult {
+    let res = OperandResult {}
+    if operand.is_empty() { return res }
+    // Exact node_id always wins.
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].node_id == operand {
+            res.found = true
+            res.indices.push(i)
+            return res
+        }
+    }
+    // File operand resolution (preferred for path/imports/importers).
+    let file_matches = Vec.new<u64>()
+    for i in 0..g.files.len() {
+        if g.files[i].rel_path == operand {
+            let n = gc_node_by_node_id(g.clone(), x_file_node_id(g.files[i].rel_path.clone()))
+            if n >= 0 { file_matches.push(n.to_u64()) }
+        }
+    }
+    if prefer_file && file_matches.len() == 1 {
+        res.found = true
+        res.indices = file_matches
+        return res
+    }
+    // Exact qname.
+    let qmatches = Vec.new<u64>()
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].kind != "file" && g.nodes[i].qname == operand {
+            qmatches.push(i)
+        }
+    }
+    if qmatches.len() == 1 {
+        res.found = true
+        res.indices = qmatches
+        return res
+    }
+    if qmatches.len() > 1 {
+        res.ambiguous = true
+        res.indices = qmatches
+        return res
+    }
+    // Exact short name.
+    let nmatches = Vec.new<u64>()
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].kind != "file" && g.nodes[i].name == operand {
+            nmatches.push(i)
+        }
+    }
+    if nmatches.len() == 1 {
+        res.found = true
+        res.indices = nmatches
+        return res
+    }
+    if nmatches.len() > 1 {
+        res.ambiguous = true
+        res.indices = nmatches
+        return res
+    }
+    // File fallback even if not preferred (path operands can resolve later).
+    if file_matches.len() == 1 {
+        res.found = true
+        res.indices = file_matches
+        return res
+    }
+    if file_matches.len() > 1 {
+        res.ambiguous = true
+        res.indices = file_matches
+        return res
+    }
+    res.suggestions = gc_suggest(g.clone(), operand.clone())
+    res
+}
+
+fn gc_operand_or_error(g: Graph, operand: str, prefer_file: bool, all_matches: bool) -> Vec<u64> fails { Error } {
+    let r = gc_resolve_operand(g.clone(), operand.clone(), prefer_file)
+    if r.found {
+        return r.indices
+    }
+    if r.ambiguous {
+        if all_matches {
+            return r.indices
+        }
+        let cands = gc_node_ids_for_error(g.clone(), r.indices.clone())
+        fail err_candidates("SYMBOL_AMBIGUOUS", "Ambiguous symbol: ${operand}", "pass an exact node_id or --all-matches", cands)
+    }
+    Vec.new<u64>()
+}
+
+// ---------- Rendering helpers ----------
+
+fn gc_opt_str(val: str) -> str {
+    json_str(val.clone())
+}
+
+fn gc_json_languages(langs: Vec<LangCount>) -> str {
+    let out = "{"
+    for i in 0..langs.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_str(langs[i].slug.clone()))
+        out.push(":${langs[i].files}")
+    }
+    out.push("}")
+    out
+}
+
+fn gc_tsv_languages(langs: Vec<LangCount>) -> str {
+    let out = ""
+    for i in 0..langs.len() {
+        if i > 0 { out.push(",") }
+        out.push("${langs[i].slug}:${langs[i].files}")
+    }
+    out
+}
+
+fn gc_opt_dash(val: str) -> str {
+    if val.is_empty() { "-".clone() } else { ctl_escape(val) }
+}
+
+fn gc_status_json(r: StatusRow) -> str {
+    let out = "{\"v\":1,\"type\":\"graph_status\",\"nodes\":${r.nodes},\"edges\":${r.edges},\"languages\":"
+    out.push(gc_json_languages(r.languages.clone()))
+    out.push(",\"stale\":${r.stale},\"schema_version\":${r.schema_version},\"generation\":${r.generation},\"db_build_id\":")
+    out.push(json_str(r.db_build_id.clone()))
+    out.push("}")
+    out
+}
+
+fn gc_status_tsv(r: StatusRow) -> str {
+    let out = "${r.nodes}\t${r.edges}\t"
+    out.push(gc_tsv_languages(r.languages.clone()))
+    out.push("\t${r.stale}\t${r.schema_version}\t${r.generation}\t")
+    out.push(ctl_escape(r.db_build_id.clone()))
+    out
+}
+
+fn gc_status_text(r: StatusRow) -> str {
+    let out = "nodes=${r.nodes} edges=${r.edges} languages=("
+    out.push(gc_tsv_languages(r.languages.clone()))
+    out.push(") stale=${r.stale} schema_version=${r.schema_version} generation=${r.generation} db_build_id=")
+    out.push(ctl_escape(r.db_build_id.clone()))
+    out
+}
+
+fn gc_index_json(r: IndexRow) -> str {
+    "{\"v\":1,\"type\":\"graph_index\",\"op\":${json_str(r.op.clone())},\"mode\":${json_str(r.mode.clone())},\"files_indexed\":${r.files_indexed},\"edges\":${r.edges},\"unresolved\":${r.unresolved},\"generation\":${r.generation}}"
+}
+
+fn gc_index_tsv(r: IndexRow) -> str {
+    "${ctl_escape(r.op.clone())}\t${ctl_escape(r.mode.clone())}\t${r.files_indexed}\t${r.edges}\t${r.unresolved}\t${r.generation}"
+}
+
+fn gc_index_text(r: IndexRow) -> str {
+    "op=${ctl_escape(r.op.clone())} mode=${ctl_escape(r.mode.clone())} files_indexed=${r.files_indexed} edges=${r.edges} unresolved=${r.unresolved} generation=${r.generation}"
+}
+
+fn gc_symbol_json(r: SymbolRow) -> str {
+    let out = "{\"v\":1,\"type\":\"graph_symbol\",\"node_id\":"
+    out.push(json_str(r.node_id.clone()))
+    out.push(",\"path\":")
+    out.push(json_str(r.path.clone()))
+    out.push(",\"line\":${r.line},\"col\":${r.col},\"scope\":")
+    out.push(json_opt_str(if r.scope.is_empty() { .None } else { .Some(r.scope.clone()) }))
+    out.push(",\"signature\":")
+    out.push(json_opt_str(if r.signature.is_empty() { .None } else { .Some(r.signature.clone()) }))
+    out.push(",\"exported\":")
+    out.push(json_bool(r.exported))
+    out.push(",\"callers\":${r.callers},\"callees\":${r.callees},\"untrusted_repo_content\":true,\"metadata\":")
+    out.push(metadata_json(r.metadata))
+    out.push("}")
+    out
+}
+
+fn gc_symbol_tsv(r: SymbolRow) -> str {
+    let out = ctl_escape(r.node_id.clone())
+    out.push("\t")
+    out.push(ctl_escape(r.path.clone()))
+    out.push("\t${r.line}\t${r.col}\t${gc_opt_dash(r.scope.clone())}\t${gc_opt_dash(r.signature.clone())}\t")
+    out.push(json_bool(r.exported))
+    out.push("\t${r.callers}\t${r.callees}")
+    out
+}
+
+fn gc_symbol_text(r: SymbolRow) -> str {
+    let out = ctl_escape(r.node_id.clone())
+    out.push(" ")
+    out.push(ctl_escape(r.path.clone()))
+    out.push(":${r.line}:${r.col} exported=")
+    out.push(json_bool(r.exported))
+    out.push(" callers=${r.callers} callees=${r.callees}")
+    if !r.signature.is_empty() {
+        out.push(" signature=")
+        out.push(ctl_escape(r.signature.clone()))
+    }
+    out
+}
+
+fn gc_score_text(micro: i64) -> str {
+    let v = micro.to_f64() / 1000000.0
+    f64_6(v)
+}
+
+fn gc_row_json(r: GraphRow) -> str {
+    let out = "{\"v\":1,\"type\":\"graph\",\"op\":"
+    out.push(json_str(r.op.clone()))
+    out.push(",\"target\":")
+    out.push(json_str(r.target.clone()))
+    out.push(",\"node\":")
+    out.push(json_str(r.node.clone()))
+    out.push(",\"path\":")
+    out.push(json_str(r.path.clone()))
+    out.push(",\"line\":${r.line},\"col\":${r.col},\"depth\":${r.depth},\"edge_type\":")
+    out.push(json_opt_str(if r.edge_type.is_empty() { .None } else { .Some(r.edge_type.clone()) }))
+    out.push(",\"provenance\":")
+    out.push(json_opt_str(if r.provenance.is_empty() { .None } else { .Some(r.provenance.clone()) }))
+    out.push(",\"confidence\":")
+    if r.confidence is .Some(c) {
+        out.push(f64_json(c))
+    } else {
+        out.push("null")
+    }
+    out.push(",\"score\":")
+    if r.score is .Some(m) {
+        out.push(f64_json(m.to_f64() / 1000000.0))
+    } else {
+        out.push("null")
+    }
+    out.push(",\"seed_provenance\":")
+    if r.seed_prov is .Some(sp) {
+        out.push(sp)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"untrusted_repo_content\":true,\"metadata\":")
+    out.push(metadata_json(r.metadata))
+    out.push("}")
+    out
+}
+
+fn gc_row_tsv(r: GraphRow) -> str {
+    let out = ctl_escape(r.op.clone())
+    out.push("\t")
+    out.push(ctl_escape(r.target.clone()))
+    out.push("\t")
+    out.push(ctl_escape(r.node.clone()))
+    out.push("\t")
+    out.push(ctl_escape(r.path.clone()))
+    out.push("\t")
+    if r.line > 0 { out.push("${r.line}") } else { out.push("-") }
+    out.push("\t")
+    if r.col > 0 { out.push("${r.col}") } else { out.push("-") }
+    out.push("\t${r.depth}\t")
+    out.push(gc_opt_dash(if r.edge_type.is_empty() { "-".clone() } else { r.edge_type.clone() }))
+    out.push("\t")
+    out.push(gc_opt_dash(if r.provenance.is_empty() { "-".clone() } else { r.provenance.clone() }))
+    out.push("\t")
+    if r.confidence is .Some(c) { out.push(f64_6(c)) } else { out.push("-") }
+    out.push("\t")
+    if r.score is .Some(m) { out.push(gc_score_text(m)) } else { out.push("-") }
+    out.push("\t")
+    if r.seed_prov is .Some(sp) { out.push(ctl_escape(sp)) } else { out.push("-") }
+    out.push("\ttrue\t")
+    out.push(metadata_tsv(r.metadata))
+    out
+}
+
+fn gc_row_text(r: GraphRow, style: str) -> str {
+    let loc = "${ctl_escape(r.path.clone())}:${r.line}"
+    let label = if r.op == "callers" { "CALLER" } else if r.op == "callees" { "CALLEE" } else if r.op == "impact" { "IMPACT" } else if r.op == "imports" { "IMPORTS" } else if r.op == "importers" { "IMPORTER" } else if r.op == "hierarchy" { "TYPE" } else if r.op == "path" { "PATH" } else { "SYMBOL" }
+    let arrow = if r.op == "callers" { " <- " } else if r.op == "callees" { " -> " } else if r.op == "impact" { " !-> " } else if r.op == "imports" { " imports " } else if r.op == "importers" { " imported-by " } else if r.op == "hierarchy" { " extends " } else { " -> " }
+    let out = ""
+    if style == "grammar" {
+        out.push("@")
+        out.push(loc)
+        out.push(" ")
+        out.push(arrow)
+        out.push(" ")
+    } else if style == "terminal" {
+        out.push("[${label}] ")
+        out.push(loc)
+        out.push(arrow)
+    } else {
+        out.push(loc)
+        out.push(arrow)
+    }
+    out.push(ctl_escape(r.node.clone()))
+    if r.op == "impact" {
+        out.push(" depth=${r.depth}")
+    }
+    out
+}
+
+// ---------- Cliff helpers ----------
+
+fn gc_cliff_rank(reason: str) -> u64 {
+    if reason == "unsupported_construct" { 0 }
+    else if reason == "dyn_dispatch" { 1 }
+    else if reason == "unresolved" { 2 }
+    else if reason == "pending" { 3 }
+    else { 4 }
+}
+
+fn gc_cliff_site_key(s: CliffSite) -> str {
+    "${s.rel_path}|${s.line}|${s.col}|${s.src_node_id}|${s.dst_node_id}"
+}
+
+fn gc_cliff_add(mut acc: CliffAccum, s: CliffSite) {
+    let key = gc_cliff_site_key(s.clone())
+    for i in 0..acc.sites.len() {
+        if gc_cliff_site_key(acc.sites[i].clone()) == key {
+            if gc_cliff_rank(s.reason.clone()) < gc_cliff_rank(acc.sites[i].reason.clone()) {
+                acc.sites[i].reason = s.reason.clone()
+                acc.sites[i].edge_type = s.edge_type.clone()
+                acc.sites[i].edge_anchored = s.edge_anchored
+            }
+            return
+        }
+    }
+    acc.sites.push(s.clone())
+}
+
+fn gc_cliff_exemplar(s: CliffSite) -> str {
+    let out = ctl_escape(s.rel_path.clone())
+    if s.line > 0 {
+        out.push(":${s.line}")
+        if s.col > 0 {
+            out.push(":${s.col}")
+        }
+    }
+    if s.edge_anchored {
+        out.push("|")
+        out.push(ctl_escape(s.src_node_id.clone()))
+        out.push(">")
+        out.push(ctl_escape(s.dst_node_id.clone()))
+    }
+    out
+}
+
+fn gc_cliff_site_less(a: CliffSite, b: CliffSite) -> bool {
+    let c = std.text.cmp(a.rel_path, b.rel_path)
+    if c != .Equal { return c == .Less }
+    if a.line != b.line { return a.line < b.line }
+    if a.col != b.col { return a.col < b.col }
+    let c2 = std.text.cmp(a.edge_type, b.edge_type)
+    if c2 != .Equal { return c2 == .Less }
+    let c3 = std.text.cmp(a.src_node_id, b.src_node_id)
+    if c3 != .Equal { return c3 == .Less }
+    std.text.cmp(a.dst_node_id, b.dst_node_id) == .Less
+}
+
+fn gc_unparsed_langs(g: Graph, wid: str) -> Vec<LangCount> {
+    let out = Vec.new<LangCount>()
+    for fi in 0..g.files.len() {
+        let f = g.files[fi]
+        if f.worktree_id != wid || f.lang != "other" { continue }
+        let found: i64 = -1
+        for i in 0..out.len() {
+            if out[i].slug == f.lang_slug { found = i.to_i64() }
+        }
+        if found >= 0 {
+            out[found.to_u64()].files = out[found.to_u64()].files + 1
+        } else {
+            out.push(LangCount { slug: f.lang_slug.clone(), files: 1 })
+        }
+    }
+    let swapped = true
+    while swapped {
+        swapped = false
+        let i: u64 = 0
+        while i + 1 < out.len() {
+            if std.text.cmp(out[i].slug, out[i + 1].slug) == .Greater {
+                let tmp = out[i].clone()
+                out[i] = out[i + 1].clone()
+                out[i + 1] = tmp
+                swapped = true
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
+fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
+    let unparsed = gc_unparsed_langs(g.clone(), wid)
+    let has_sites = acc.sites.len() > 0
+    if !has_sites && !capped && stale_files == 0 && unparsed.len() == 0 {
+        return .None
+    }
+    let out = "{\"verified_edges\":${acc.verified_edges},\"frontier_total\":${acc.sites.len()},\"capped\":"
+    out.push(json_bool(capped))
+    out.push(",\"counts\":[")
+    let reasons = ["dyn_dispatch", "low_confidence", "pending", "unresolved", "unsupported_construct"]
+    let first_reason = true
+    for ri in 0..reasons.len() {
+        let reason = reasons[ri]
+        let members = Vec.new<CliffSite>()
+        for si in 0..acc.sites.len() {
+            if acc.sites[si].reason == reason {
+                members.push(acc.sites[si].clone())
+            }
+        }
+        if members.len() == 0 { continue }
+        // deterministic selection sort
+        let swapped = true
+        while swapped {
+            swapped = false
+            let i: u64 = 0
+            while i + 1 < members.len() {
+                if gc_cliff_site_less(members[i + 1].clone(), members[i].clone()) {
+                    let tmp = members[i].clone()
+                    members[i] = members[i + 1].clone()
+                    members[i + 1] = tmp
+                    swapped = true
+                }
+                i = i + 1
+            }
+        }
+        if !first_reason { out.push(",") }
+        first_reason = false
+        out.push("{\"reason\":")
+        out.push(json_str(reason.clone()))
+        out.push(",\"scope\":\"frontier\",\"count\":${members.len()},\"omitted\":${members.len() - if members.len() > 3 { 3 } else { members.len() }},\"exemplars\":[")
+        let take = if members.len() > 3 { 3 } else { members.len() }
+        for ei in 0..take {
+            if ei > 0 { out.push(",") }
+            out.push(json_str(gc_cliff_exemplar(members[ei].clone())))
+        }
+        out.push("]}")
+    }
+    out.push("],\"unparsed_files_by_lang\":[")
+    for i in 0..unparsed.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"lang_slug\":")
+        out.push(json_str(unparsed[i].slug.clone()))
+        out.push(",\"files\":${unparsed[i].files}}")
+    }
+    out.push("],\"stale_files\":${stale_files}}")
+    .Some(out)
+}
+
+fn gc_cliff_text(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
+    let unparsed = gc_unparsed_langs(g.clone(), wid)
+    if acc.sites.len() == 0 && !capped && stale_files == 0 && unparsed.len() == 0 {
+        return .None
+    }
+    let out = "# cliffs: verified_edges=${acc.verified_edges} frontier_total=${acc.sites.len()}"
+    let reasons = ["dyn_dispatch", "low_confidence", "pending", "unresolved", "unsupported_construct"]
+    let any = false
+    let parts = ""
+    for ri in 0..reasons.len() {
+        let reason = reasons[ri]
+        let count: u64 = 0
+        for si in 0..acc.sites.len() {
+            if acc.sites[si].reason == reason { count = count + 1 }
+        }
+        if count > 0 {
+            if any { parts.push(", ") }
+            any = true
+            let omitted = count - if count > 3 { 3 } else { count }
+            parts.push("${reason}:${count} (+${omitted} omitted)")
+        }
+    }
+    if any {
+        out.push(" (")
+        out.push(parts)
+        out.push(")")
+    }
+    out.push(" unparsed_files_by_lang=[")
+    for i in 0..unparsed.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${unparsed[i].slug}:${unparsed[i].files}")
+    }
+    out.push("] stale_files=${stale_files} capped=")
+    out.push(json_bool(capped))
+    .Some(out)
+}
+
+// ---------- Edge traversal ----------
+
+@derive(Copy)
+pub struct EdgeHit {
+    pub edge_idx: u64 = 0
+    pub other_idx: u64 = 0
+}
+
+fn gc_hit_less(g: Graph, a: EdgeHit, b: EdgeHit) -> bool {
+    let na = g.nodes[a.other_idx]
+    let nb = g.nodes[b.other_idx]
+    let c = std.text.cmp(na.node_id, nb.node_id)
+    if c != .Equal { return c == .Less }
+    let ea = g.edges[a.edge_idx]
+    let eb = g.edges[b.edge_idx]
+    let c2 = std.text.cmp(ea.edge_type, eb.edge_type)
+    if c2 != .Equal { return c2 == .Less }
+    if ea.call_line != eb.call_line { return ea.call_line < eb.call_line }
+    if ea.call_col != eb.call_col { return ea.call_col < eb.call_col }
+    let c3 = std.text.cmp(ea.provenance, eb.provenance)
+    if c3 != .Equal { return c3 == .Less }
+    ea.confidence < eb.confidence
+}
+
+fn gc_edge_type_allowed(op: str, et: str) -> bool {
+    if op == "callers" {
+        et == "CALLS" || et == "REFERENCES"
+    } else if op == "callees" {
+        et == "CALLS"
+    } else if op == "impact" {
+        et == "CALLS" || et == "REFERENCES" || et == "IMPORTS"
+    } else if op == "imports" || op == "importers" {
+        et == "IMPORTS"
+    } else if op == "hierarchy" {
+        et == "INHERITS" || et == "IMPLEMENTS"
+    } else if op == "path" {
+        et == "CALLS" || et == "REFERENCES" || et == "IMPORTS"
+    } else {
+        false
+    }
+}
+
+fn gc_edge_hits(g: Graph, wid: str, cur_idx: u64, op: str, o: Options) -> Vec<EdgeHit> {
+    let hits = Vec.new<EdgeHit>()
+    let cur = g.nodes[cur_idx]
+    let threshold = graph_confidence_for_min(o.min_confidence.clone())
+    let want_reverse = op == "callers" || op == "impact" || op == "importers" || (op == "hierarchy" && o.direction == "down")
+    let want_forward = op == "callees" || op == "imports" || op == "path" || (op == "hierarchy" && (o.direction == "up" || o.direction == "both"))
+    let also_reverse = op == "impact" || (op == "hierarchy" && o.direction == "both")
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        if !gc_edge_type_allowed(op.clone(), e.edge_type.clone()) { continue }
+        // Determine whether this edge is incident in the allowed direction(s).
+        let other_db: i64 = -1
+        if (want_forward || (op == "hierarchy" && o.direction == "both")) && e.src_id == cur.id {
+            if op != "callers" && op != "importers" && !(op == "impact") && !(op == "hierarchy" && o.direction == "down") {
+                other_db = e.dst_id
+            } else if op == "impact" || op == "hierarchy" || op == "callers" {
+                // impact reverse adjacency should not also traverse forward
+                if op == "hierarchy" && (o.direction == "up" || o.direction == "both") { other_db = e.dst_id }
+            }
+        }
+        if other_db < 0 && (want_reverse || also_reverse) && e.dst_id == cur.id {
+            if op == "callers" || op == "importers" || op == "impact" || (op == "hierarchy" && (o.direction == "down" || o.direction == "both")) {
+                other_db = e.src_id
+            }
+        }
+        if other_db < 0 { continue }
+        let other_idx = gc_node_by_id(g.clone(), other_db)
+        if other_idx < 0 { continue }
+        // include-tests applies only to incoming-edge queries callers/impact.
+        if (op == "callers" || op == "impact") && !o.include_tests {
+            let src_idx = gc_node_by_id(g.clone(), e.src_id)
+            if src_idx >= 0 {
+                let src_file = gc_node_file(g.clone(), g.nodes[src_idx.to_u64()])
+                if src_file.is_test { continue }
+            }
+        }
+        // Confidence gate is evaluated by caller so low-confidence edges can be cliff sites.
+        let _ = threshold
+        let _ = wid
+        hits.push(EdgeHit { edge_idx: ei, other_idx: other_idx.to_u64() })
+    }
+    // sort deterministically
+    let swapped = true
+    while swapped {
+        swapped = false
+        let i: u64 = 0
+        while i + 1 < hits.len() {
+            if gc_hit_less(g.clone(), hits[i + 1], hits[i]) {
+                let tmp = hits[i]
+                hits[i] = hits[i + 1]
+                hits[i + 1] = tmp
+                swapped = true
+            }
+            i = i + 1
+        }
+    }
+    hits
+}
+
+fn gc_ref_contains_node_id(ref: GraphRef, node_id: str) -> bool {
+    let needle = "\"${node_id}\""
+    ref.candidate_node_ids.contains(needle)
+}
+
+fn gc_collect_ref_cliffs(mut acc: CliffAccum, g: Graph, wid: str, cur_idx: u64, op: str, depth_max: u64, cur_depth: u64) {
+    if cur_depth >= depth_max { return }
+    let cur = g.nodes[cur_idx]
+    let reverse = op == "callers" || op == "impact" || op == "importers" || (op == "hierarchy" && op != "hierarchy")
+    let statuses = ["unresolved", "pending"]
+    for si in 0..statuses.len() {
+        let st = statuses[si]
+        for ri in 0..g.refs.len() {
+            let r = g.refs[ri]
+            if r.worktree_id != wid || r.status != st { continue }
+            let matched = false
+            if op == "callers" || op == "impact" {
+                if r.dst_node_id == cur.node_id || gc_ref_contains_node_id(r.clone(), cur.node_id.clone()) {
+                    matched = true
+                } else if r.callee_text == cur.name || r.callee_text == cur.qname {
+                    if r.receiver_text.is_empty() {
+                        matched = true
+                    } else if cur.qname.ends_with(".${r.receiver_text}.${r.callee_text}") || cur.qname == "${r.receiver_text}.${r.callee_text}" {
+                        matched = true
+                    } else if r.receiver_text == "self" || r.receiver_text == "this" {
+                        matched = true
+                    }
+                }
+            } else {
+                if r.src_node_id == cur.node_id { matched = true }
+            }
+            if !matched { continue }
+            let rel = "".clone()
+            let src_fi = r.src_file_id
+            for fi in 0..g.files.len() {
+                if g.files[fi].id == src_fi { rel = g.files[fi].rel_path.clone() }
+            }
+            gc_cliff_add(mut acc, CliffSite {
+                reason: st.clone(),
+                rel_path: rel,
+                line: r.call_line,
+                col: r.call_col,
+                src_node_id: r.src_node_id.clone(),
+                dst_node_id: r.dst_node_id.clone(),
+                edge_type: r.kind.clone(),
+                edge_anchored: true,
+            })
+        }
+    }
+    let _ = reverse
+    // Extraction-miss and dynamic-dispatch anchors on this frontier node.
+    for ai in 0..g.anchors.len() {
+        let a = g.anchors[ai]
+        if a.worktree_id != wid { continue }
+        if a.node_id == cur.node_id || a.src_node_id == cur.node_id {
+            gc_cliff_add(mut acc, CliffSite {
+                reason: a.reason.clone(),
+                rel_path: a.rel_path.clone(),
+                line: a.line,
+                col: a.col,
+                src_node_id: a.src_node_id.clone(),
+                dst_node_id: a.dst_node_id.clone(),
+                edge_type: "".clone(),
+                edge_anchored: !a.src_node_id.is_empty() && !a.dst_node_id.is_empty(),
+            })
+        }
+    }
+}
+
+pub struct TravResult {
+    pub rows: Vec<GraphRow> = Vec.new<GraphRow>(),
+    pub total: Option<u64> = .Some(0),
+    pub completed: bool = true,
+    pub acc: CliffAccum = CliffAccum {},
+    pub capped: bool = false,
+    pub timed_out: bool = false,
+    pub universe: Vec<u64> = Vec.new<u64>(),
+    pub warnings: Vec<str> = Vec.new<str>(),
+}
+
+fn gc_visited_depth(vis: Vec<u64>, deps: Vec<u64>, idx: u64) -> i64 {
+    for i in 0..vis.len() {
+        if vis[i] == idx { return deps[i].to_i64() }
+    }
+    -1
+}
+
+fn gc_make_edge_row(g: Graph, op: str, target: str, other_idx: u64, edge_idx: u64, depth: u64, reverse: bool) -> GraphRow {
+    let n = g.nodes[other_idx]
+    let f = gc_node_file(g.clone(), n)
+    let e = g.edges[edge_idx]
+    let row = GraphRow {
+        op: op.clone(),
+        target: target.clone(),
+        node: n.node_id.clone(),
+        path: f.rel_path.clone(),
+        line: e.call_line,
+        col: e.call_col,
+        depth: depth,
+        edge_type: e.edge_type.clone(),
+        provenance: e.provenance.clone(),
+        confidence: .Some(e.confidence),
+        score: .None,
+        seed_prov: .None,
+        metadata: .None,
+    }
+    let _ = reverse
+    row
+}
+
+fn gc_traverse_single(g: Graph, o: Options, op: str, origin_idx: u64, deadline_ns: u64) -> TravResult {
+    let res = TravResult {}
+    let wid = g.worktree_id.clone()
+    let target_node_id = g.nodes[origin_idx].node_id.clone()
+    let depth_max = o.depth.max
+    let max_nodes = o.max_nodes
+    let threshold = graph_confidence_for_min(o.min_confidence.clone())
+    let vis = Vec.new<u64>()
+    let deps = Vec.new<u64>()
+    vis.push(origin_idx)
+    deps.push(0)
+    res.universe.push(origin_idx)
+    let frontier = Vec.new<u64>()
+    frontier.push(origin_idx)
+    let depth: u64 = 0
+    let unit_edges = op == "callers" || op == "callees"
+    while depth < depth_max && frontier.len() > 0 {
+        if res.timed_out { break }
+        // sort frontier by node_id ASC
+        let swapped = true
+        while swapped {
+            swapped = false
+            let i: u64 = 0
+            while i + 1 < frontier.len() {
+                if std.text.cmp(g.nodes[frontier[i]].node_id, g.nodes[frontier[i + 1]].node_id) == .Greater {
+                    let tmp = frontier[i]
+                    frontier[i] = frontier[i + 1]
+                    frontier[i + 1] = tmp
+                    swapped = true
+                }
+                i = i + 1
+            }
+        }
+        let next_frontier = Vec.new<u64>()
+        for fi in 0..frontier.len() {
+            if std.perf.now_ns() >= deadline_ns {
+                res.timed_out = true
+                res.acc.capped = true
+                break
+            }
+            let cur_idx = frontier[fi]
+            // Frontier cliff collection (refs + anchors); low_confidence handled with edges below.
+            gc_collect_ref_cliffs(mut res.acc, g.clone(), wid.clone(), cur_idx, op.clone(), depth_max, depth)
+            let hits = gc_edge_hits(g.clone(), wid.clone(), cur_idx, op.clone(), o.clone())
+            for hi in 0..hits.len() {
+                if std.perf.now_ns() >= deadline_ns {
+                    res.timed_out = true
+                    res.acc.capped = true
+                    break
+                }
+                let hit = hits[hi]
+                let e = g.edges[hit.edge_idx]
+                if e.confidence < threshold {
+                    // low_confidence frontier site
+                    let sq = gc_node_by_id(g.clone(), e.src_id)
+                    let dq = gc_node_by_id(g.clone(), e.dst_id)
+                    let rel = "".clone()
+                    if sq >= 0 {
+                        let sf = gc_node_file(g.clone(), g.nodes[sq.to_u64()])
+                        rel = sf.rel_path.clone()
+                    }
+                    let src_nid = if sq >= 0 { g.nodes[sq.to_u64()].node_id.clone() } else { "".clone() }
+                    let dst_nid = if dq >= 0 { g.nodes[dq.to_u64()].node_id.clone() } else { "".clone() }
+                    gc_cliff_add(mut res.acc, CliffSite {
+                        reason: "low_confidence".clone(),
+                        rel_path: rel,
+                        line: e.call_line,
+                        col: e.call_col,
+                        src_node_id: src_nid,
+                        dst_node_id: dst_nid,
+                        edge_type: e.edge_type.clone(),
+                        edge_anchored: true,
+                    })
+                    continue
+                }
+                res.acc.verified_edges = res.acc.verified_edges + 1
+                let other = hit.other_idx
+                let prev_depth = gc_visited_depth(vis.clone(), deps.clone(), other)
+                if unit_edges {
+                    let emit = if prev_depth < 0 {
+                        if vis.len() >= max_nodes {
+                            res.capped = true
+                            res.acc.capped = true
+                            false
+                        } else {
+                            vis.push(other)
+                            deps.push(depth + 1)
+                            res.universe.push(other)
+                            next_frontier.push(other)
+                            true
+                        }
+                    } else if prev_depth == (depth + 1).to_i64() {
+                        true
+                    } else {
+                        false
+                    }
+                    if emit {
+                        res.rows.push(gc_make_edge_row(g.clone(), op.clone(), target_node_id.clone(), other, hit.edge_idx, depth + 1, false))
+                    }
+                } else {
+                    if prev_depth < 0 {
+                        if vis.len() >= max_nodes {
+                            res.capped = true
+                            res.acc.capped = true
+                        } else {
+                            vis.push(other)
+                            deps.push(depth + 1)
+                            res.universe.push(other)
+                            next_frontier.push(other)
+                            res.rows.push(gc_make_edge_row(g.clone(), op.clone(), target_node_id.clone(), other, hit.edge_idx, depth + 1, false))
+                        }
+                    }
+                }
+            }
+            if res.timed_out { break }
+        }
+        if res.timed_out { break }
+        frontier = next_frontier
+        depth = depth + 1
+    }
+    res.capped = res.capped || res.acc.capped
+    if res.capped || res.timed_out || res.acc.sites.len() > 0 {
+        res.completed = false
+        res.total = .None
+    } else {
+        res.completed = true
+        res.total = .Some(res.rows.len())
+    }
+    res
+}
+
+fn gc_path_single(g: Graph, o: Options, from_idx: u64, to_idx: u64, deadline_ns: u64) -> TravResult {
+    let res = TravResult {}
+    let wid = g.worktree_id.clone()
+    let target_id = g.nodes[from_idx].node_id.clone()
+    let threshold = graph_confidence_for_min(o.min_confidence.clone())
+    let depth_max = o.depth.max
+    if from_idx == to_idx {
+        let n = g.nodes[from_idx]
+        let f = gc_node_file(g.clone(), n)
+        res.rows.push(GraphRow { op: "path".clone(), target: target_id, node: n.node_id.clone(), path: f.rel_path.clone(), line: n.start_line, col: n.start_col, depth: 0, edge_type: "".clone(), provenance: "".clone(), confidence: .None, score: .None, seed_prov: .None, metadata: .None })
+        res.total = .Some(1)
+        res.completed = true
+        res.universe.push(from_idx)
+        return res
+    }
+    let parents = Vec.new<i64>()
+    let parent_edges = Vec.new<i64>()
+    for i in 0..g.nodes.len() {
+        parents.push(-1)
+        parent_edges.push(-1)
+    }
+    let depths = Vec.new<u64>()
+    for i in 0..g.nodes.len() { depths.push(0) }
+    let frontier = Vec.new<u64>()
+    frontier.push(from_idx)
+    parents[from_idx] = from_idx.to_i64()
+    res.universe.push(from_idx)
+    let depth: u64 = 0
+    let found = false
+    let max_nodes = o.max_nodes
+    while depth < depth_max && frontier.len() > 0 && !found && !res.timed_out {
+        // sort frontier by node_id
+        let swapped = true
+        while swapped {
+            swapped = false
+            let i: u64 = 0
+            while i + 1 < frontier.len() {
+                if std.text.cmp(g.nodes[frontier[i]].node_id, g.nodes[frontier[i + 1]].node_id) == .Greater {
+                    let tmp = frontier[i]
+                    frontier[i] = frontier[i + 1]
+                    frontier[i + 1] = tmp
+                    swapped = true
+                }
+                i = i + 1
+            }
+        }
+        let next = Vec.new<u64>()
+        for fi in 0..frontier.len() {
+            if std.perf.now_ns() >= deadline_ns {
+                res.timed_out = true
+                res.acc.capped = true
+                break
+            }
+            let cur_idx = frontier[fi]
+            gc_collect_ref_cliffs(mut res.acc, g.clone(), wid.clone(), cur_idx, "path".clone(), depth_max, depth)
+            let hits = gc_edge_hits(g.clone(), wid.clone(), cur_idx, "path".clone(), o.clone())
+            for hi in 0..hits.len() {
+                if std.perf.now_ns() >= deadline_ns {
+                    res.timed_out = true
+                    res.acc.capped = true
+                    break
+                }
+                let hit = hits[hi]
+                let e = g.edges[hit.edge_idx]
+                if e.confidence < threshold {
+                    let sq = gc_node_by_id(g.clone(), e.src_id)
+                    let dq = gc_node_by_id(g.clone(), e.dst_id)
+                    let rel = "".clone()
+                    if sq >= 0 { rel = gc_node_file(g.clone(), g.nodes[sq.to_u64()]).rel_path.clone() }
+                    gc_cliff_add(mut res.acc, CliffSite {
+                        reason: "low_confidence".clone(),
+                        rel_path: rel,
+                        line: e.call_line,
+                        col: e.call_col,
+                        src_node_id: if sq >= 0 { g.nodes[sq.to_u64()].node_id.clone() } else { "".clone() },
+                        dst_node_id: if dq >= 0 { g.nodes[dq.to_u64()].node_id.clone() } else { "".clone() },
+                        edge_type: e.edge_type.clone(),
+                        edge_anchored: true,
+                    })
+                    continue
+                }
+                res.acc.verified_edges = res.acc.verified_edges + 1
+                let other = hit.other_idx
+                if parents[other] < 0 {
+                    if res.universe.len() >= max_nodes {
+                        res.capped = true
+                        res.acc.capped = true
+                        continue
+                    }
+                    parents[other] = cur_idx.to_i64()
+                    parent_edges[other] = hit.edge_idx.to_i64()
+                    depths[other] = depth + 1
+                    res.universe.push(other)
+                    next.push(other)
+                    if other == to_idx {
+                        found = true
+                        break
+                    }
+                }
+            }
+            if found || res.timed_out { break }
+        }
+        if found || res.timed_out { break }
+        frontier = next
+        depth = depth + 1
+    }
+    res.capped = res.capped || res.acc.capped
+    if found {
+        // reconstruct
+        let path = Vec.new<u64>()
+        let cur: i64 = to_idx.to_i64()
+        while cur >= 0 {
+            let cu = cur.to_u64()
+            path.push(cu)
+            if cu == from_idx { break }
+            cur = parents[cu]
+        }
+        path.reverse()
+        for i in 0..path.len() {
+            let ni = path[i]
+            let n = g.nodes[ni]
+            let f = gc_node_file(g.clone(), n)
+            let is_end = i == 0 || i == path.len() - 1
+            if is_end {
+                res.rows.push(GraphRow { op: "path".clone(), target: target_id.clone(), node: n.node_id.clone(), path: f.rel_path.clone(), line: n.start_line, col: n.start_col, depth: i, edge_type: "".clone(), provenance: "".clone(), confidence: .None, score: .None, seed_prov: .None, metadata: .None })
+            } else {
+                let ei = parent_edges[ni].to_u64()
+                let e = g.edges[ei]
+                res.rows.push(GraphRow { op: "path".clone(), target: target_id.clone(), node: n.node_id.clone(), path: f.rel_path.clone(), line: e.call_line, col: e.call_col, depth: i, edge_type: e.edge_type.clone(), provenance: e.provenance.clone(), confidence: .Some(e.confidence), score: .None, seed_prov: .None, metadata: .None })
+            }
+        }
+        res.completed = true
+        res.total = .Some(res.rows.len())
+    } else {
+        if res.capped || res.timed_out || res.acc.sites.len() > 0 {
+            res.completed = false
+            res.total = .None
+        } else {
+            res.completed = true
+            res.total = .Some(0)
+        }
+    }
+    res
+}
+
+// ---------- Seeded PPR sidecar & ranking ----------
+
+pub struct PprApply {
+    pub rows: Vec<GraphRow> = Vec.new<GraphRow>(),
+    pub warnings: Vec<str> = Vec.new<str>(),
+    pub no_traversal: bool = false,
+    pub empty_intersection: bool = false,
+    pub residual: f64 = 0.0,
+    pub sidecar_status: str = "ok"
+}
+
+pub struct SeedResolution {
+    pub resolved: Vec<str> = Vec.new<str>(),
+    pub warnings: Vec<str> = Vec.new<str>()
+}
+
+fn gc_sidecar_header(g: Graph, wid: str) -> str {
+    "format_version=1 build_lock_hash= schema_version=${g.schema_version} db_build_id=${g.db_build_id} worktree_id=${wid} generation=${g.generation}"
+}
+
+fn gc_sidecar_build_text(g: Graph, wid: str) -> str {
+    let out = gc_sidecar_header(g.clone(), wid.clone())
+    out.push("\n")
+    // node table sorted by node_id
+    let nodes = Vec.new<u64>()
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.kind == "file" {
+            let f = gc_node_file(g.clone(), n)
+            if f.worktree_id == wid { nodes.push(i) }
+        } else {
+            let fi = gc_node_by_id(g.clone(), n.file_id)
+            let _ = fi
+            // determine worktree via node file
+            let f = gc_node_file(g.clone(), n)
+            if f.worktree_id == wid { nodes.push(i) }
+        }
+    }
+    let swapped = true
+    while swapped {
+        swapped = false
+        let i: u64 = 0
+        while i + 1 < nodes.len() {
+            if std.text.cmp(g.nodes[nodes[i]].node_id, g.nodes[nodes[i + 1]].node_id) == .Greater {
+                let tmp = nodes[i]
+                nodes[i] = nodes[i + 1]
+                nodes[i + 1] = tmp
+                swapped = true
+            }
+            i = i + 1
+        }
+    }
+    for i in 0..nodes.len() {
+        let n = g.nodes[nodes[i]]
+        out.push("NODE\t${n.id}\t${ctl_escape(n.node_id.clone())}\n")
+    }
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        let si = gc_node_by_id(g.clone(), e.src_id)
+        let di = gc_node_by_id(g.clone(), e.dst_id)
+        if si < 0 || di < 0 { continue }
+        let sf = gc_node_file(g.clone(), g.nodes[si.to_u64()])
+        if sf.worktree_id != wid { continue }
+        let sn = g.nodes[si.to_u64()]
+        let dn = g.nodes[di.to_u64()]
+        let tf: u64 = if sf.is_test { 1 } else { 0 }
+        out.push("EDGE\t${sn.node_id}\t${dn.node_id}\t${e.edge_type}\t${e.call_line}\t${e.call_col}\t${e.confidence}\t${e.provenance}\t${tf}\n")
+    }
+    out
+}
+
+fn gc_sidecar_check(cache_dir: str, g: Graph, wid: str, pub_id: str) -> (str, Option<str>) needs { std.sys.Fs } fails { Error } {
+    let path = g_path_join(cache_dir.clone(), "graph.${pub_id}.csr")
+    let header = gc_sidecar_header(g.clone(), wid.clone())
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    let status = "ok".clone()
+    let warn: Option<str> = .None
+    if exists {
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "".clone() }
+        let first = text.split("\n")
+        let h = if first.len() > 0 { first[0].trim().clone() } else { "".clone() }
+        if h != header {
+            status = "regenerated".clone()
+            warn = .Some("sidecar_mismatch".clone())
+        }
+    } else {
+        status = "created".clone()
+    }
+    if status != "ok" {
+        let body = gc_sidecar_build_text(g.clone(), wid.clone())
+        try { std.sys.Fs.write_atomic(path.clone(), g_bytes_from_str(body))? } catch { e => fail map_io(e) }
+    }
+    (status, warn)
+}
+
+fn gc_resolve_seeds(g: Graph, o: Options) -> SeedResolution fails { Error } {
+    let res = SeedResolution {}
+    for i in 0..o.seeds.len() {
+        let raw = o.seeds[i]
+        let r = gc_resolve_operand(g.clone(), raw.clone(), true)
+        if r.ambiguous {
+            if o.all_matches {
+                for j in 0..r.indices.len() {
+                    let nid = g.nodes[r.indices[j]].node_id.clone()
+                    if !res.resolved.contains(nid) { res.resolved.push(nid) }
+                }
+            } else {
+                let cands = gc_node_ids_for_error(g.clone(), r.indices.clone())
+                fail err_candidates("SYMBOL_AMBIGUOUS", "Ambiguous seed symbol: ${raw}", "pass an exact node_id or --all-matches", cands)
+            }
+        } else if r.found && r.indices.len() > 0 {
+            for j in 0..r.indices.len() {
+                let nid = g.nodes[r.indices[j]].node_id.clone()
+                if !res.resolved.contains(nid) { res.resolved.push(nid) }
+            }
+        } else {
+            res.warnings.push("seed_unresolved:${raw}")
+        }
+    }
+    res
+}
+
+fn gc_ppr_universe_for_path(g: Graph, o: Options, from_idx: u64) -> (Vec<u64>, bool) {
+    let wid = g.worktree_id.clone()
+    let threshold = graph_confidence_for_min(o.min_confidence.clone())
+    let depth_max = o.depth.max
+    let out = Vec.new<u64>()
+    let vis = Vec.new<u64>()
+    let deps = Vec.new<u64>()
+    vis.push(from_idx)
+    deps.push(0)
+    out.push(from_idx)
+    let frontier = Vec.new<u64>()
+    frontier.push(from_idx)
+    let capped = false
+    let depth: u64 = 0
+    while depth < depth_max && frontier.len() > 0 {
+        let swapped = true
+        while swapped {
+            swapped = false
+            let i: u64 = 0
+            while i + 1 < frontier.len() {
+                if std.text.cmp(g.nodes[frontier[i]].node_id, g.nodes[frontier[i + 1]].node_id) == .Greater {
+                    let tmp = frontier[i]
+                    frontier[i] = frontier[i + 1]
+                    frontier[i + 1] = tmp
+                    swapped = true
+                }
+                i = i + 1
+            }
+        }
+        let next = Vec.new<u64>()
+        for fi in 0..frontier.len() {
+            let cur = frontier[fi]
+            let hits = gc_edge_hits(g.clone(), wid.clone(), cur, "path".clone(), o.clone())
+            for hi in 0..hits.len() {
+                let e = g.edges[hits[hi].edge_idx]
+                if e.confidence < threshold { continue }
+                let other = hits[hi].other_idx
+                if !vis.contains(other) {
+                    if vis.len() >= o.max_nodes {
+                        capped = true
+                        continue
+                    }
+                    vis.push(other)
+                    deps.push(depth + 1)
+                    out.push(other)
+                    next.push(other)
+                }
+            }
+        }
+        frontier = next
+        depth = depth + 1
+    }
+    (out, capped)
+}
+
+fn gc_ppr_edges(g: Graph, wid: str, o: Options, op: str) -> Vec<PprEdge> {
+    let out = Vec.new<PprEdge>()
+    let threshold = graph_confidence_for_min(o.min_confidence.clone())
+    let reverse = op == "callers" || op == "impact"
+    for ei in 0..g.edges.len() {
+        let e = g.edges[ei]
+        let allowed = if op == "callers" || op == "impact" {
+            e.edge_type == "CALLS" || e.edge_type == "REFERENCES" || e.edge_type == "IMPORTS"
+        } else if op == "callees" {
+            e.edge_type == "CALLS"
+        } else if op == "imports" {
+            e.edge_type == "IMPORTS"
+        } else if op == "path" {
+            e.edge_type == "CALLS" || e.edge_type == "REFERENCES" || e.edge_type == "IMPORTS"
+        } else {
+            false
+        }
+        if !allowed { continue }
+        if e.confidence < threshold { continue }
+        let si = gc_node_by_id(g.clone(), e.src_id)
+        let di = gc_node_by_id(g.clone(), e.dst_id)
+        if si < 0 || di < 0 { continue }
+        let sf = gc_node_file(g.clone(), g.nodes[si.to_u64()])
+        if sf.worktree_id != wid { continue }
+        let test_flag = sf.is_test
+        if (op == "callers" || op == "impact") && !o.include_tests && test_flag { continue }
+        let (a_idx, b_idx) = if reverse { (di, si) } else { (si, di) }
+        let a = g.nodes[a_idx.to_u64()]
+        let b = g.nodes[b_idx.to_u64()]
+        out.push(PprEdge {
+            src_node: a.node_id.clone(),
+            dst_node: b.node_id.clone(),
+            edge_type: e.edge_type.clone(),
+            call_line: e.call_line,
+            call_col: e.call_col,
+            confidence: e.confidence,
+            provenance: e.provenance.clone(),
+            test_flag: test_flag,
+        })
+    }
+    out
+}
+
+fn gc_seed_prov_json(score: PprNodeScore) -> str {
+    let out = "{\"seeds\":["
+    for i in 0..score.seeds.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_str(score.seeds[i].clone()))
+    }
+    out.push("],\"path\":[")
+    for i in 0..score.path.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_str(score.path[i].clone()))
+    }
+    out.push("]}")
+    out
+}
+
+fn gc_ppr_find_score(scores: Vec<PprNodeScore>, node_id: str) -> i64 {
+    for i in 0..scores.len() {
+        if scores[i].node_id == node_id { return i.to_i64() }
+    }
+    -1
+}
+
+fn gc_row_ppr_less(a: GraphRow, b: GraphRow) -> bool {
+    let sa = if a.score is .Some(m) { m } else { -1 }
+    let sb = if b.score is .Some(m) { m } else { -1 }
+    if sa != sb { return sa > sb }
+    let c = std.text.cmp(a.node, b.node)
+    if c != .Equal { return c == .Less }
+    if a.depth != b.depth { return a.depth < b.depth }
+    if a.line != b.line { return a.line < b.line }
+    if a.col != b.col { return a.col < b.col }
+    std.text.cmp(a.edge_type, b.edge_type) == .Less
+}
+
+fn gc_apply_ppr(cache_dir: str, g: Graph, o: Options, op: str, origin_idx: u64, trav: TravResult) -> PprApply needs { std.sys.Fs } fails { Error } {
+    let res = PprApply {}
+    let seeds_res = gc_resolve_seeds(g.clone(), o.clone())?
+    for i in 0..seeds_res.warnings.len() {
+        res.warnings.push(seeds_res.warnings[i].clone())
+    }
+    if seeds_res.resolved.len() == 0 {
+        res.no_traversal = true
+        res.rows = Vec.new<GraphRow>()
+        return res
+    }
+    let wid = g.worktree_id.clone()
+    let cur = graph_read_current(cache_dir.clone())
+    let pub_id = if cur.present { cur.pub_id.clone() } else { "".clone() }
+    let (sc_status, sc_warn) = gc_sidecar_check(cache_dir.clone(), g.clone(), wid.clone(), pub_id)?
+    res.sidecar_status = sc_status
+    if sc_warn is .Some(w) {
+        res.warnings.push(w)
+    }
+    let universe_idxs = trav.universe.clone()
+    let capped = trav.capped || trav.timed_out
+    if op == "path" {
+        let (u2, c2) = gc_ppr_universe_for_path(g.clone(), o.clone(), origin_idx)
+        universe_idxs = u2
+        capped = capped || c2
+    }
+    // If universe is empty use origin.
+    if universe_idxs.len() == 0 {
+        universe_idxs.push(origin_idx)
+    }
+    let universe_ids = Vec.new<str>()
+    for i in 0..universe_idxs.len() {
+        universe_ids.push(g.nodes[universe_idxs[i]].node_id.clone())
+    }
+    // Intersection check first to emit skipped warnings or stop.
+    let inside = Vec.new<str>()
+    let outside = Vec.new<str>()
+    for si in 0..seeds_res.resolved.len() {
+        let s = seeds_res.resolved[si]
+        if universe_ids.contains(s.clone()) {
+            if !inside.contains(s.clone()) { inside.push(s.clone()) }
+        } else {
+            if !outside.contains(s.clone()) { outside.push(s.clone()) }
+        }
+    }
+    for oi in 0..outside.len() {
+        res.warnings.push("seed_skipped:${outside[oi]}")
+    }
+    if inside.len() == 0 {
+        if capped {
+            fail err_hint("RESOURCE_LIMIT", "PPR universe cap excluded every seed", "raise --max-nodes or --depth")
+        }
+        // Exhaustive within requested bounds: caller turns this into exit 1 total 0.
+        res.empty_intersection = true
+        res.rows = Vec.new<GraphRow>()
+        res.residual = 0.0
+        return res
+    }
+    let edges = gc_ppr_edges(g.clone(), wid.clone(), o.clone(), op.clone())
+    let ranked = ppr_rank(universe_ids.clone(), edges, inside.clone(), o.depth.max)
+    res.residual = ranked.residual
+    // Apply scores (including zero rows case for path/cliffs? keep rows from trav).
+    let rows = Vec.new<GraphRow>()
+    for ri in 0..trav.rows.len() {
+        let r = trav.rows[ri].clone()
+        let si = gc_ppr_find_score(ranked.scores.clone(), r.node.clone())
+        if si >= 0 {
+            let sc = ranked.scores[si.to_u64()]
+            r.score = .Some(sc.micro)
+            r.seed_prov = .Some(gc_seed_prov_json(sc.clone()))
+        }
+        rows.push(r)
+    }
+    if op != "path" {
+        // sort by score desc, node asc, stable tie-breakers
+        let swapped = true
+        while swapped {
+            swapped = false
+            let i: u64 = 0
+            while i + 1 < rows.len() {
+                if gc_row_ppr_less(rows[i + 1].clone(), rows[i].clone()) {
+                    let tmp = rows[i].clone()
+                    rows[i] = rows[i + 1].clone()
+                    rows[i + 1] = tmp
+                    swapped = true
+                }
+                i = i + 1
+            }
+        }
+    }
+    res.rows = rows
+    res
+}
+
+// ---------- Output & budget ----------
+
+fn gc_budget_fixed_bytes(m: OutputMeta, fmt: str, style: str) -> u64 {
+    if fmt == "jsonl" {
+        let s = meta_record_jsonl(m)
+        s.push("\n")
+        return s.len()
+    }
+    if fmt == "tsv" {
+        let s = "# meta: "
+        s.push(meta_json(m))
+        s.push("\n")
+        if m.cliffs is .Some(c) {
+            s.push("# cliffs: ")
+            s.push(c)
+            s.push("\n")
+        }
+        return s.len()
+    }
+    let s = footer_text(m, style)
+    s.push("\n")
+    if m.cliffs is .Some(c) {
+        s.push("# cliffs: ")
+        s.push(c)
+        s.push("\n")
+    }
+    s.len()
+}
+
+fn gc_row_rendered_len(r: GraphRow, fmt: str, style: str) -> u64 {
+    if fmt == "jsonl" {
+        let s = gc_row_json(r)
+        s.push("\n")
+        s.len()
+    } else if fmt == "tsv" {
+        let s = gc_row_tsv(r)
+        s.push("\n")
+        s.len()
+    } else {
+        let s = gc_row_text(r, style)
+        s.push("\n")
+        s.len()
+    }
+}
+
+fn gc_emit_meta_only(o: Options, fmt: str, style: str, m: OutputMeta, cliffs_text: Option<str>) needs { std.sys.Stdio } fails { Error } {
+    if fmt == "jsonl" {
+        let out = meta_record_jsonl(m)
+        out.push("\n")
+        gc_write_stdout(out)?
+    } else if fmt == "tsv" {
+        let err = "# meta: "
+        err.push(meta_json(m))
+        err.push("\n")
+        if m.cliffs is .Some(c) {
+            err.push("# cliffs: ")
+            err.push(c)
+            err.push("\n")
+        }
+        gc_write_stderr(err)?
+    } else {
+        let out = footer_text(m, style)
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(m) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        if cliffs_text is .Some(ct) {
+            out.push(ct)
+            out.push("\n")
+        }
+        gc_write_stdout(out)?
+    }
+}
+
+fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: OutputMeta, g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped_base: bool, cliffs_json_base: Option<str>, cliffs_text_base: Option<str>) -> u8 needs { std.sys.Stdio } fails { Error } {
+    let rows = rows_in.clone()
+    let meta = base.clone()
+    let cliffs_json = cliffs_json_base.clone()
+    let cliffs_text = cliffs_text_base.clone()
+    let shown_rows = rows.clone()
+    let budget_v = o.budget ?? 0
+    if budget_v > 0 && rows.len() > 0 {
+        let prefix = Vec.new<u64>()
+        prefix.push(0)
+        let row_len = Vec.new<u64>()
+        for i in 0..rows.len() {
+            let l = gc_row_rendered_len(rows[i].clone(), fmt, style)
+            row_len.push(l)
+            prefix.push(prefix[i] + l)
+        }
+        let chosen: i64 = -1
+        let n = rows.len()
+        while true {
+            let cut = n < rows.len()
+            let w = base.warnings.clone()
+            if cut { w.push("cap_reached:budget".clone()) }
+            let cj = if cut { gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_files, true) } else { cliffs_json_base.clone() }
+            let ct = if cut { gc_cliff_text(g.clone(), wid.clone(), acc.clone(), stale_files, true) } else { cliffs_text_base.clone() }
+            let m = OutputMeta {
+                command: "graph".clone(),
+                mode: base.mode.clone(),
+                completed: if cut { false } else { base.completed },
+                total: if cut { .None } else { base.total },
+                shown: n,
+                files_scanned: base.files_scanned,
+                truncated: if cut { true } else { base.truncated },
+                omitted: if cut { rows.len() - n } else { base.omitted },
+                timed_out: base.timed_out,
+                stale: base.stale,
+                skipped: base.skipped,
+                warnings: sort_dedup_warnings(w),
+                did_you_mean: base.did_you_mean.clone(),
+                cliffs: cj.clone(),
+                facets: base.facets.clone(),
+            }
+            let est = (prefix[n] + gc_budget_fixed_bytes(m, fmt, style) + 3) / 4
+            if est <= budget_v {
+                chosen = n.to_i64()
+                if cut {
+                    meta = OutputMeta {
+                        command: "graph".clone(),
+                        mode: base.mode.clone(),
+                        completed: false,
+                        total: .None,
+                        shown: n,
+                        files_scanned: base.files_scanned,
+                        truncated: true,
+                        omitted: rows.len() - n,
+                        timed_out: base.timed_out,
+                        stale: base.stale,
+                        skipped: base.skipped,
+                        warnings: sort_dedup_warnings(w.clone()),
+                        did_you_mean: base.did_you_mean.clone(),
+                        cliffs: cj,
+                        facets: base.facets.clone(),
+                    }
+                    cliffs_json = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_files, true)
+                    cliffs_text = ct
+                    let kept = Vec.new<GraphRow>()
+                    for k in 0..n { kept.push(rows[k].clone()) }
+                    shown_rows = kept
+                }
+                break
+            }
+            if n == 0 {
+                fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+            }
+            n = n - 1
+        }
+        let _ = chosen
+    }
+    if budget_v > 0 && rows.len() > 0 && shown_rows.len() == 0 {
+        fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+    }
+    meta.shown = shown_rows.len()
+    if shown_rows.len() == 0 {
+        meta.cliffs = cliffs_json.clone()
+    }
+    if fmt == "jsonl" {
+        let out = ""
+        for i in 0..shown_rows.len() {
+            out.push(gc_row_json(shown_rows[i].clone()))
+            out.push("\n")
+        }
+        out.push(meta_record_jsonl(meta))
+        out.push("\n")
+        gc_write_stdout(out)?
+    } else if fmt == "tsv" {
+        let out = ""
+        for i in 0..shown_rows.len() {
+            out.push(gc_row_tsv(shown_rows[i].clone()))
+            out.push("\n")
+        }
+        if out.len() > 0 { gc_write_stdout(out)? }
+        let err = "# meta: "
+        err.push(meta_json(meta))
+        err.push("\n")
+        if cliffs_json is .Some(c) {
+            err.push("# cliffs: ")
+            err.push(c)
+            err.push("\n")
+        }
+        gc_write_stderr(err)?
+    } else {
+        let out = ""
+        if shown_rows.len() > 0 && shown_rows[0].op == "path" {
+            // Single chain line for path.
+            let first = shown_rows[0]
+            out.push(if style == "grammar" { "@" } else if style == "terminal" { "[PATH] " } else { "" })
+            out.push(ctl_escape(first.node.clone()))
+            for i in 1..shown_rows.len() {
+                out.push(" -> ")
+                out.push(ctl_escape(shown_rows[i].node.clone()))
+            }
+            out.push("\n")
+        } else {
+            for i in 0..shown_rows.len() {
+                out.push(gc_row_text(shown_rows[i].clone(), style))
+                out.push("\n")
+            }
+        }
+        out.push(footer_text(meta.clone(), style))
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(meta.clone()) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        if cliffs_text is .Some(ct) {
+            out.push(ct)
+            out.push("\n")
+        }
+        gc_write_stdout(out)?
+    }
+    if meta.completed && meta.total is .Some(t) {
+        if shown_rows.len() > 0 || t == 0 {
+            if meta.completed && t > 0 { return 0 }
+            if meta.completed && t == 0 { return 1 }
+        }
+    }
+    if meta.completed { return 1 }
+    0
+}
+
+fn gc_emit_admin_row(o: Options, fmt: str, style: str, kind: str, status: StatusRow, idx: IndexRow, sym: SymbolRow, meta: OutputMeta) -> u8 needs { std.sys.Stdio } fails { Error } {
+    if fmt == "jsonl" {
+        let out = ""
+        if kind == "status" { out.push(gc_status_json(status)) }
+        else if kind == "index" { out.push(gc_index_json(idx)) }
+        else { out.push(gc_symbol_json(sym)) }
+        out.push("\n")
+        out.push(meta_record_jsonl(meta.clone()))
+        out.push("\n")
+        gc_write_stdout(out)?
+    } else if fmt == "tsv" {
+        let row = if kind == "status" { gc_status_tsv(status) }
+        else if kind == "index" { gc_index_tsv(idx) }
+        else { gc_symbol_tsv(sym) }
+        if kind == "status" || kind == "index" || kind == "symbol" {
+            row.push("\n")
+            gc_write_stdout(row)?
+        }
+        let err = "# meta: "
+        err.push(meta_json(meta))
+        err.push("\n")
+        gc_write_stderr(err)?
+    } else {
+        let out = ""
+        if kind == "status" { out.push(gc_status_text(status)) }
+        else if kind == "index" { out.push(gc_index_text(idx)) }
+        else { out.push(gc_symbol_text(sym)) }
+        out.push("\n")
+        out.push(footer_text(meta.clone(), style))
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(meta) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        gc_write_stdout(out)?
+    }
+    if meta.completed && meta.total is .Some(t) && t == 0 { return 1 }
+    0
+}
+
+fn gc_emit_symbol_rows(o: Options, fmt: str, style: str, rows: Vec<SymbolRow>, meta_in: OutputMeta) -> u8 needs { std.sys.Stdio } fails { Error } {
+    if fmt == "jsonl" {
+        let out = ""
+        for i in 0..rows.len() {
+            out.push(gc_symbol_json(rows[i].clone()))
+            out.push("\n")
+        }
+        out.push(meta_record_jsonl(meta_in.clone()))
+        out.push("\n")
+        gc_write_stdout(out)?
+    } else if fmt == "tsv" {
+        let out = ""
+        for i in 0..rows.len() {
+            out.push(gc_symbol_tsv(rows[i].clone()))
+            out.push("\n")
+        }
+        if out.len() > 0 { gc_write_stdout(out)? }
+        let err = "# meta: "
+        err.push(meta_json(meta_in))
+        err.push("\n")
+        gc_write_stderr(err)?
+    } else {
+        let out = ""
+        for i in 0..rows.len() {
+            out.push(gc_symbol_text(rows[i].clone()))
+            out.push("\n")
+        }
+        out.push(footer_text(meta_in.clone(), style))
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(meta_in) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        gc_write_stdout(out)?
+    }
+    if meta_in.completed && meta_in.total is .Some(t) {
+        if t == 0 { return 1 }
+    }
+    0
+}
+
+fn gc_count_edges_in(g: Graph, node_id: i64, threshold: f64) -> u64 {
+    let out: u64 = 0
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.dst_id == node_id && (e.edge_type == "CALLS" || e.edge_type == "REFERENCES") && e.confidence >= threshold {
+            out = out + 1
+        }
+    }
+    out
+}
+
+fn gc_count_edges_out(g: Graph, node_id: i64, threshold: f64) -> u64 {
+    let out: u64 = 0
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.src_id == node_id && e.edge_type == "CALLS" && e.confidence >= threshold {
+            out = out + 1
+        }
+    }
+    out
+}
+
+fn gc_base_meta(o: Options, mode: str, completed: bool, total: Option<u64>, shown: u64, files_scanned: u64, stale: u64, warnings: Vec<str>, did: Vec<str>) -> OutputMeta {
+    OutputMeta {
+        command: "graph".clone(),
+        mode: mode.clone(),
+        completed: completed,
+        total: total,
+        shown: shown,
+        files_scanned: files_scanned,
+        truncated: false,
+        omitted: 0,
+        timed_out: false,
+        stale: stale,
+        skipped: SkipCounts {},
+        warnings: sort_dedup_warnings(warnings),
+        did_you_mean: did.clone(),
+        cliffs: .None,
+        facets: .None,
+    }
+}
+
+fn gc_delegate_warning(g: Graph, idx: u64, op: str) -> Option<str> {
+    let n = g.nodes[idx]
+    if n.kind == "interface" {
+        return .Some("dyn_dispatch".clone())
+    }
+    if n.kind == "method" {
+        // Find enclosing type node by qname prefix.
+        let pq = r_parent_qname(n.qname.clone())
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].qname == pq && g.nodes[i].kind == "interface" {
+                return .Some("dyn_dispatch".clone())
+            }
+        }
+    }
+    let _ = op
+    .None
+}
+
+fn gc_stats_line(o: Options, started: u64, extra: str) needs { std.sys.Stdio } fails { Error } {
+    if o.stats {
+        let elapsed_ms = (std.perf.now_ns() - started) / 1000000
+        let line = "# stats: {\"elapsed_ms\":${elapsed_ms},\"cache_hit\":false,\"snapshot_id\":0"
+        if !extra.is_empty() {
+            line.push(",")
+            line.push(extra)
+        }
+        line.push("}\n")
+        gc_write_stderr(line)?
+    }
+}
+
+pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let started = std.perf.now_ns()
+    let deadline = started + o.timeout_ms * 1000000
+    let fmt = o.format ?? "tsv"
+    let style = o.render
+    if o.args.len() == 0 {
+        fail err_hint("INVALID_ARGS", "Missing graph subcommand", "use status, index, rebuild, symbol, callers, callees, impact, imports, importers, hierarchy, or path")
+    }
+    let sub = o.args[0].clone()
+    let valid_sub = sub == "status" || sub == "index" || sub == "rebuild" || sub == "symbol" || sub == "callers" || sub == "callees" || sub == "impact" || sub == "imports" || sub == "importers" || sub == "hierarchy" || sub == "path"
+    if !valid_sub {
+        fail err_hint("INVALID_ARGS", "Unknown graph subcommand: ${sub}", "use status, index, rebuild, symbol, callers, callees, impact, imports, importers, hierarchy, or path")
+    }
+    let need_operands: u64 = if sub == "status" || sub == "index" || sub == "rebuild" { 0 } else if sub == "path" { 2 } else { 1 }
+    let have_operands = o.args.len() - 1
+    if have_operands != need_operands {
+        fail err_hint("INVALID_ARGS", "Wrong number of operands for graph ${sub}", "check the command syntax in --help")
+    }
+    if (sub == "status" || sub == "index" || sub == "rebuild") && o.metadata {
+        fail err_hint("INVALID_ARGS", "--metadata is not valid with graph ${sub}", "remove --metadata")
+    }
+    if o.rank == "ppr" && !(sub == "callers" || sub == "callees" || sub == "impact" || sub == "path") {
+        fail err_hint("INVALID_ARGS", "--rank ppr is not supported for graph ${sub}", "use callers, callees, impact, or path")
+    }
+    if o.direction_set && sub != "hierarchy" {
+        fail err_hint("INVALID_ARGS", "--direction only applies to graph hierarchy", "remove --direction")
+    }
+    // Admin operations.
+    if sub == "index" || sub == "rebuild" {
+        let rebuild = sub == "rebuild"
+        let full = o.index_full || rebuild
+        let outcome = graph_do_index(o.clone(), root.clone(), rebuild, full)?
+        let warnings = o.config_warnings.clone()
+        for i in 0..outcome.warnings.len() { warnings.push(outcome.warnings[i].clone()) }
+        let meta = gc_base_meta(o.clone(), "admin", true, .Some(1), 1, outcome.files_scanned, 0, warnings, Vec.new<str>())
+        let rc = gc_emit_admin_row(o.clone(), fmt, style, "index", StatusRow {}, outcome.row.clone(), SymbolRow {}, meta)?
+        gc_stats_line(o.clone(), started, "\"op\":\"${outcome.row.op}\",\"generation\":${outcome.row.generation}")?
+        return rc
+    }
+    // All other subcommands need an existing index.
+    let cache_dir = graph_cache_dir(o.clone(), root.clone())?
+    let wid = graph_worktree_id(root.clone())
+    let g = graph_load_current(cache_dir.clone(), wid.clone())?
+    // Status reports stale without syncing.
+    if sub == "status" {
+        let scan = gc_scan_files(root.clone(), o.clone(), g.clone())
+        if o.graph_sync == "strict" && scan.stale > 0 {
+            fail err_hint("INDEX_UNAVAILABLE", "Graph index is stale (${scan.stale} files)", "run agent-search graph index")
+        }
+        let st = StatusRow {
+            nodes: g.nodes.len(),
+            edges: g.edges.len(),
+            languages: gc_slug_map(g.files.clone(), wid.clone()),
+            stale: scan.stale,
+            schema_version: g.schema_version,
+            generation: g.generation,
+            db_build_id: g.db_build_id.clone(),
+        }
+        let warnings = o.config_warnings.clone()
+        let sw = graph_status_warnings(g.clone())
+        for i in 0..sw.len() { warnings.push(sw[i].clone()) }
+        let fcount: u64 = 0
+        for fi in 0..g.files.len() {
+            if g.files[fi].worktree_id == wid { fcount = fcount + 1 }
+        }
+        let meta = gc_base_meta(o.clone(), "admin", true, .Some(1), 1, fcount, scan.stale, warnings, Vec.new<str>())
+        let rc = gc_emit_admin_row(o.clone(), fmt, style, "status", st, IndexRow {}, SymbolRow {}, meta)?
+        gc_stats_line(o.clone(), started, "\"op\":\"status\",\"stale\":${scan.stale}")?
+        return rc
+    }
+    // Query commands: sync stale files per --graph-sync.
+    let scan0 = gc_scan_files(root.clone(), o.clone(), g.clone())
+    let stale = scan0.stale
+    if stale > 0 {
+        if o.graph_sync == "strict" {
+            fail err_hint("INDEX_UNAVAILABLE", "Graph index is stale (${stale} files)", "run agent-search graph index")
+        } else if o.graph_sync == "auto" {
+            let _ = graph_do_index(o.clone(), root.clone(), false, false)?
+            g = graph_load_current(cache_dir.clone(), wid.clone())?
+            stale = 0
+        }
+    }
+    let stale_off = o.graph_sync == "off" && stale > 0
+    let base_warnings = o.config_warnings.clone()
+    let sw = graph_status_warnings(g.clone())
+    for i in 0..sw.len() { base_warnings.push(sw[i].clone()) }
+    let files_scanned: u64 = 0
+    // count files for worktree
+    let fscan: u64 = 0
+    for fi in 0..g.files.len() {
+        if g.files[fi].worktree_id == wid { fscan = fscan + 1 }
+    }
+    let _ = files_scanned
+    let threshold = graph_confidence_for_min(o.min_confidence.clone())
+    // Symbol command
+    if sub == "symbol" {
+        let operand = o.args[1].clone()
+        let r = gc_resolve_operand(g.clone(), operand.clone(), false)
+        if !r.found && !r.ambiguous {
+            let completed = !stale_off
+            let total: Option<u64> = if completed { .Some(0) } else { .None }
+            let meta = gc_base_meta(o.clone(), "entries", completed, total, 0, fscan, stale, base_warnings, r.suggestions.clone())
+            let ct: Option<str> = .None
+            if stale_off {
+                let acc = CliffAccum { stale_files: stale }
+                meta.cliffs = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale, false)
+                ct = gc_cliff_text(g.clone(), wid.clone(), acc, stale, false)
+            }
+            gc_emit_meta_only(o.clone(), fmt, style, meta, ct)?
+            return 1
+        }
+        let fixed = gc_operand_or_error(g.clone(), operand.clone(), false, o.all_matches)?
+        let sorted = gc_sort_nodes(g.clone(), fixed)
+        let rows = Vec.new<SymbolRow>()
+        for i in 0..sorted.len() {
+            let n = g.nodes[sorted[i]]
+            let f = gc_node_file(g.clone(), n)
+            let meta_opt: Option<FileMeta> = if o.metadata { gc_file_meta_for(root.clone(), g.clone(), n.clone()) } else { .None }
+            rows.push(SymbolRow {
+                node_id: n.node_id.clone(),
+                path: f.rel_path.clone(),
+                line: n.start_line,
+                col: n.start_col,
+                scope: n.qname.clone(),
+                signature: n.signature.clone(),
+                exported: n.is_exported,
+                callers: gc_count_edges_in(g.clone(), n.id, threshold),
+                callees: gc_count_edges_out(g.clone(), n.id, threshold),
+                metadata: meta_opt,
+            })
+        }
+        let completed = !stale_off
+        let total: Option<u64> = if completed { .Some(rows.len()) } else { .None }
+        let meta = gc_base_meta(o.clone(), "entries", completed, total, rows.len(), fscan, stale, base_warnings, Vec.new<str>())
+        if stale_off {
+            let acc = CliffAccum { stale_files: stale }
+            meta.cliffs = gc_cliff_json(g.clone(), wid.clone(), acc, stale, false)
+        }
+        let rc = gc_emit_symbol_rows(o.clone(), fmt, style, rows, meta)?
+        gc_stats_line(o.clone(), started, "\"op\":\"symbol\",\"stale\":${stale}")?
+        return rc
+    }
+    // Path needs two operands and its own handler.
+    if sub == "path" {
+        let from_raw = o.args[1].clone()
+        let to_raw = o.args[2].clone()
+        let fr = gc_resolve_operand(g.clone(), from_raw.clone(), true)
+        let tr = gc_resolve_operand(g.clone(), to_raw.clone(), true)
+        if (!fr.found && !fr.ambiguous) || (!tr.found && !tr.ambiguous) {
+            let did = Vec.new<str>()
+            if !fr.found && !fr.ambiguous { for s in 0..fr.suggestions.len() { did.push(fr.suggestions[s].clone()) } }
+            if !tr.found && !tr.ambiguous { for s in 0..tr.suggestions.len() { did.push(tr.suggestions[s].clone()) } }
+            let completed = !stale_off
+            let total: Option<u64> = if completed { .Some(0) } else { .None }
+            let meta = gc_base_meta(o.clone(), "entries", completed, total, 0, fscan, stale, base_warnings, did)
+            if stale_off {
+                let acc = CliffAccum { stale_files: stale }
+                meta.cliffs = gc_cliff_json(g.clone(), wid.clone(), acc, stale, false)
+            }
+            let ct = gc_cliff_text(g.clone(), wid.clone(), CliffAccum { stale_files: stale }, stale, false)
+            gc_emit_meta_only(o.clone(), fmt, style, meta, ct)?
+            return 1
+        }
+        let from_list = gc_operand_or_error(g.clone(), from_raw.clone(), true, o.all_matches)?
+        let to_list = gc_operand_or_error(g.clone(), to_raw.clone(), true, o.all_matches)?
+        let from_idx = from_list[0]
+        let to_idx = to_list[0]
+        let trav = gc_path_single(g.clone(), o.clone(), from_idx, to_idx, deadline)
+        let ppr_res: Option<PprApply> = .None
+        if o.rank == "ppr" {
+            let pa = gc_apply_ppr(cache_dir.clone(), g.clone(), o.clone(), "path".clone(), from_idx, trav.clone())?
+            ppr_res = .Some(pa.clone())
+            if pa.no_traversal {
+                let w = base_warnings.clone()
+                for i in 0..pa.warnings.len() { w.push(pa.warnings[i].clone()) }
+                let meta = gc_base_meta(o.clone(), "entries", false, .None, 0, fscan, stale, w, Vec.new<str>())
+                gc_emit_meta_only(o.clone(), fmt, style, meta, .None)?
+                return 1
+            }
+            if pa.empty_intersection {
+                let w = base_warnings.clone()
+                for i in 0..pa.warnings.len() { w.push(pa.warnings[i].clone()) }
+                let meta = gc_base_meta(o.clone(), "entries", true, .Some(0), 0, fscan, stale, w, Vec.new<str>())
+                gc_emit_meta_only(o.clone(), fmt, style, meta, .None)?
+                return 1
+            }
+            for i in 0..pa.warnings.len() { base_warnings.push(pa.warnings[i].clone()) }
+            trav.rows = pa.rows.clone()
+            if trav.total is .Some(_) && trav.rows.len() == 0 && !trav.capped && !trav.timed_out && trav.acc.sites.len() == 0 {
+                trav.total = .Some(0)
+            }
+        }
+        let _ = gc_delegate_warning(g.clone(), from_idx, "path".clone())
+        if trav.rows.len() == 0 {
+            if trav.timed_out || trav.capped {
+                fail err_hint("RESOURCE_LIMIT", "Path search stopped by resource cap before any results", "raise --max-nodes, --depth, or --timeout-ms")
+            }
+            let completed = trav.completed && !stale_off
+            let total: Option<u64> = if completed { .Some(0) } else { .None }
+            let stale_for_cliff = if stale_off { stale } else { 0 }
+            let acc = trav.acc.clone()
+            let cj = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, trav.capped)
+            let ct = gc_cliff_text(g.clone(), wid.clone(), acc, stale_for_cliff, trav.capped)
+            let meta = gc_base_meta(o.clone(), "entries", completed, total, 0, fscan, stale, base_warnings, Vec.new<str>())
+            if trav.timed_out {
+                meta.timed_out = true
+                meta.truncated = true
+                meta.warnings.push("cap_reached:timeout".clone())
+                meta.warnings = sort_dedup_warnings(meta.warnings.clone())
+            }
+            if trav.capped && !trav.timed_out {
+                meta.warnings.push("cap_reached:max_nodes".clone())
+                meta.warnings = sort_dedup_warnings(meta.warnings.clone())
+            }
+            meta.cliffs = cj
+            gc_emit_meta_only(o.clone(), fmt, style, meta, ct)?
+            return 1
+        }
+        let completed = trav.completed
+        let total = trav.total
+        if stale_off {
+            completed = false
+            total = .None
+        }
+        let stale_for_cliff = if stale_off { stale } else { 0 }
+        let capped_final = trav.capped || trav.timed_out
+        let cj = gc_cliff_json(g.clone(), wid.clone(), trav.acc.clone(), stale_for_cliff, capped_final)
+        let ct = gc_cliff_text(g.clone(), wid.clone(), trav.acc.clone(), stale_for_cliff, capped_final)
+        let meta = gc_base_meta(o.clone(), "entries", completed, total, trav.rows.len(), fscan, stale, base_warnings, Vec.new<str>())
+        meta.truncated = trav.capped || trav.timed_out
+        meta.timed_out = trav.timed_out
+        if trav.timed_out { meta.warnings.push("cap_reached:timeout".clone()) }
+        if trav.capped && !trav.timed_out { meta.warnings.push("cap_reached:max_nodes".clone()) }
+        meta.warnings = sort_dedup_warnings(meta.warnings.clone())
+        meta.cliffs = cj.clone()
+        let rc = gc_emit_rows(o.clone(), fmt, style, trav.rows.clone(), meta, g.clone(), wid.clone(), trav.acc.clone(), stale_for_cliff, capped_final, cj, ct)?
+        let extra = if ppr_res is .Some(pa) { "\"ppr\":true,\"iterations\":12,\"l1_residual\":${f64_json(pa.residual)},\"min_confidence\":${json_str(o.min_confidence.clone())},\"sidecar\":${json_str(pa.sidecar_status.clone())}" } else { "\"stale\":${stale}" }
+        gc_stats_line(o.clone(), started, extra)?
+        return rc
+    }
+    // Single-target traversal commands.
+    let operand = o.args[1].clone()
+    let prefer_file = sub == "imports" || sub == "importers"
+    let r = gc_resolve_operand(g.clone(), operand.clone(), prefer_file)
+    if !r.found && !r.ambiguous {
+        let completed = !stale_off
+        let total: Option<u64> = if completed { .Some(0) } else { .None }
+        let stale_for_cliff = if stale_off { stale } else { 0 }
+        let acc = CliffAccum { stale_files: stale_for_cliff }
+        let cj = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false)
+        let ct = gc_cliff_text(g.clone(), wid.clone(), acc, stale_for_cliff, false)
+        let meta = gc_base_meta(o.clone(), "entries", completed, total, 0, fscan, stale, base_warnings, r.suggestions.clone())
+        meta.cliffs = cj
+        gc_emit_meta_only(o.clone(), fmt, style, meta, ct)?
+        return 1
+    }
+    let targets = gc_operand_or_error(g.clone(), operand.clone(), prefer_file, o.all_matches)?
+    let sorted_targets = gc_sort_nodes(g.clone(), targets)
+    let combined = TravResult {}
+    let delegate_warn: Option<str> = .None
+    for ti in 0..sorted_targets.len() {
+        let tidx = sorted_targets[ti]
+        if gc_delegate_warning(g.clone(), tidx, sub.clone()) is .Some(w) {
+            delegate_warn = .Some(w)
+        }
+        let tr = gc_traverse_single(g.clone(), o.clone(), sub.clone(), tidx, deadline)
+        for rsi in 0..tr.rows.len() { combined.rows.push(tr.rows[rsi].clone()) }
+        combined.acc.verified_edges = combined.acc.verified_edges + tr.acc.verified_edges
+        for si in 0..tr.acc.sites.len() { gc_cliff_add(mut combined.acc, tr.acc.sites[si].clone()) }
+        combined.capped = combined.capped || tr.capped || tr.acc.capped
+        combined.timed_out = combined.timed_out || tr.timed_out
+        combined.completed = combined.completed && tr.completed
+        for ui in 0..tr.universe.len() { if !combined.universe.contains(tr.universe[ui]) { combined.universe.push(tr.universe[ui]) } }
+        for wi in 0..tr.warnings.len() { combined.warnings.push(tr.warnings[wi].clone()) }
+    }
+    if combined.completed {
+        combined.total = .Some(combined.rows.len())
+    } else {
+        combined.total = .None
+    }
+    let origin_idx = sorted_targets[0]
+    let ppr_res: Option<PprApply> = .None
+    if o.rank == "ppr" {
+        let pa = gc_apply_ppr(cache_dir.clone(), g.clone(), o.clone(), sub.clone(), origin_idx, combined.clone())?
+        ppr_res = .Some(pa.clone())
+        if pa.no_traversal {
+            let w = base_warnings.clone()
+            for i in 0..pa.warnings.len() { w.push(pa.warnings[i].clone()) }
+            let meta = gc_base_meta(o.clone(), "entries", false, .None, 0, fscan, stale, w, Vec.new<str>())
+            gc_emit_meta_only(o.clone(), fmt, style, meta, .None)?
+            return 1
+        }
+        if pa.empty_intersection {
+            let w = base_warnings.clone()
+            for i in 0..pa.warnings.len() { w.push(pa.warnings[i].clone()) }
+            let meta = gc_base_meta(o.clone(), "entries", true, .Some(0), 0, fscan, stale, w, Vec.new<str>())
+            gc_emit_meta_only(o.clone(), fmt, style, meta, .None)?
+            return 1
+        }
+        for i in 0..pa.warnings.len() { base_warnings.push(pa.warnings[i].clone()) }
+        combined.rows = pa.rows.clone()
+        if combined.rows.len() == 0 && combined.completed && !combined.capped && !combined.timed_out && combined.acc.sites.len() == 0 {
+            combined.total = .Some(0)
+        }
+    }
+    if delegate_warn is .Some(w) {
+        base_warnings.push(w)
+    }
+    for wi in 0..combined.warnings.len() { base_warnings.push(combined.warnings[wi].clone()) }
+    // Zero rows handling.
+    if combined.rows.len() == 0 {
+        if combined.timed_out || combined.capped {
+            fail err_hint("RESOURCE_LIMIT", "Traversal stopped by resource cap before any results", "raise --max-nodes, --depth, or --timeout-ms")
+        }
+        let stale_for_cliff = if stale_off { stale } else { 0 }
+        let acc = combined.acc.clone()
+        let cj = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false)
+        let ct = gc_cliff_text(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false)
+        let has_frontier = acc.sites.len() > 0 || stale_off
+        let completed = !has_frontier && combined.completed
+        let total: Option<u64> = if completed { .Some(0) } else { .None }
+        let meta = gc_base_meta(o.clone(), "entries", completed, total, 0, fscan, stale, base_warnings, Vec.new<str>())
+        meta.cliffs = cj
+        gc_emit_meta_only(o.clone(), fmt, style, meta, ct)?
+        return 1
+    }
+    let stale_for_cliff = if stale_off { stale } else { 0 }
+    let completed = combined.completed
+    let total = combined.total
+    if stale_off {
+        completed = false
+        total = .None
+    }
+    let capped_final = combined.capped || combined.timed_out
+    let cj = gc_cliff_json(g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final)
+    let ct = gc_cliff_text(g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final)
+    let meta = gc_base_meta(o.clone(), "entries", completed, total, combined.rows.len(), fscan, stale, base_warnings, Vec.new<str>())
+    meta.truncated = combined.capped || combined.timed_out
+    meta.timed_out = combined.timed_out
+    if combined.timed_out { meta.warnings.push("cap_reached:timeout".clone()) }
+    if combined.capped && !combined.timed_out { meta.warnings.push("cap_reached:max_nodes".clone()) }
+    meta.warnings = sort_dedup_warnings(meta.warnings.clone())
+    meta.cliffs = cj.clone()
+    let rc = gc_emit_rows(o.clone(), fmt, style, combined.rows.clone(), meta, g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final, cj, ct)?
+    let extra = if ppr_res is .Some(pa) { "\"ppr\":true,\"iterations\":12,\"l1_residual\":${f64_json(pa.residual)},\"min_confidence\":${json_str(o.min_confidence.clone())},\"sidecar\":${json_str(pa.sidecar_status.clone())}" } else { "\"stale\":${stale}" }
+    gc_stats_line(o.clone(), started, extra)?
+    rc
+}
