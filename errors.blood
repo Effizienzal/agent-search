@@ -1,0 +1,33 @@
+namespace agent_search
+
+/// Structured error carried across the whole CLI. `code` is one of the v1.0
+/// error codes from the specification; `hint` is empty when there is none.
+pub struct Error {
+    pub code: str
+    pub message: str
+    pub hint: str
+    pub candidates: Vec<str>
+}
+
+pub fn err(code: str, message: str) -> Error {
+    Error { code: code.clone(), message: message.clone(), hint: "", candidates: Vec.new<str>() }
+}
+
+pub fn err_hint(code: str, message: str, hint: str) -> Error {
+    Error { code: code.clone(), message: message.clone(), hint: hint.clone(), candidates: Vec.new<str>() }
+}
+
+pub fn err_candidates(code: str, message: str, hint: str, candidates: Vec<str>) -> Error {
+    Error { code: code.clone(), message: message.clone(), hint: hint.clone(), candidates: candidates.clone() }
+}
+
+pub fn map_io(e: std.sys.IoError) -> Error {
+    match e.kind {
+        .NotFound => err_hint("PATH_NOT_FOUND", "Path not found: ${e.path}", "check the path and --root"),
+        .Denied => err_hint("PERMISSION_DENIED", "Permission denied: ${e.path}", ""),
+        .NotPermitted => err_hint("PERMISSION_DENIED", "Operation not permitted: ${e.path}", ""),
+        .IsDir => err_hint("SPECIAL_FILE", "Path is a directory: ${e.path}", "pass a file path"),
+        .Other { .. } => err_hint("INTERNAL_ERROR", "I/O error on ${e.path}: ${e.kind}", ""),
+        _ => err_hint("INTERNAL_ERROR", "I/O error on ${e.path}: ${e.kind}", ""),
+    }
+}

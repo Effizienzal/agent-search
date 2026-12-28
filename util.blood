@@ -1,0 +1,486 @@
+namespace agent_search
+
+/// Lowercase hex of arbitrary bytes.
+pub fn bytes_hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    std.text.reserve(mut out, data.len() * 2)
+    for i in 0..data.len() {
+        let b = data[i]
+        let hi = (b >> 4) & 0x0f
+        let lo = b & 0x0f
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+pub fn blake3_hex(data: [u8]) -> str {
+    let h = std.hash.blake3(data)
+    bytes_hex(h)
+}
+
+pub fn blake3_token(data: [u8]) -> str {
+    let out = "b3:"
+    out.push(bytes_hex(std.hash.blake3(data)))
+    out
+}
+
+pub fn sha_hex2(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    out.push(digits[((x >> 4) & 0x0f)..((x >> 4) & 0x0f) + 1])
+    out.push(digits[(x & 0x0f)..(x & 0x0f) + 1])
+    out
+}
+
+pub fn hex4(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift in [12u64, 8, 4, 0] {
+        let d = (x >> shift) & 0x0f
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// JSON string literal (including quotes).
+pub fn json_str(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x22 {
+            out.push("\\\"")
+            i = i + 1
+        } else if b == 0x5c {
+            out.push("\\\\")
+            i = i + 1
+        } else if b == 0x0a {
+            out.push("\\n")
+            i = i + 1
+        } else if b == 0x0d {
+            out.push("\\r")
+            i = i + 1
+        } else if b == 0x09 {
+            out.push("\\t")
+            i = i + 1
+        } else if b == 0x08 {
+            out.push("\\b")
+            i = i + 1
+        } else if b == 0x0c {
+            out.push("\\f")
+            i = i + 1
+        } else if b < 0x20 {
+            out.push("\\u00")
+            out.push(sha_hex2(b.to_u64()))
+            i = i + 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i = i + d.len
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn json_opt_str(o: Option<str>) -> str {
+    if o is .Some(v) { json_str(v) } else { "null" }
+}
+
+pub fn json_opt_u64(o: Option<u64>) -> str {
+    if o is .Some(v) { "$v" } else { "null" }
+}
+
+/// Closed control-character escape map for text and TSV metadata fields.
+pub fn ctl_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == 0x09 {
+            out.push("\\t")
+        } else if c == 0x0a {
+            out.push("\\n")
+        } else if c == 0x0d {
+            out.push("\\r")
+        } else if c == 0x5c {
+            out.push("\\\\")
+        } else if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push("\\x")
+            out.push(sha_hex2(c.to_u64()))
+        } else if c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            out.push("\\u")
+            out.push(hex4(c.to_u64()))
+        } else {
+            out.push(s[i..i + d.len])
+        }
+        i = i + d.len
+    }
+    out
+}
+
+/// True when a string holds a control scalar that needs escaping.
+pub fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+        if c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            return true
+        }
+        i = i + d.len
+    }
+    false
+}
+
+/// True when a source payload has a non-whitespace control scalar.
+pub fn has_control_content(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c < 0x20 && c != 0x09 && c != 0x0a && c != 0x0d {
+            return true
+        }
+        if c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+        if c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            return true
+        }
+        i = i + d.len
+    }
+    false
+}
+
+pub fn scalar_count(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i = i + d.len
+        n = n + 1
+    }
+    n
+}
+
+/// First `max` Unicode scalars of `s`.
+pub fn take_scalars(s: str, max: u64) -> str {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < s.len() && n < max {
+        let d = std.text.decode_char(s, i)
+        i = i + d.len
+        n = n + 1
+    }
+    if i == s.len() {
+        s.clone()
+    } else {
+        s[0..i].clone()
+    }
+}
+
+/// Split decoded text strictly on LF; CR is retained at the end of CRLF lines.
+/// A non-empty file without a trailing newline still yields its final line.
+pub fn split_raw_lines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0x0a {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()].clone())
+    }
+    out
+}
+
+pub fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+    }
+    out
+}
+
+pub fn strip_cr(s: str) -> str {
+    if s.len() > 0 && s.byte(s.len() - 1) == 0x0d {
+        s[0..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn line_count(text: str) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    let nl: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 0x0a {
+            nl = nl + 1
+        }
+    }
+    let n = nl
+    if text.byte(text.len() - 1) != 0x0a {
+        n = n + 1
+    }
+    n
+}
+
+pub fn detect_eol(text: str) -> str {
+    let crlf: u64 = 0
+    let lf: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0x0a {
+            if i > 0 && text.byte(i - 1) == 0x0d {
+                crlf = crlf + 1
+            } else {
+                lf = lf + 1
+            }
+        }
+        i = i + 1
+    }
+    if crlf > 0 && lf > 0 {
+        "mixed"
+    } else if crlf > 0 {
+        "crlf"
+    } else if lf > 0 {
+        "lf"
+    } else {
+        "none"
+    }
+}
+
+pub fn eof_newline(text: str) -> bool {
+    text.len() > 0 && text.byte(text.len() - 1) == 0x0a
+}
+
+pub fn has_nul(data: [u8]) -> bool {
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Decoded source view used by read/glob metadata.
+pub struct Source {
+    pub text: str
+    pub encoding: str
+    pub binary: bool
+    pub fallback: bool
+}
+
+fn decode_utf16(data: [u8], big: bool) -> str {
+    let out = ""
+    let units = Vec.new<u32>()
+    let i: u64 = 2
+    while i + 1 < data.len() {
+        let b0 = data[i]
+        let b1 = data[i + 1]
+        let u: u32 = if big {
+            (b0.to_u32() << 8) | b1.to_u32()
+        } else {
+            b0.to_u32() | (b1.to_u32() << 8)
+        }
+        units.push(u)
+        i = i + 2
+    }
+    let k: u64 = 0
+    while k < units.len() {
+        let u = units[k]
+        if u >= 0xd800 && u <= 0xdbff && k + 1 < units.len() {
+            let lo = units[k + 1]
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                out.push(std.text.from_scalar(cp))
+                k = k + 2
+            } else {
+                out.push(std.text.from_scalar(0xfffd))
+                k = k + 1
+            }
+        } else if u >= 0xd800 && u <= 0xdfff {
+            out.push(std.text.from_scalar(0xfffd))
+            k = k + 1
+        } else {
+            out.push(std.text.from_scalar(u))
+            k = k + 1
+        }
+    }
+    out
+}
+
+/// Detect encoding from fresh disk bytes and decode into UTF-8.
+pub fn decode_source(raw: [u8]) -> Source {
+    if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf {
+        let rest = raw[3..raw.len()]
+        if std.bytes.is_valid_utf8(rest) {
+            let t = std.text.from_utf8_slice(rest) ?? ""
+            if has_nul(rest) {
+                return Source { text: "", encoding: "utf-8-bom", binary: true, fallback: false }
+            }
+            return Source { text: t, encoding: "utf-8-bom", binary: false, fallback: false }
+        }
+        let t = std.text.from_utf8_lossy(rest)
+        if has_nul(rest) {
+            return Source { text: "", encoding: "utf-8-bom", binary: true, fallback: true }
+        }
+        return Source { text: t, encoding: "utf-8-bom", binary: false, fallback: true }
+    }
+    if raw.len() >= 2 && raw[0] == 0xff && raw[1] == 0xfe {
+        let t = decode_utf16(raw, false)
+        if has_nul(std.bytes.of_str(t)) {
+            return Source { text: "", encoding: "utf-16le", binary: true, fallback: false }
+        }
+        return Source { text: t, encoding: "utf-16le", binary: false, fallback: false }
+    }
+    if raw.len() >= 2 && raw[0] == 0xfe && raw[1] == 0xff {
+        let t = decode_utf16(raw, true)
+        if has_nul(std.bytes.of_str(t)) {
+            return Source { text: "", encoding: "utf-16be", binary: true, fallback: false }
+        }
+        return Source { text: t, encoding: "utf-16be", binary: false, fallback: false }
+    }
+    if std.bytes.is_valid_utf8(raw) {
+        if has_nul(raw) {
+            return Source { text: "", encoding: "utf-8", binary: true, fallback: false }
+        }
+        let t = std.text.from_utf8_slice(raw) ?? ""
+        return Source { text: t, encoding: "utf-8", binary: false, fallback: false }
+    }
+    if has_nul(raw) {
+        return Source { text: "", encoding: "fallback", binary: true, fallback: false }
+    }
+    Source { text: std.text.from_utf8_lossy(raw), encoding: "fallback", binary: false, fallback: true }
+}
+
+/// Format a float with six decimal places in TSV.
+pub fn f64_6(x: f64) -> str {
+    std.text.fmt_f64_fixed(x, 6)
+}
+
+/// JSON number with up to six decimals, keeping at least one decimal digit.
+pub fn f64_json(x: f64) -> str {
+    let s = std.text.fmt_f64_fixed(x, 6)
+    let e = s.len()
+    while e > 0 && s.byte(e - 1) == 0x30 {
+        e = e - 1
+    }
+    if e > 0 && s.byte(e - 1) == 0x2e {
+        e = e + 1
+    }
+    if e == 0 {
+        return "0.0"
+    }
+    s[0..e].clone()
+}
+
+pub fn parse_bool(text: str) -> Option<bool> {
+    if text == "true" || text == "1" {
+        .Some(true)
+    } else if text == "false" || text == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Count occurrences of `needle` in `s`.
+pub fn count_occurrences(s: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + needle.len() <= s.len() {
+        let found = s.find_from(needle, at) catch { std.NotFound { .. } => s.len() }
+        if found + needle.len() > s.len() {
+            return n
+        }
+        n = n + 1
+        at = found + needle.len()
+    }
+    n
+}
+
+/// Byte offset of the `n`th (0-based) occurrence of `needle`, or s.len().
+pub fn find_nth(s: str, needle: str, n: u64) -> u64 {
+    let k: u64 = 0
+    let at: u64 = 0
+    while k <= n {
+        let found = s.find_from(needle, at) catch { std.NotFound { .. } => return s.len() }
+        if k == n {
+            return found
+        }
+        at = found + needle.len()
+        k = k + 1
+    }
+    s.len()
+}
+
+/// Token estimator from §5.2: ceil(utf8_bytes / 4).
+pub fn token_estimate(text: str) -> u64 {
+    (text.len() + 3) / 4
+}
+
+/// Split content into exactly `count` lines, preserving empty trailing lines.
+pub fn split_keep_lines(text: str, count: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() && out.len() < count {
+        if i == text.len() || text.byte(i) == 0x0a {
+            out.push(text[start..i].clone())
+            start = i + 1
+            if i == text.len() {
+                break
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Number of lines in an inclusive "A-B" range string.
+pub fn range_line_count(range: str) -> u64 {
+    let dash = range.find("-") catch { std.NotFound { .. } => return 0 }
+    let a = parse_range_u64(range[0..dash]) ?? 0
+    let b = parse_range_u64(range[dash + 1..range.len()]) ?? 0
+    if b >= a { b - a + 1 } else { 0 }
+}
+
+pub fn parse_range_u64(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { _ => .None }
+}
+
+pub fn range_bounds(range: str) -> (u64, u64) {
+    let dash = range.find("-") catch { std.NotFound { .. } => return (0, 0) }
+    let a = parse_range_u64(range[0..dash]) ?? 0
+    let b = parse_range_u64(range[dash + 1..range.len()]) ?? 0
+    (a, b)
+}

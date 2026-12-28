@@ -1,0 +1,579 @@
+namespace agent_search
+
+pub struct ConfigState {
+    pub allow_escape: bool = false
+    pub allowed_roots: Vec<str> = Vec.new<str>()
+    pub cache_dir: Option<str> = .None
+    pub ignore_patterns: Vec<str> = Vec.new<str>()
+    pub warnings: Vec<str> = Vec.new<str>()
+}
+
+fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(r)
+}
+
+fn parse_toml(text: str) -> Option<toml.Value> {
+    try {
+        let v = toml.parse(text)?
+        .Some(v)
+    } catch { _ => .None }
+}
+
+fn table_keys(v: toml.Value) -> Vec<str> {
+    let keys = Vec.new<str>()
+    match v {
+        toml.Value.Table { entries } => {
+            for i in 0..entries.len() {
+                keys.push(entries[i].key.clone())
+            }
+        }
+        _ => {}
+    }
+    keys
+}
+
+fn add_warning(mut state: ConfigState, key: str) {
+    state.warnings.push("config_ignored:$key")
+}
+
+fn int_to_u64(v: toml.Value, key: str) -> Option<u64> {
+    let n = v.get_int(key) ?? -1
+    if n < 0 {
+        .None
+    } else {
+        .Some(n.to_u64())
+    }
+}
+
+fn string_array(v: toml.Value, key: str) -> Option<Vec<str>> {
+    let arr = v.get_array(key) ?? return .None
+    let out = Vec.new<str>()
+    for i in 0..arr.len() {
+        let item = arr[i]
+        match item {
+            toml.Value.Str { v: s } => out.push(s.clone()),
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+fn default_limit_for(command: str) -> Option<u64> {
+    if command == "glob" {
+        .Some(200)
+    } else if command == "read" {
+        .Some(0)
+    } else {
+        .None
+    }
+}
+
+fn user_config_path() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? return .None
+    let out = home.clone()
+    out.push("/.config/agent-search/config.toml")
+    .Some(out)
+}
+
+fn load_user_config(mut state: ConfigState) needs { std.sys.Env, std.sys.Fs } {
+    let path = user_config_path() ?? return
+    let text = read_optional_text(path) ?? return
+    let val = parse_toml(text) ?? return
+    let keys = table_keys(val)
+    for ki in 0..keys.len() {
+        let key = keys[ki]
+        if key == "allow_escape" {
+            let b = val.get_bool(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.allow_escape = b
+        } else if key == "allowed_roots" {
+            let arr = string_array(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.allowed_roots = arr
+        } else if key == "cache_dir" {
+            let s = val.get_str(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.cache_dir = .Some(s.clone())
+        } else if key == "ignore_patterns" {
+            let arr = string_array(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            for i in 0..arr.len() {
+                state.ignore_patterns.push(arr[i].clone())
+            }
+        } else if key == "limit" {
+            let n = int_to_u64(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            if n == 0 {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            // Store as a special pending key via cache? handled by apply_user_to_options
+            // Use state.ignore_patterns? No: we keep it in Options directly later.
+            // Encode in a separate pseudo-warning-free slot by writing into warnings-free field below.
+            // (applied through apply_user_values)
+            state.warnings.push("__user_limit:$n")
+        } else if key == "budget" {
+            let n = int_to_u64(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__user_budget:$n")
+        } else if key == "timeout_ms" {
+            let n = int_to_u64(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            if n == 0 {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__user_timeout_ms:$n")
+        } else if key == "hidden" {
+            let b = val.get_bool(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__user_hidden:${b}")
+        } else if key == "no_ignore" {
+            let b = val.get_bool(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__user_no_ignore:${b}")
+        } else if key == "follow" {
+            let b = val.get_bool(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__user_follow:${b}")
+        } else if key == "cache" {
+            let s = val.get_str(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            if s != "auto" && s != "read-only" && s != "off" {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__user_cache:$s")
+        } else if key == "min_confidence" {
+            let s = val.get_str(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            if s != "ast" && s != "type_hint" && s != "heuristic" && s != "inferred" {
+                add_warning(mut state, key.clone())
+            }
+        } else {
+            add_warning(mut state, key.clone())
+        }
+    }
+}
+
+fn load_repo_config(mut state: ConfigState, root: str, command: str) needs { std.sys.Fs } {
+    let path = root.clone()
+    path.push("/.agent-search.toml")
+    let text = read_optional_text(path) ?? return
+    let val = parse_toml(text) ?? return
+    let keys = table_keys(val)
+    for ki in 0..keys.len() {
+        let key = keys[ki]
+        if key == "limit" {
+            let n = int_to_u64(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            if n == 0 {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__repo_limit:$n")
+        } else if key == "budget" {
+            let n = int_to_u64(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__repo_budget:$n")
+        } else if key == "timeout_ms" {
+            let n = int_to_u64(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            if n == 0 {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            state.warnings.push("__repo_timeout_ms:$n")
+        } else if key == "ignore_patterns" {
+            let arr = string_array(val, key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            for i in 0..arr.len() {
+                state.ignore_patterns.push(arr[i].clone())
+            }
+        } else if key == "min_confidence" {
+            let s = val.get_str(key) ?? {
+                add_warning(mut state, key.clone())
+                continue
+            }
+            if s != "ast" && s != "type_hint" && s != "heuristic" && s != "inferred" {
+                add_warning(mut state, key.clone())
+            }
+        } else {
+            add_warning(mut state, key.clone())
+        }
+    }
+}
+
+/// Apply user/repo pending config values into Options, honoring precedence:
+/// CLI > env > repo > user > defaults handled by the caller ordering.
+pub fn apply_user_state(mut o: Options, state: ConfigState) {
+    o.user_allow_escape = state.allow_escape
+    o.user_allowed_roots = state.allowed_roots.clone()
+    if state.cache_dir is .Some(cd) {
+        if o.cache_dir is .None {
+            o.cache_dir = .Some(cd.clone())
+        }
+    }
+    for i in 0..state.ignore_patterns.len() {
+        let pat = state.ignore_patterns[i]
+        if !pat.starts_with("__") {
+            o.ignore_patterns.push(pat.clone())
+        }
+    }
+    for wi in 0..state.warnings.len() {
+        let w = state.warnings[wi]
+        if w.starts_with("__user_limit:") {
+            if !o.limit_set {
+                let n = parse_pending_u64(w, "__user_limit:".len())
+                if n is .Some(v) { o.limit = .Some(v) }
+            }
+        } else if w.starts_with("__user_budget:") {
+            if !o.budget_set {
+                let n = parse_pending_u64(w, "__user_budget:".len())
+                if n is .Some(v) { o.budget = .Some(v) }
+            }
+        } else if w.starts_with("__user_timeout_ms:") {
+            if !o.timeout_set {
+                let n = parse_pending_u64(w, "__user_timeout_ms:".len())
+                if n is .Some(v) {
+                    o.timeout_ms = v
+                }
+            }
+        } else if w.starts_with("__user_hidden:") {
+            if !o.hidden_set {
+                if w.ends_with(":true") { o.hidden = true }
+            }
+        } else if w.starts_with("__user_no_ignore:") {
+            if !o.no_ignore_set {
+                if w.ends_with(":true") { o.no_ignore = true }
+            }
+        } else if w.starts_with("__user_follow:") {
+            if !o.follow_set {
+                if w.ends_with(":true") { o.follow = true }
+            }
+        } else if w.starts_with("__user_cache:") {
+            if !o.cache_set {
+                if w.ends_with(":off") { o.cache = "off".clone() } else if w.ends_with(":read-only") { o.cache = "read-only".clone() } else { o.cache = "auto".clone() }
+            }
+        } else if !w.starts_with("__") {
+            o.config_warnings.push(w.clone())
+        }
+    }
+}
+
+fn parse_pending_u64(w: str, prefix_len: u64) -> Option<u64> {
+    let v = w[prefix_len..w.len()]
+    try { .Some(std.text.parse_u64(v)?) } catch { _ => .None }
+}
+
+pub fn apply_repo_state(mut o: Options, state: ConfigState) {
+    let current_limit: Option<u64> = if o.limit_set {
+        o.limit
+    } else if o.limit is .Some(v) {
+        .Some(v)
+    } else {
+        default_limit_for(o.command)
+    }
+    for wi in 0..state.warnings.len() {
+        let w = state.warnings[wi]
+        if w.starts_with("__repo_limit:") {
+            let n = parse_pending_u64(w, "__repo_limit:".len()) ?? 0
+            if !o.limit_set {
+                let allow = if current_limit is .Some(cur) {
+                    if cur == 0 { true } else { n < cur }
+                } else { true }
+                if allow {
+                    o.limit = .Some(n)
+                } else {
+                    o.config_warnings.push("config_ignored:limit".clone())
+                }
+            }
+        } else if w.starts_with("__repo_budget:") {
+            let n = parse_pending_u64(w, "__repo_budget:".len()) ?? 0
+            if !o.budget_set {
+                let allow = if o.budget is .Some(cur) {
+                    if cur == 0 { true } else { n < cur }
+                } else { true }
+                if allow {
+                    o.budget = .Some(n)
+                } else {
+                    o.config_warnings.push("config_ignored:budget".clone())
+                }
+            }
+        } else if w.starts_with("__repo_timeout_ms:") {
+            let n = parse_pending_u64(w, "__repo_timeout_ms:".len()) ?? 0
+            if !o.timeout_set {
+                if n < o.timeout_ms {
+                    o.timeout_ms = n
+                } else {
+                    o.config_warnings.push("config_ignored:timeout_ms".clone())
+                }
+            }
+        } else if w.starts_with("__repo_ignore:") {
+            // handled via state.ignore_patterns in apply_repo_patterns
+        } else if !w.starts_with("__") {
+            o.config_warnings.push(w.clone())
+        }
+    }
+}
+
+pub fn apply_repo_patterns(mut o: Options, state: ConfigState) {
+    for i in 0..state.ignore_patterns.len() {
+        let pat = state.ignore_patterns[i]
+        if !pat.starts_with("__") {
+            o.ignore_patterns.push(pat.clone())
+        }
+    }
+}
+
+fn parse_opt_u64(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { _ => .None }
+}
+
+/// Apply env vars (lower precedence than CLI, higher than configs).
+pub fn apply_env(mut o: Options) needs { std.sys.Env } {
+    let v = std.sys.Env.var("AGS_LIMIT")
+    if v is .Some(s) {
+        if !o.limit_set {
+            let n = parse_opt_u64(s) ?? 0
+            if n > 0 {
+                o.limit = .Some(n)
+            } else {
+                o.config_warnings.push("config_ignored:limit".clone())
+            }
+        }
+    }
+    let vb = std.sys.Env.var("AGS_BUDGET")
+    if vb is .Some(s) {
+        if !o.budget_set {
+            if parse_opt_u64(s) is .Some(n) {
+                o.budget = .Some(n)
+            } else {
+                o.config_warnings.push("config_ignored:budget".clone())
+            }
+        }
+    }
+    let vt = std.sys.Env.var("AGS_TIMEOUT_MS")
+    if vt is .Some(s) {
+        if !o.timeout_set {
+            let n = parse_opt_u64(s) ?? 0
+            if n > 0 {
+                o.timeout_ms = n
+                o.timeout_set = true
+            } else {
+                o.config_warnings.push("config_ignored:timeout_ms".clone())
+            }
+        }
+    }
+    let vh = std.sys.Env.var("AGS_HIDDEN")
+    if vh is .Some(s) {
+        if !o.hidden_set {
+            if parse_bool(s) is .Some(bv) {
+                o.hidden = bv
+            } else {
+                o.config_warnings.push("config_ignored:hidden".clone())
+            }
+        }
+    }
+    let vn = std.sys.Env.var("AGS_NO_IGNORE")
+    if vn is .Some(s) {
+        if !o.no_ignore_set {
+            if parse_bool(s) is .Some(bv) {
+                o.no_ignore = bv
+            } else {
+                o.config_warnings.push("config_ignored:no_ignore".clone())
+            }
+        }
+    }
+    let vf = std.sys.Env.var("AGS_FOLLOW")
+    if vf is .Some(s) {
+        if !o.follow_set {
+            if parse_bool(s) is .Some(bv) {
+                o.follow = bv
+            } else {
+                o.config_warnings.push("config_ignored:follow".clone())
+            }
+        }
+    }
+    let vc = std.sys.Env.var("AGS_CACHE")
+    if vc is .Some(s) {
+        if !o.cache_set {
+            if s == "auto" || s == "read-only" || s == "off" {
+                o.cache = "$s"
+            } else {
+                o.config_warnings.push("config_ignored:cache".clone())
+            }
+        }
+    }
+    let vcd = std.sys.Env.var("AGS_CACHE_DIR")
+    if vcd is .Some(s) {
+        if o.cache_dir is .None {
+            o.cache_dir = .Some(s.clone())
+        }
+    }
+}
+
+fn path_exists_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    st.kind is .Dir
+}
+
+fn path_exists_any(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+fn find_upward(start: str, marker: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start.clone()
+    loop {
+        let probe = cur.clone()
+        probe.push("/")
+        probe.push(marker)
+        if path_exists_any(probe) {
+            return .Some(cur.clone())
+        }
+        let parent = std.path.parent(cur) catch { std.NotFound { .. } => return .None }
+        if parent == cur {
+            return .None
+        }
+        cur = parent
+    }
+}
+
+pub fn resolve_explicit_root(raw: str, cwd: str) -> str needs { std.sys.Fs } fails { Error } {
+    let abs = abs_join(cwd, raw)
+    let resolved = try { std.sys.Fs.resolve(abs)? } catch {
+        std.sys.IoError { .. } => fail err_hint("ROOT_NOT_FOUND", "Root not found: $raw", "pass an existing directory to --root")
+    }
+    let st = try { std.sys.Fs.stat(resolved)? } catch {
+        std.sys.IoError { .. } => fail err_hint("ROOT_NOT_FOUND", "Root not found: $raw", "pass an existing directory to --root")
+    }
+    if st.kind is .Dir {
+        resolved
+    } else {
+        fail err_hint("ROOT_NOT_FOUND", "Root is not a directory: $raw", "pass an existing directory to --root")
+    }
+}
+
+pub fn resolve_root_value(o: Options, cwd: str) -> Option<str> needs { std.sys.Env } {
+    if o.root is .Some(r) {
+        return .Some(r.clone())
+    }
+    let env_root = std.sys.Env.var("AGENT_SEARCH_ROOT")
+    if env_root is .Some(r) {
+        if !r.is_empty() {
+            return .Some(r.clone())
+        }
+    }
+    let alias = std.sys.Env.var("AGS_ROOT")
+    if alias is .Some(r) {
+        if !r.is_empty() {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+fn has_vcs_marker_at(dir: str) -> bool needs { std.sys.Fs } {
+    if path_exists_any(abs_join(dir, ".git")) {
+        return true
+    }
+    if path_exists_any(abs_join(dir, ".hg")) {
+        return true
+    }
+    if path_exists_any(abs_join(dir, ".jj")) {
+        return true
+    }
+    false
+}
+
+fn find_upward_vcs(start: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start.clone()
+    loop {
+        if has_vcs_marker_at(cur) {
+            return .Some(cur.clone())
+        }
+        let parent = std.path.parent(cur) catch { std.NotFound { .. } => return .None }
+        if parent == cur {
+            return .None
+        }
+        cur = parent
+    }
+}
+
+/// Nearest VCS marker root, else nearest .agent-search.toml, else cwd.
+pub fn resolve_repo_base(cwd: str) -> str needs { std.sys.Fs } {
+    let vcs = find_upward_vcs(cwd)
+    if vcs is .Some(r) {
+        return r
+    }
+    let cfg = find_upward(cwd, ".agent-search.toml")
+    if cfg is .Some(r) {
+        return r
+    }
+    cwd.clone()
+}
+
+/// Auto root when no --root/env root is supplied.
+pub fn resolve_auto_root(cwd: str) -> str needs { std.sys.Fs } {
+    resolve_repo_base(cwd)
+}
+
+/// H2: an explicit root outside the cwd repository needs a matching allowed_roots entry.
+pub fn check_root_allowed(root: str, repo_base: str, allowed_roots: Vec<str>, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if is_under_abs(root, repo_base) {
+        return true
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    for i in 0..allowed_roots.len() {
+        let raw = allowed_roots[i]
+        let expanded = if raw.starts_with("~/") {
+            let s = home.clone()
+            s.push("/")
+            s.push(raw[2..raw.len()])
+            s
+        } else {
+            raw.clone()
+        }
+        let abs = abs_join(cwd, expanded)
+        let resolved: Option<str> = try { Option.Some(std.sys.Fs.resolve(abs)?) } catch { _ => .None }
+        if resolved is .Some(rp) {
+            if is_under_abs(root, rp) {
+                return true
+            }
+        }
+    }
+    false
+}

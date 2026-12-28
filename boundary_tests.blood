@@ -1,0 +1,23 @@
+namespace agent_search
+
+test "boundary ts" {
+    let lines = split_raw_lines("fn foo() {\n  let x = 1;\n  let y = 2;\n  return x + y;\n}\n\nfn bar() {\n  return 0;\n}\n")
+    let b = find_boundary(lines.clone(), 2)
+    dbg(b.verified)
+    dbg(b.unit_start)
+    dbg(b.unit_end)
+    assert b.verified
+    assert b.unit_start == 1
+    assert b.unit_end == 5
+}
+
+test "boundary py" {
+    let lines = split_raw_lines("def foo(x):\n    a = 1\n    b = 2\n    return a + b\n\ndef bar():\n    return 0\n")
+    let b = find_boundary(lines.clone(), 2)
+    dbg(b.verified)
+    dbg(b.unit_start)
+    dbg(b.unit_end)
+    assert b.verified
+    assert b.unit_start == 1
+    assert b.unit_end == 4
+}

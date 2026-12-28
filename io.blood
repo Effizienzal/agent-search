@@ -1,0 +1,119 @@
+namespace agent_search
+
+pub struct SpoolOutcome {
+    pub ok: bool = false
+    pub denied: bool = false
+    pub not_found: bool = false
+    pub special: bool = false
+    pub permission_denied: bool = false
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub total_bytes: u64 = 0
+    pub overflow: bool = false
+    pub hash: str = ""
+    pub lf_count: u64 = 0
+    pub crlf_count: u64 = 0
+    pub last_byte: u8 = 0
+    pub has_bytes: bool = false
+    pub stat: std.sys.Stat = std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+}
+
+/// Open one descriptor, stream the whole file through BLAKE3, and retain at
+/// most `spool_cap` bytes in memory.
+pub fn spool_file(path: str, spool_cap: u64) -> SpoolOutcome needs { std.sys.Fs } {
+    let fd_res: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, .Read)?) } catch {
+        e => {
+            let out = SpoolOutcome { ok: false }
+            match e.kind {
+                .Denied | .NotPermitted => {
+                    out.denied = true
+                    out.permission_denied = true
+                }
+                .NotFound => out.not_found = true,
+                .IsDir => out.special = true,
+                _ => out.denied = false,
+            }
+            return out
+        }
+    }
+    let fd = fd_res ?? return SpoolOutcome { ok: false }
+    let st_res: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat_fd(fd)?) } catch { _ => .None }
+    if st_res is .None {
+        std.sys.Fs.close_quiet(move fd)
+        return SpoolOutcome { ok: false }
+    }
+    let st = st_res ?? std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return SpoolOutcome { ok: false, special: true, stat: st }
+    }
+    let h = std.hash.Blake3.new()
+    let data = std.bytes.Bytes.with_capacity(if spool_cap < 65536 { spool_cap } else { 65536 })
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let total: u64 = 0
+    let overflow = false
+    let read_failed = false
+    let prev_cr = false
+    let lf_count: u64 = 0
+    let crlf_count: u64 = 0
+    let last_byte: u8 = 0
+    let has_bytes = false
+    loop {
+        chunk.clear()
+        let n: Option<u64> = try { Option.Some(std.sys.Fs.read_some(fd, mut chunk)?) } catch { _ => .None }
+        if n is .None {
+            read_failed = true
+            break
+        }
+        let got = n ?? 0
+        if got == 0 {
+            break
+        }
+        let view = chunk.view_of()
+        h.update(view)
+        for k in 0..view.len() {
+            let b = view[k]
+            if b == 0x0a {
+                if (k > 0 && view[k - 1] == 0x0d) || (k == 0 && prev_cr) {
+                    crlf_count = crlf_count + 1
+                } else {
+                    lf_count = lf_count + 1
+                }
+            }
+            prev_cr = b == 0x0d
+            last_byte = b
+            has_bytes = true
+        }
+        total = total + got
+        if data.len() < spool_cap {
+            let room = spool_cap - data.len()
+            if got <= room {
+                data.push_bytes(view)
+            } else {
+                data.push_bytes(view[0..room])
+                overflow = true
+            }
+        } else if got > 0 {
+            overflow = true
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if read_failed {
+        return SpoolOutcome { ok: false, stat: st, total_bytes: total }
+    }
+    let digest = h.finish()
+    let hash = ""
+    hash.push("b3:")
+    hash.push(bytes_hex(digest))
+    SpoolOutcome {
+        ok: true,
+        data: data,
+        total_bytes: total,
+        overflow: overflow,
+        hash: hash,
+        lf_count: lf_count,
+        crlf_count: crlf_count,
+        last_byte: last_byte,
+        has_bytes: has_bytes,
+        stat: st,
+    }
+}

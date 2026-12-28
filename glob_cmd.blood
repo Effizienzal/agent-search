@@ -1,0 +1,742 @@
+namespace agent_search
+
+fn normalize_ext(e: str) -> str {
+    let s = std.text.lower(e.trim())
+    if s.starts_with(".") {
+        s[1..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn type_exts(t: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let low = std.text.lower(t.trim())
+    if low == "ts" || low == "typescript" {
+        out.push("ts")
+        out.push("tsx")
+    } else if low == "js" || low == "javascript" {
+        out.push("js")
+        out.push("jsx")
+        out.push("mjs")
+        out.push("cjs")
+    } else if low == "py" || low == "python" {
+        out.push("py")
+        out.push("pyi")
+    } else if low == "go" {
+        out.push("go")
+    } else if low == "rs" || low == "rust" {
+        out.push("rs")
+    } else if low == "rb" || low == "ruby" {
+        out.push("rb")
+    } else {
+        out.push(normalize_ext(low))
+    }
+    out
+}
+
+fn ext_allowed(rel: str, o: Options) -> bool {
+    if o.ext_filter.len() == 0 && o.type_filter.len() == 0 {
+        return true
+    }
+    let ext = normalize_ext(path_extension(rel))
+    for i in 0..o.ext_filter.len() {
+        if normalize_ext(o.ext_filter[i]) == ext {
+            return true
+        }
+    }
+    for i in 0..o.type_filter.len() {
+        let exts = type_exts(o.type_filter[i])
+        for j in 0..exts.len() {
+            if exts[j] == ext {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn rel_under(parent: str, rel: str) -> bool {
+    if parent.is_empty() || parent == "." {
+        return true
+    }
+    if rel == parent {
+        return true
+    }
+    if rel.len() > parent.len() && rel.starts_with(parent) && rel.byte(parent.len()) == 0x2f {
+        return true
+    }
+    false
+}
+
+fn entry_matches(rel: str, is_dir: bool, pos: Vec<GlobPattern>, neg: Vec<GlobPattern>, hidden: bool) -> bool {
+    let gopts = GlobOptions { hidden: hidden }
+    let matched = if pos.len() == 0 {
+        !is_dir
+    } else {
+        let hit = false
+        for i in 0..pos.len() {
+            let p = pos[i]
+            if p.dir_only {
+                if is_dir && glob_matches(p, rel, true, gopts) {
+                    hit = true
+                }
+            } else if !is_dir && glob_matches(p, rel, false, gopts) {
+                hit = true
+            }
+        }
+        hit
+    }
+    if !matched {
+        return false
+    }
+    for i in 0..neg.len() {
+        if glob_matches(neg[i], rel, is_dir, gopts) {
+            return false
+        }
+        if !is_dir {
+            let k: u64 = 0
+            while k < rel.len() {
+                if rel.byte(k) == 0x2f {
+                    let anc = rel[0..k].clone()
+                    if glob_matches(neg[i], anc, true, gopts) {
+                        return false
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+    true
+}
+
+fn depth_ok(rel: str, o: Options) -> bool {
+    if !o.depth_set {
+        return true
+    }
+    let d = path_depth(rel)
+    if d < o.depth.min {
+        return false
+    }
+    if !o.depth.unbounded && d > o.depth.max {
+        return false
+    }
+    true
+}
+
+fn cmp_entry(a: WalkedEntry, b: WalkedEntry, mode: str) -> Ordering {
+    if mode == "mtime" {
+        if a.mtime_ns > b.mtime_ns {
+            return .Less
+        } else if a.mtime_ns < b.mtime_ns {
+            return .Greater
+        }
+    } else if mode == "size" {
+        if a.size > b.size {
+            return .Less
+        } else if a.size < b.size {
+            return .Greater
+        }
+    }
+    std.text.cmp(a.rel, b.rel)
+}
+
+fn cmp_tree_row(a: GlobTreeRow, b: GlobTreeRow) -> Ordering {
+    std.text.cmp(a.path, b.path)
+}
+
+fn render_row(r: GlobRow, fmt: str, style: str) -> str {
+    if fmt == "jsonl" {
+        let s = glob_row_json(r)
+        s.push("\n")
+        s
+    } else if fmt == "tsv" {
+        let s = glob_row_tsv(r)
+        s.push("\n")
+        s
+    } else {
+        let s = glob_row_text(r, style)
+        s.push("\n")
+        s
+    }
+}
+
+fn render_tree_row(r: GlobTreeRow, fmt: str) -> str {
+    if fmt == "jsonl" {
+        let s = glob_tree_json(r)
+        s.push("\n")
+        s
+    } else if fmt == "tsv" {
+        let s = glob_tree_tsv(r)
+        s.push("\n")
+        s
+    } else {
+        let s = glob_tree_text(r)
+        s.push("\n")
+        s
+    }
+}
+
+fn budget_fixed_bytes(m: OutputMeta, fmt: str, style: str) -> u64 {
+    if fmt == "jsonl" {
+        let s = meta_record_jsonl(m)
+        s.push("\n")
+        return s.len()
+    }
+    if fmt == "tsv" {
+        let s = "# meta: "
+        s.push(meta_json(m))
+        s.push("\n")
+        if m.cliffs is .Some(c) {
+            s.push("# cliffs: ")
+            s.push(c)
+            s.push("\n")
+        }
+        return s.len()
+    }
+    let s = footer_text(m, style)
+    s.push("\n")
+    let h = hint_for(m)
+    if h is .Some(hs) {
+        s.push(hs)
+        s.push("\n")
+    }
+    if m.cliffs is .Some(c) {
+        s.push("# cliffs: ")
+        s.push(c)
+        s.push("\n")
+    }
+    s.len()
+}
+
+fn write_stdout(s: str) -> () needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail map_io(e) }
+}
+
+fn write_stderr(s: str) -> () needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { e => fail map_io(e) }
+}
+
+fn emit_stats(o: Options, start_ns: u64, extra: str) needs { std.sys.Stdio } fails { Error } {
+    if o.stats {
+        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000
+        let line = "# stats: {\"elapsed_ms\":$elapsed_ms,\"cache_hit\":false,\"snapshot_id\":0"
+        if !extra.is_empty() {
+            line.push(",")
+            line.push(extra)
+        }
+        line.push("}\n")
+        write_stderr(line)?
+    }
+}
+
+fn sorted_warnings(base: Vec<str>) -> Vec<str> {
+    sort_dedup_warnings(base)
+}
+
+fn render_and_emit(o: Options, m: OutputMeta, rows: Vec<GlobRow>, tree_rows: Vec<GlobTreeRow>, tree_mode: bool) needs { std.sys.Stdio } fails { Error } {
+    let fmt = o.format ?? "tsv"
+    let style = o.render
+    if fmt == "jsonl" {
+        let out = ""
+        if tree_mode {
+            for i in 0..tree_rows.len() {
+                out.push(render_tree_row(tree_rows[i], fmt))
+            }
+        } else {
+            for i in 0..rows.len() {
+                out.push(render_row(rows[i], fmt, style))
+            }
+        }
+        out.push(meta_record_jsonl(m))
+        out.push("\n")
+        write_stdout(out)?
+    } else if fmt == "tsv" {
+        let out = ""
+        if tree_mode {
+            for i in 0..tree_rows.len() {
+                out.push(render_tree_row(tree_rows[i], fmt))
+            }
+        } else {
+            for i in 0..rows.len() {
+                out.push(render_row(rows[i], fmt, style))
+            }
+        }
+        if out.len() > 0 {
+            write_stdout(out)?
+        }
+        let err = "# meta: "
+        err.push(meta_json(m))
+        err.push("\n")
+        if m.cliffs is .Some(c) {
+            err.push("# cliffs: ")
+            err.push(c)
+            err.push("\n")
+        }
+        write_stderr(err)?
+    } else {
+        let out = ""
+        if tree_mode {
+            for i in 0..tree_rows.len() {
+                out.push(render_tree_row(tree_rows[i], fmt))
+            }
+        } else {
+            for i in 0..rows.len() {
+                out.push(render_row(rows[i], fmt, style))
+            }
+        }
+        out.push(footer_text(m, style))
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(m) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        if m.cliffs is .Some(c) {
+            out.push("# cliffs: ")
+            out.push(c)
+            out.push("\n")
+        }
+        write_stdout(out)?
+    }
+}
+
+fn has_control_in_rows(rows: Vec<GlobRow>) -> bool {
+    for i in 0..rows.len() {
+        if has_control(rows[i].path) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let started = std.perf.now_ns()
+    let pos = Vec.new<GlobPattern>()
+    let neg = Vec.new<GlobPattern>()
+    for ai in 0..o.args.len() {
+        if o.args[ai].is_empty() {
+            fail err_hint("INVALID_ARGS", "Empty glob pattern", "pass a non-empty pattern")
+        }
+        let pats = compile_glob(o.args[ai], false)
+        if pats.len() == 0 {
+            fail err_hint("INVALID_ARGS", "Invalid glob pattern: ${o.args[ai]}", "check braces and escapes")
+        }
+        for p in move pats {
+            if p.negate {
+                if p.dir_only {
+                    let q = p
+                    q.negate = true
+                    neg.push(q)
+                } else {
+                    let q = p
+                    q.negate = true
+                    neg.push(q)
+                }
+            } else {
+                pos.push(p)
+            }
+        }
+    }
+    for ei in 0..o.exclude.len() {
+        let pats = compile_glob(o.exclude[ei], false)
+        for p in move pats {
+            let q = p
+            q.negate = true
+            neg.push(q)
+        }
+    }
+    let opts = Options {
+        ..o
+    }
+    let st = WalkState { exclude_sensitive: false }
+    walk_tree(root, opts, mut st)
+    let counts_base = st.counts
+    let fmt = opts.format ?? "tsv"
+    let style = opts.render
+
+    if opts.tree_summary {
+        // Collect matching files.
+        let files = Vec.new<WalkedEntry>()
+        for i in 0..st.entries.len() {
+            let e = st.entries[i]
+            if e.is_dir {
+                continue
+            }
+            if !depth_ok(e.rel, opts) {
+                continue
+            }
+            if !entry_matches(e.rel, false, pos, neg, opts.hidden) {
+                continue
+            }
+            if !ext_allowed(e.rel, opts) {
+                continue
+            }
+            files.push(e.clone())
+        }
+        let parents = Vec.new<str>()
+        for i in 0..files.len() {
+            let par = dirname(files[i].rel)
+            if !parents.contains(par) {
+                parents.push(par)
+            }
+        }
+        let rows = Vec.new<GlobTreeRow>()
+        for pi in 0..parents.len() {
+            let par = parents[pi]
+            let n: u64 = 0
+            let bytes: u64 = 0
+            for fi in 0..files.len() {
+                if rel_under(par, files[fi].rel) {
+                    n = n + 1
+                    bytes = bytes + files[fi].size
+                }
+            }
+            rows.push(GlobTreeRow { path: par.clone(), files: n, bytes: bytes })
+        }
+        rows.sort_by { (a, b) -> Ordering => cmp_tree_row(a, b) }
+        let total_rows = rows.len()
+        let limit_eff: u64 = if opts.exhaustive { 0 } else { opts.limit ?? 0 }
+        let timed = st.timed_out
+        let completed = !timed
+        let timed_out = timed
+        let total_opt: Option<u64> = if timed { .None } else { .Some(total_rows) }
+        let warnings = opts.config_warnings.clone()
+        if timed {
+            warnings.push("cap_reached:timeout".clone())
+        }
+        let omitted: u64 = 0
+        let truncated = timed
+        let shown_rows = Vec.new<GlobTreeRow>()
+        if limit_eff > 0 && rows.len() > limit_eff {
+            for i in 0..limit_eff {
+                shown_rows.push(rows[i].clone())
+            }
+            for i in limit_eff..rows.len() {
+                omitted = omitted + rows[i].files
+            }
+            truncated = true
+        } else {
+            shown_rows = rows.clone()
+        }
+        let shown = shown_rows.len()
+        let budget_cut = false
+        if opts.budget is .Some(b) {
+            if b > 0 {
+                let fixed = OutputMeta {
+                    command: "glob".clone(),
+                    mode: "tree_summary".clone(),
+                    completed: completed,
+                    total: total_opt,
+                    shown: shown,
+                    files_scanned: st.entries_enumerated,
+                    truncated: truncated,
+                    omitted: omitted,
+                    timed_out: timed_out,
+                    skipped: counts_base,
+                    warnings: sort_dedup_warnings(warnings.clone()),
+                }
+                // Find the largest prefix of rows that fits.
+                let prefix = Vec.new<u64>()
+                prefix.push(0)
+                for i in 0..shown_rows.len() {
+                    let s = render_tree_row(shown_rows[i], fmt)
+                    prefix.push(prefix[i] + s.len())
+                }
+                let chosen = shown
+                let n = shown_rows.len()
+                loop {
+                    let cut = n < shown_rows.len()
+                    let omitted_n = omitted
+                    if cut {
+                        for i in n..shown_rows.len() {
+                            omitted_n = omitted_n + shown_rows[i].files
+                        }
+                    }
+                    let w = warnings.clone()
+                    if cut {
+                        w.push("cap_reached:budget".clone())
+                    }
+                    let m = OutputMeta {
+                        command: "glob".clone(),
+                        mode: "tree_summary".clone(),
+                        completed: completed,
+                        total: total_opt,
+                        shown: n,
+                        files_scanned: st.entries_enumerated,
+                        truncated: truncated || cut,
+                        omitted: omitted_n,
+                        timed_out: timed_out,
+                        skipped: counts_base,
+                        warnings: sort_dedup_warnings(w),
+                    }
+                    let est = (prefix[n] + budget_fixed_bytes(m, fmt, style) + 3) / 4
+                    if est <= b {
+                        chosen = n
+                        if cut {
+                            omitted = omitted_n
+                            truncated = true
+                            warnings.push("cap_reached:budget".clone())
+                            budget_cut = true
+                        }
+                        break
+                    }
+                    if n == 0 {
+                        fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+                    }
+                    n = n - 1
+                }
+                shown = chosen
+                if budget_cut {
+                    let kept = Vec.new<GlobTreeRow>()
+                    for i in 0..shown {
+                        kept.push(shown_rows[i].clone())
+                    }
+                    shown_rows = kept
+                    completed = true
+                    total_opt = .Some(total_rows)
+                }
+            }
+        }
+        if budget_cut && shown == 0 {
+            fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+        }
+        let meta = OutputMeta {
+            command: "glob".clone(),
+            mode: "tree_summary".clone(),
+            completed: completed,
+            total: total_opt,
+            shown: shown,
+            files_scanned: st.entries_enumerated,
+            truncated: truncated,
+            omitted: omitted,
+            timed_out: timed_out,
+            skipped: counts_base,
+            warnings: sorted_warnings(warnings),
+        }
+        if timed_out && shown == 0 {
+            fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")
+        }
+        render_and_emit(opts, meta, Vec.new<GlobRow>(), shown_rows, true)?
+        emit_stats(opts, started, "")?
+        if shown > 0 {
+            return 0
+        }
+        if completed {
+            return 1
+        }
+        return 0
+    }
+
+    // Entries mode.
+    let cand = Vec.new<u64>()
+    for i in 0..st.entries.len() {
+        let e = st.entries[i]
+        if !depth_ok(e.rel, opts) {
+            continue
+        }
+        if !entry_matches(e.rel, e.is_dir, pos, neg, opts.hidden) {
+            continue
+        }
+        if !e.is_dir && !ext_allowed(e.rel, opts) {
+            continue
+        }
+        cand.push(i)
+    }
+    let sort_mode = opts.sort ?? "path"
+    let entries = st.entries
+    if sort_mode == "mtime" || sort_mode == "size" {
+        cand.sort_by { (x, y) -> Ordering => cmp_entry(entries[x], entries[y], sort_mode) }
+    } else if sort_mode == "path" {
+        cand.sort_by { (x, y) -> Ordering => cmp_entry(entries[x], entries[y], "path") }
+    }
+    let total_cand = cand.len()
+    let timed = st.timed_out
+    let completed = !timed
+    let timed_out = timed
+    let total_opt: Option<u64> = if timed { .None } else { .Some(total_cand) }
+    let warnings = opts.config_warnings.clone()
+    if timed {
+        warnings.push("cap_reached:timeout".clone())
+    }
+    if sort_mode == "none" {
+        warnings.push("time_sensitive".clone())
+    }
+    let limit_eff: u64 = if opts.exhaustive { 0 } else { opts.limit ?? 0 }
+    let selected_idx = Vec.new<u64>()
+    let omitted: u64 = 0
+    let truncated = timed
+    if limit_eff > 0 && cand.len() > limit_eff {
+        for i in 0..limit_eff {
+            selected_idx.push(cand[i])
+        }
+        if sort_mode == "none" {
+            completed = false
+            total_opt = .None
+            truncated = true
+            omitted = 0
+        } else {
+            omitted = total_cand - limit_eff
+            truncated = true
+        }
+    } else {
+        for i in 0..cand.len() {
+            selected_idx.push(cand[i])
+        }
+    }
+    let files_scanned: u64 = if opts.metadata { 0 } else { st.entries_enumerated }
+    let counts_local = counts_base
+    let rows = Vec.new<GlobRow>()
+    for si in 0..selected_idx.len() {
+        let e = entries[selected_idx[si]]
+        // Filter --ext / --type also on directories? Ext applies files only; directories already allowed.
+        let meta_opt: Option<FileMeta> = .None
+        let skip_code: u8 = 0
+        if opts.metadata {
+            if e.is_dir {
+                skip_code = 0
+            } else if e.size > opts.max_file_bytes {
+                skip_code = 6
+            } else {
+                let sp = spool_file(e.abs, opts.max_file_bytes)
+                if !sp.ok {
+                    if sp.permission_denied || sp.denied {
+                        skip_code = 7
+                    } else if sp.not_found {
+                        skip_code = 1
+                    } else {
+                        skip_code = 1
+                    }
+                } else {
+                    files_scanned = files_scanned + 1
+                    let raw = sp.data.view_of()
+                    let src = decode_source(raw)
+                    let lines = line_count(src.text)
+                    let eol = if src.binary { "none".clone() } else { detect_eol(src.text) }
+                    let sens = e.sensitive || is_sensitive_path(e.rel)
+                    meta_opt = .Some(FileMeta {
+                        bytes: sp.total_bytes,
+                        lines: lines,
+                        lang: extension_lang(e.rel),
+                        encoding: src.encoding,
+                        eol: eol,
+                        hash: sp.hash,
+                        mtime_ns: e.mtime_ns,
+                        sensitive: sens,
+                    })
+                }
+            }
+        }
+        if skip_code != 0 {
+            skip_add(mut counts_local, skip_code)
+            if total_opt is .Some(_) {
+                let cur = total_opt ?? 0
+                if cur > 0 {
+                    total_opt = .Some(cur - 1)
+                }
+            }
+            continue
+        }
+        rows.push(GlobRow {
+            path: e.rel.clone(),
+            sensitive: e.sensitive || is_sensitive_path(e.rel),
+            metadata: meta_opt,
+        })
+    }
+    let counts = counts_local
+    if has_control_in_rows(rows) {
+        warnings.push("control_chars".clone())
+    }
+    let shown = rows.len()
+    let budget_cut = false
+    if opts.budget is .Some(b) {
+        if b > 0 {
+            let prefix = Vec.new<u64>()
+            prefix.push(0)
+            for i in 0..rows.len() {
+                let s = render_row(rows[i], fmt, style)
+                prefix.push(prefix[i] + s.len())
+            }
+            let n = rows.len()
+            loop {
+                let cut = n < rows.len()
+                let omitted_n = omitted + (rows.len() - n)
+                let w = warnings.clone()
+                if cut {
+                    w.push("cap_reached:budget".clone())
+                }
+                let m = OutputMeta {
+                    command: "glob".clone(),
+                    mode: "entries".clone(),
+                    completed: completed,
+                    total: total_opt,
+                    shown: n,
+                    files_scanned: files_scanned,
+                    truncated: truncated || cut,
+                    omitted: omitted_n,
+                    timed_out: timed_out,
+                    skipped: counts,
+                    warnings: sort_dedup_warnings(w),
+                }
+                let est = (prefix[n] + budget_fixed_bytes(m, fmt, style) + 3) / 4
+                if est <= b {
+                    if cut {
+                        omitted = omitted_n
+                        truncated = true
+                        warnings.push("cap_reached:budget".clone())
+                        budget_cut = true
+                        if total_opt is .Some(_) {
+                            // Keep exact total when scan completed; omitted stays total-shown.
+                        }
+                    }
+                    shown = n
+                    break
+                }
+                if n == 0 {
+                    fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+                }
+                n = n - 1
+            }
+        }
+    }
+    if budget_cut && shown == 0 {
+        fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+    }
+    let kept = Vec.new<GlobRow>()
+    for i in 0..shown {
+        kept.push(rows[i].clone())
+    }
+    let meta = OutputMeta {
+        command: "glob".clone(),
+        mode: "entries".clone(),
+        completed: completed,
+        total: total_opt,
+        shown: shown,
+        files_scanned: files_scanned,
+        truncated: truncated,
+        omitted: omitted,
+        timed_out: timed_out,
+        skipped: counts,
+        warnings: sorted_warnings(warnings),
+    }
+    if timed_out && shown == 0 {
+        fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")
+    }
+    if completed && total_opt is .Some(t) {
+        if t >= shown {
+            omitted = t - shown
+        } else {
+            omitted = 0
+        }
+    }
+    render_and_emit(opts, meta, kept, Vec.new<GlobTreeRow>(), false)?
+    emit_stats(opts, started, "")?
+    if shown > 0 {
+        return 0
+    }
+    if completed {
+        return 1
+    }
+    return 0
+}

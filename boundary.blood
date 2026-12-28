@@ -1,0 +1,198 @@
+namespace agent_search
+
+pub struct BoundaryResult {
+    pub verified: bool = false
+    pub unit_start: u64 = 0
+    pub unit_end: u64 = 0
+}
+
+fn line_indent(raw: str) -> u64 {
+    let s = strip_cr(raw)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x20 || b == 0x09 {
+            n = n + 1
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    n
+}
+
+/// 0 none, 1 '{', 2 '(', 3 '[', 4 ':'
+fn opener_kind(raw: str) -> u8 {
+    let s = strip_cr(raw).trim()
+    if s.is_empty() {
+        return 0
+    }
+    let last = s.byte(s.len() - 1)
+    if last == 0x7b {
+        1
+    } else if last == 0x28 {
+        2
+    } else if last == 0x5b {
+        3
+    } else if last == 0x3a {
+        4
+    } else {
+        0
+    }
+}
+
+fn strip_modifiers(s: str) -> str {
+    let cur = s.trim().clone()
+    loop {
+        let changed = false
+        for pref in ["pub ", "export ", "default ", "async ", "static ", "extern ", "unsafe ", "public ", "private ", "protected "] {
+            if cur.starts_with(pref) {
+                cur = cur[pref.len()..cur.len()].trim().clone()
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+fn is_decl_start(raw: str) -> bool {
+    let s = strip_modifiers(raw)
+    s.starts_with("def ")
+        || s.starts_with("fn ")
+        || s.starts_with("function ")
+        || s.starts_with("func ")
+        || s.starts_with("class ")
+        || s.starts_with("struct ")
+        || s.starts_with("interface ")
+        || s.starts_with("enum ")
+        || s.starts_with("impl ")
+        || s.starts_with("trait ")
+        || s.starts_with("type ")
+        || s.starts_with("module ")
+        || s.starts_with("namespace ")
+}
+
+fn count_byte(s: str, target: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            n = n + 1
+        }
+    }
+    n
+}
+
+fn closer_for(kind: u8) -> u8 {
+    if kind == 1 {
+        0x7d
+    } else if kind == 2 {
+        0x29
+    } else if kind == 3 {
+        0x5d
+    } else {
+        0x3a
+    }
+}
+
+fn open_for(kind: u8) -> u8 {
+    if kind == 1 {
+        0x7b
+    } else if kind == 2 {
+        0x28
+    } else if kind == 3 {
+        0x5b
+    } else {
+        0x3a
+    }
+}
+
+/// Tier-0 heuristic closure rule from §8.3.
+pub fn find_boundary(lines: Vec<str>, target_line: u64) -> BoundaryResult {
+    if target_line < 1 || target_line > lines.len() {
+        return BoundaryResult {}
+    }
+    let t_idx = target_line - 1
+    let target_raw = lines[t_idx]
+    let target_trim = strip_cr(target_raw).trim()
+    let target_indent = line_indent(target_raw)
+    let target_kind = opener_kind(target_raw)
+    let cand: i64 = -1
+    if target_kind != 0 || is_decl_start(target_trim) {
+        cand = t_idx.to_i64()
+    } else {
+        let i = t_idx
+        while i > 0 {
+            i = i - 1
+            let k = opener_kind(lines[i])
+            if k != 0 && line_indent(lines[i]) < target_indent {
+                cand = i.to_i64()
+                break
+            }
+        }
+    }
+    if cand < 0 {
+        return BoundaryResult {}
+    }
+    let ci = cand.to_u64()
+    let cand_raw = lines[ci]
+    let cand_indent = line_indent(cand_raw)
+    let kind = opener_kind(cand_raw)
+    if kind == 0 {
+        kind = 4
+    }
+    if kind == 4 {
+        let last = ci
+        let found = false
+        let i = ci + 1
+        while i < lines.len() {
+            let raw = lines[i]
+            let trim = strip_cr(raw).trim()
+            if trim.is_empty() {
+                i = i + 1
+                continue
+            }
+            if line_indent(raw) > cand_indent {
+                last = i
+                i = i + 1
+            } else {
+                break
+            }
+        }
+        if last > ci {
+            return BoundaryResult { verified: true, unit_start: ci + 1, unit_end: last + 1 }
+        }
+        return BoundaryResult {}
+    }
+    let o = open_for(kind)
+    let c = closer_for(kind)
+    let depth: i64 = count_byte(cand_raw, o).to_i64() - count_byte(cand_raw, c).to_i64()
+    if depth <= 0 {
+        return BoundaryResult { verified: true, unit_start: ci + 1, unit_end: ci + 1 }
+    }
+    let i = ci + 1
+    while i < lines.len() {
+        let raw = lines[i]
+        let trim = strip_cr(raw).trim()
+        if trim.is_empty() {
+            i = i + 1
+            continue
+        }
+        let ind = line_indent(raw)
+        if ind < cand_indent {
+            return BoundaryResult {}
+        }
+        depth = depth + count_byte(raw, o).to_i64() - count_byte(raw, c).to_i64()
+        if depth <= 0 {
+            if ind == cand_indent && trim.len() > 0 && trim.byte(0) == c {
+                return BoundaryResult { verified: true, unit_start: ci + 1, unit_end: i + 1 }
+            }
+            return BoundaryResult {}
+        }
+        i = i + 1
+    }
+    BoundaryResult {}
+}

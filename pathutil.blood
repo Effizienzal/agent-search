@@ -1,0 +1,330 @@
+namespace agent_search
+
+pub fn is_abs_path(p: str) -> bool {
+    p.len() > 0 && p.byte(0) == 0x2f
+}
+
+pub fn join_rel(parent: str, leaf: str) -> str {
+    if parent.is_empty() || parent == "." {
+        leaf.clone()
+    } else {
+        let out = parent.clone()
+        out.push("/")
+        out.push(leaf)
+        out
+    }
+}
+
+pub fn basename(p: str) -> str {
+    if p.is_empty() {
+        return ""
+    }
+    let end = p.len()
+    let i = end
+    let at: u64 = 0
+    let k: u64 = 0
+    while k < p.len() {
+        if p.byte(k) == 0x2f {
+            at = k + 1
+        }
+        k = k + 1
+    }
+    p[at..end].clone()
+}
+
+pub fn dirname(p: str) -> str {
+    let at = p.len()
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 0x2f {
+            at = i
+        }
+        i = i + 1
+    }
+    if at == p.len() {
+        "."
+    } else if at == 0 {
+        "/"
+    } else {
+        p[0..at].clone()
+    }
+}
+
+pub fn path_depth(rel: str) -> u64 {
+    if rel.is_empty() {
+        return 0
+    }
+    let n: u64 = 1
+    for i in 0..rel.len() {
+        if rel.byte(i) == 0x2f {
+            n = n + 1
+        }
+    }
+    n
+}
+
+pub fn path_extension(rel: str) -> str {
+    let base = basename(rel)
+    let at: u64 = base.len()
+    let i: u64 = 0
+    while i < base.len() {
+        if base.byte(i) == 0x2e {
+            at = i
+        }
+        i = i + 1
+    }
+    if at == base.len() || at == 0 {
+        ""
+    } else {
+        base[at + 1..base.len()].clone()
+    }
+}
+
+/// Lexically clean a relative POSIX path. Returns None when the path escapes root.
+pub fn clean_rel(p: str) -> Option<str> {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= p.len() {
+        let at_end = i == p.len()
+        if at_end || p.byte(i) == 0x2f {
+            if i > start {
+                let seg = p[start..i].clone()
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if parts.len() == 0 {
+                        return .None
+                    }
+                    if parts.len() > 0 {
+                        let _ = parts.pop() ?? ""
+                    }
+                } else {
+                    parts.push(seg)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let joined = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            joined.push("/")
+        }
+        joined.push(parts[i])
+    }
+    .Some(joined)
+}
+
+pub fn abs_join(base: str, rel: str) -> str {
+    if is_abs_path(rel) {
+        rel.clone()
+    } else {
+        let out = base.clone()
+        if !base.ends_with("/") {
+            out.push("/")
+        }
+        out.push(rel)
+        out
+    }
+}
+
+/// True when `path` equals `root` or lies beneath it (POSIX absolute paths).
+pub fn is_under_abs(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    let r = if root.ends_with("/") { root.clone() } else {
+        let t = root.clone()
+        t.push("/")
+        t
+    }
+    path.starts_with(r)
+}
+
+pub fn is_vcs_name(name: str) -> bool {
+    name == ".git" || name == ".svn" || name == ".hg" || name == ".jj"
+}
+
+pub fn has_vcs_segment(abs_path: str) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= abs_path.len() {
+        if i == abs_path.len() || abs_path.byte(i) == 0x2f {
+            if i > start {
+                let seg = abs_path[start..i]
+                if is_vcs_name(seg) {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn is_sensitive_path(rel: str) -> bool {
+    let base = basename(rel)
+    if base.is_empty() {
+        return false
+    }
+    if base == "credentials.json" || base == ".npmrc" || base == ".netrc" {
+        return true
+    }
+    if base.starts_with("id_rsa") || base.starts_with("id_ed25519") {
+        return true
+    }
+    if base.starts_with(".env") {
+        if base == ".env.example" || base == ".env.sample" || base == ".env.template" {
+            return false
+        }
+        return true
+    }
+    if base.ends_with(".pem") || base.ends_with(".key") || base.ends_with(".tfstate") {
+        return true
+    }
+    false
+}
+
+pub fn is_vcs_path(rel: str) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rel.len() {
+        if i == rel.len() || rel.byte(i) == 0x2f {
+            if i > start {
+                let seg = rel[start..i]
+                if is_vcs_name(seg) {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn normalize_abs_lexical(p: str) -> str {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= p.len() {
+        if i == p.len() || p.byte(i) == 0x2f {
+            if i > start {
+                let seg = p[start..i].clone()
+                if seg != "." {
+                    if seg == ".." {
+                        if parts.len() > 0 {
+                            let _ = parts.pop() ?? ""
+                        }
+                    } else {
+                        parts.push(seg)
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if parts.len() == 0 {
+        return "/".clone()
+    }
+    let out = "/"
+    for k in 0..parts.len() {
+        if k > 0 {
+            out.push("/")
+        }
+        out.push(parts[k])
+    }
+    out
+}
+
+pub fn expand_tilde(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" {
+        return std.sys.Env.var("HOME") ?? raw.clone()
+    }
+    if raw.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.is_empty() {
+            let out = home.clone()
+            out.push("/")
+            out.push(raw[2..raw.len()])
+            return out
+        }
+    }
+    raw.clone()
+}
+
+fn latin_decompose_base(c: u32) -> str {
+    // Map common precomposed Latin letters to base + combining mark so NFC and
+    // NFD respellings compare equal without folding plain unaccented letters.
+    let mark: u32 = 0
+    let base: u32 = c
+    if c == 0x00e1 || c == 0x00c1 { mark = 0x0301; base = if c == 0x00e1 { 0x65 - 4 + 0 } else { 0x41 } }
+    if c == 0x00e9 || c == 0x00c9 { mark = 0x0301; base = if c == 0x00e9 { 0x65 } else { 0x45 } }
+    if c == 0x00ed || c == 0x00cd { mark = 0x0301; base = if c == 0x00ed { 0x69 } else { 0x49 } }
+    if c == 0x00f3 || c == 0x00d3 { mark = 0x0301; base = if c == 0x00f3 { 0x6f } else { 0x4f } }
+    if c == 0x00fa || c == 0x00da { mark = 0x0301; base = if c == 0x00fa { 0x75 } else { 0x55 } }
+    if c == 0x00fd || c == 0x00dd { mark = 0x0301; base = if c == 0x00fd { 0x79 } else { 0x59 } }
+    if c == 0x00e0 || c == 0x00c0 { mark = 0x0300; base = if c == 0x00e0 { 0x61 } else { 0x41 } }
+    if c == 0x00e8 || c == 0x00c8 { mark = 0x0300; base = if c == 0x00e8 { 0x65 } else { 0x45 } }
+    if c == 0x00ec || c == 0x00cc { mark = 0x0300; base = if c == 0x00ec { 0x69 } else { 0x49 } }
+    if c == 0x00f2 || c == 0x00d2 { mark = 0x0300; base = if c == 0x00f2 { 0x6f } else { 0x4f } }
+    if c == 0x00f9 || c == 0x00d9 { mark = 0x0300; base = if c == 0x00f9 { 0x75 } else { 0x55 } }
+    if c == 0x00e2 || c == 0x00c2 { mark = 0x0302; base = if c == 0x00e2 { 0x61 } else { 0x41 } }
+    if c == 0x00ea || c == 0x00ca { mark = 0x0302; base = if c == 0x00ea { 0x65 } else { 0x45 } }
+    if c == 0x00ee || c == 0x00ce { mark = 0x0302; base = if c == 0x00ee { 0x69 } else { 0x49 } }
+    if c == 0x00f4 || c == 0x00d4 { mark = 0x0302; base = if c == 0x00f4 { 0x6f } else { 0x4f } }
+    if c == 0x00fb || c == 0x00db { mark = 0x0302; base = if c == 0x00fb { 0x75 } else { 0x55 } }
+    if c == 0x00e4 || c == 0x00c4 { mark = 0x0308; base = if c == 0x00e4 { 0x61 } else { 0x41 } }
+    if c == 0x00eb || c == 0x00cb { mark = 0x0308; base = if c == 0x00eb { 0x65 } else { 0x45 } }
+    if c == 0x00ef || c == 0x00cf { mark = 0x0308; base = if c == 0x00ef { 0x69 } else { 0x49 } }
+    if c == 0x00f6 || c == 0x00d6 { mark = 0x0308; base = if c == 0x00f6 { 0x6f } else { 0x4f } }
+    if c == 0x00fc || c == 0x00dc { mark = 0x0308; base = if c == 0x00fc { 0x75 } else { 0x55 } }
+    if c == 0x00ff || c == 0x0178 { mark = 0x0308; base = if c == 0x00ff { 0x79 } else { 0x59 } }
+    if c == 0x00e3 || c == 0x00c3 { mark = 0x0303; base = if c == 0x00e3 { 0x61 } else { 0x41 } }
+    if c == 0x00f5 || c == 0x00d5 { mark = 0x0303; base = if c == 0x00f5 { 0x6f } else { 0x4f } }
+    if c == 0x00f1 || c == 0x00d1 { mark = 0x0303; base = if c == 0x00f1 { 0x6e } else { 0x4e } }
+    if c == 0x00e5 || c == 0x00c5 { mark = 0x030a; base = if c == 0x00e5 { 0x61 } else { 0x41 } }
+    if c == 0x00e7 || c == 0x00c7 { mark = 0x0327; base = if c == 0x00e7 { 0x63 } else { 0x43 } }
+    if mark == 0 {
+        return std.text.from_scalar(c)
+    }
+    let out = std.text.from_scalar(base)
+    out.push(std.text.from_scalar(mark))
+    out
+}
+
+pub fn decompose_key(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c.to_u64().to_u32()
+        if c >= 0x00c0 && c <= 0x0178 {
+            out.push(latin_decompose_base(c))
+        } else {
+            out.push(s[i..i + d.len])
+        }
+        i = i + d.len
+    }
+    out
+}
+
+pub fn split_path_parts(rel: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rel.len() {
+        if i == rel.len() || rel.byte(i) == 0x2f {
+            if i > start {
+                out.push(rel[start..i].clone())
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
