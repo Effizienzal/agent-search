@@ -47,7 +47,7 @@ fn write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
 }
 
-fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let opts = opts_in
     let cmd_hint = opts.command.clone()
     let fmt_hint = raw_format_hint(args)
@@ -102,6 +102,13 @@ fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.
                     2
                 }
             }
+        } else if cmd == "find" {
+            try { run_find(move opts, root)? } catch {
+                e => {
+                    emit_error(e, cmd, fmt)
+                    2
+                }
+            }
         } else if cmd == "cache" {
             try { run_cache(move opts, root)? } catch {
                 e => {
@@ -128,7 +135,7 @@ fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.
     }
 }
 
-pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let parsed: Option<Options> = try { Option.Some(parse_args(args.clone())?) } catch {
         e => {
             emit_error(e, raw_command_hint(args), raw_format_hint(args))

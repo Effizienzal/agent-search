@@ -1,0 +1,1844 @@
+namespace agent_search
+
+// ---------------------------------------------------------------------------
+// find — adaptive retrieval controller (§8.4)
+// ---------------------------------------------------------------------------
+
+pub struct FindRow {
+    pub rank: u64 = 0
+    pub path: str = ""
+    pub line: u64 = 1
+    pub scope: Option<str> = .None
+    pub scope_method: str = "none"
+    pub score: f64 = 0.0
+    pub role: str = "unknown"
+    pub reasons: Vec<str> = Vec.new<str>()
+    pub snippet: Option<str> = .None
+    pub snippet_start: u64 = 1
+    pub expanded: Option<bool> = .None
+    pub complete_unit: Option<bool> = .None
+    pub reason: Option<str> = .None
+    pub truncated: bool = false
+    pub untrusted_repo_content: bool = false
+    pub metadata: Option<FileMeta> = .None
+}
+
+pub struct QueryTerm {
+    pub term: str = ""
+    pub variants: Vec<str> = Vec.new<str>()
+}
+
+pub struct FindCand {
+    pub rel: str = ""
+    pub abs: str = ""
+    pub size: u64 = 0
+    pub content: str = ""
+    pub have_content: bool = false
+    pub metadata: Option<FileMeta> = .None
+    pub path_tokens: Set<str> = Set.new<str>()
+    pub tokens: Set<str> = Set.new<str>()
+    pub token_lines: Map<str,u64> = Map.new<str,u64>()
+    pub content_anchor: u64 = 1
+    pub content_hit: bool = false
+    pub is_pred_only: bool = true
+}
+
+@derive(Copy)
+struct FindModTime {
+    pub ns: i64 = 0
+    pub relative: bool = false
+}
+
+@derive(Copy)
+struct FindScope {
+    pub found: bool = false
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+fn find_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn find_max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn find_normalize_ext(e: str) -> str {
+    let s = std.text.lower(e.trim())
+    if s.starts_with(".") {
+        s[1..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn find_type_exts(t: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let low = std.text.lower(t.trim())
+    if low == "ts" || low == "typescript" {
+        out.push("ts")
+        out.push("tsx")
+    } else if low == "js" || low == "javascript" {
+        out.push("js")
+        out.push("jsx")
+        out.push("mjs")
+        out.push("cjs")
+    } else if low == "py" || low == "python" {
+        out.push("py")
+        out.push("pyi")
+    } else if low == "go" {
+        out.push("go")
+    } else if low == "rs" || low == "rust" {
+        out.push("rs")
+    } else if low == "rb" || low == "ruby" {
+        out.push("rb")
+    } else {
+        out.push(find_normalize_ext(low))
+    }
+    out
+}
+
+fn find_ext_allowed(rel: str, o: Options) -> bool {
+    if o.ext_filter.len() == 0 && o.type_filter.len() == 0 {
+        return true
+    }
+    let ext = find_normalize_ext(path_extension(rel))
+    for i in 0..o.ext_filter.len() {
+        if find_normalize_ext(o.ext_filter[i]) == ext {
+            return true
+        }
+    }
+    for i in 0..o.type_filter.len() {
+        let exts = find_type_exts(o.type_filter[i])
+        for j in 0..exts.len() {
+            if exts[j] == ext {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_patterns_match(pats: Vec<GlobPattern>, rel: str, o: Options) -> bool {
+    let gopts = GlobOptions { hidden: o.hidden }
+    for i in 0..pats.len() {
+        if glob_matches(pats[i], rel, false, gopts) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_excluded(rel: str, neg: Vec<GlobPattern>, o: Options) -> bool {
+    let gopts = GlobOptions { hidden: o.hidden }
+    for i in 0..neg.len() {
+        if glob_matches(neg[i], rel, false, gopts) {
+            return true
+        }
+        let k: u64 = 0
+        while k < rel.len() {
+            if rel.byte(k) == 0x2f {
+                let anc = rel[0..k].clone()
+                if glob_matches(neg[i], anc, true, gopts) {
+                    return true
+                }
+            }
+            k = k + 1
+        }
+    }
+    false
+}
+
+fn find_depth_ok(rel: str, o: Options) -> bool {
+    if !o.depth_set {
+        return true
+    }
+    let d = path_depth(rel)
+    if d < o.depth.min {
+        return false
+    }
+    if !o.depth.unbounded && d > o.depth.max {
+        return false
+    }
+    true
+}
+
+fn find_size_ok(size: u64, o: Options) -> bool {
+    if !o.find_size_set {
+        return true
+    }
+    if size < o.find_size.min {
+        return false
+    }
+    if !o.find_size.unbounded && size > o.find_size.max {
+        return false
+    }
+    true
+}
+
+// ------------------------------- tokenization ------------------------------
+
+fn find_is_alnum_scalar(c: u32) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c >= 0x80
+}
+
+fn find_is_upper_byte(b: u8) -> bool {
+    b >= 0x41 && b <= 0x5a
+}
+
+fn find_is_lower_byte(b: u8) -> bool {
+    b >= 0x61 && b <= 0x7a
+}
+
+fn find_is_digit_byte(b: u8) -> bool {
+    b >= 0x30 && b <= 0x39
+}
+
+fn find_split_camel(seg: str, camel: bool, mut out: Vec<str>) {
+    if seg.is_empty() {
+        return
+    }
+    let whole = std.text.lower(seg)
+    out.push(whole.clone())
+    if !camel {
+        return
+    }
+    let start: u64 = 0
+    let i: u64 = 1
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if find_is_upper_byte(b) {
+            let prev = seg.byte(i - 1)
+            let prev_lower_digit = find_is_lower_byte(prev) || find_is_digit_byte(prev)
+            let prev_upper = find_is_upper_byte(prev)
+            let next_lower = i + 1 < seg.len() && find_is_lower_byte(seg.byte(i + 1))
+            if prev_lower_digit || (prev_upper && next_lower) {
+                if i > start {
+                    let piece = std.text.lower(seg[start..i])
+                    if !piece.is_empty() && piece != whole {
+                        out.push(piece)
+                    }
+                }
+                start = i
+            }
+        }
+        i = i + 1
+    }
+    if start < seg.len() {
+        let tail = std.text.lower(seg[start..seg.len()])
+        if !tail.is_empty() && tail != whole {
+            out.push(tail)
+        }
+    }
+}
+
+fn find_tokenize(s: str, camel: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let seg = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if find_is_alnum_scalar(c) {
+            seg.push(s[i..i + d.len])
+        } else if !seg.is_empty() {
+            find_split_camel(seg.clone(), camel, mut out)
+            seg.clear()
+        }
+        i = i + d.len
+    }
+    if !seg.is_empty() {
+        find_split_camel(seg.clone(), camel, mut out)
+    }
+    out
+}
+
+fn find_camel_for_rel(rel: str) -> bool {
+    let ext = std.text.lower(path_extension(rel))
+    !(ext == "py" || ext == "pyi")
+}
+
+// --------------------------- synonyms & stems ------------------------------
+
+pub fn find_synonym_group(term: str) -> u8 {
+    if term == "expire" || term == "expires" || term == "expiry" || term == "ttl" || term == "timeout" { 1 }
+    else if term == "auth" || term == "authentication" || term == "login" || term == "logout" { 2 }
+    else if term == "config" || term == "configuration" || term == "settings" { 3 }
+    else if term == "user" || term == "account" || term == "profile" { 4 }
+    else if term == "session" || term == "token" { 5 }
+    else if term == "error" || term == "failure" || term == "exception" { 6 }
+    else if term == "create" || term == "add" || term == "insert" { 7 }
+    else if term == "update" || term == "edit" || term == "modify" { 8 }
+    else if term == "delete" || term == "remove" { 9 }
+    else if term == "get" || term == "fetch" || term == "load" { 10 }
+    else if term == "validate" || term == "verify" || term == "check" { 11 }
+    else if term == "parse" || term == "decode" { 12 }
+    else if term == "encode" || term == "serialize" { 13 }
+    else if term == "cache" || term == "cached" { 14 }
+    else if term == "test" || term == "spec" { 15 }
+    else if term == "admin" || term == "administrator" { 16 }
+    else { 0 }
+}
+
+fn find_synonym_variants(term: str, mut out: Vec<str>) {
+    let g = find_synonym_group(term)
+    if g == 1 {
+        let xs = ["expire", "expires", "expiry", "ttl", "timeout"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 2 {
+        let xs = ["auth", "authentication", "login", "logout"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 3 {
+        let xs = ["config", "configuration", "settings"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 4 {
+        let xs = ["user", "account", "profile"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 5 {
+        let xs = ["session", "token"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 6 {
+        let xs = ["error", "failure", "exception"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 7 {
+        let xs = ["create", "add", "insert"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 8 {
+        let xs = ["update", "edit", "modify"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 9 {
+        let xs = ["delete", "remove"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 10 {
+        let xs = ["get", "fetch", "load"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 11 {
+        let xs = ["validate", "verify", "check"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 12 {
+        let xs = ["parse", "decode"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 13 {
+        let xs = ["encode", "serialize"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 14 {
+        let xs = ["cache", "cached"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 15 {
+        let xs = ["test", "spec"]
+        for x in xs { out.push(x.clone()) }
+    } else if g == 16 {
+        let xs = ["admin", "administrator"]
+        for x in xs { out.push(x.clone()) }
+    }
+}
+
+fn find_add_unique(mut out: Vec<str>, item: str) {
+    if item.is_empty() {
+        return
+    }
+    if !out.contains(item) {
+        out.push(item.clone())
+    }
+}
+
+fn find_stem_add(mut out: Vec<str>, item: str) {
+    if item.len() >= 2 && !out.contains(item) {
+        out.push(item.clone())
+    }
+}
+
+fn find_stems(t: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    find_stem_add(mut out, t.clone())
+    let n = t.len()
+    if t.ends_with("ies") && n > 3 {
+        let base = t[0..n - 3].clone()
+        let s = base.clone()
+        s.push("y")
+        find_stem_add(mut out, s)
+    }
+    if t.ends_with("es") && n > 2 {
+        find_stem_add(mut out, t[0..n - 2].clone())
+    }
+    if t.ends_with("s") && n > 1 && !t.ends_with("ss") {
+        find_stem_add(mut out, t[0..n - 1].clone())
+    }
+    if t.ends_with("ing") && n > 3 {
+        let base = t[0..n - 3].clone()
+        find_stem_add(mut out, base.clone())
+        let e = base.clone()
+        e.push("e")
+        find_stem_add(mut out, e)
+    }
+    if t.ends_with("ed") && n > 2 {
+        let base = t[0..n - 2].clone()
+        find_stem_add(mut out, base.clone())
+        let e = base.clone()
+        e.push("e")
+        find_stem_add(mut out, e)
+    }
+    out
+}
+
+fn find_stems_share(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if a[i] == b[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_expand_round(mut terms: Vec<QueryTerm>, vocab: Vec<str>) {
+    for ti in 0..terms.len() {
+        let sources = terms[ti].variants.clone()
+        for si in 0..sources.len() {
+            let v = sources[si]
+            let syns = Vec.new<str>()
+            find_synonym_variants(v, mut syns)
+            for xi in 0..syns.len() {
+                find_add_unique(mut terms[ti].variants, syns[xi].clone())
+            }
+            let vstems = find_stems(v)
+            for ki in 0..vocab.len() {
+                let cand = vocab[ki]
+                if cand == v {
+                    continue
+                }
+                let cstems = find_stems(cand)
+                if find_stems_share(vstems.clone(), cstems) {
+                    find_add_unique(mut terms[ti].variants, cand.clone())
+                }
+            }
+        }
+    }
+}
+
+fn find_term_present(c: FindCand, variants: Vec<str>) -> bool {
+    for i in 0..variants.len() {
+        let v = variants[i]
+        if c.path_tokens.contains(v) || c.tokens.contains(v) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_matched_count(c: FindCand, terms: Vec<QueryTerm>) -> u64 {
+    let matched: u64 = 0
+    for ti in 0..terms.len() {
+        if find_term_present(c, terms[ti].variants.clone()) {
+            matched = matched + 1
+        }
+    }
+    matched
+}
+
+fn find_positive_count(cands: Vec<FindCand>, terms: Vec<QueryTerm>) -> u64 {
+    let n: u64 = 0
+    for i in 0..cands.len() {
+        if find_matched_count(cands[i], terms.clone()) > 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+// ------------------------------ classification ------------------------------
+
+fn find_is_config_ext(rel: str) -> bool {
+    let ext = std.text.lower(path_extension(rel))
+    ext == "toml" || ext == "yaml" || ext == "yml" || ext == "json" || ext == "ini" || ext == "cfg" || ext == "conf"
+}
+
+fn find_is_test_path(rel: str) -> bool {
+    let base = std.text.lower(basename(rel))
+    if base.contains(".test.") || base.contains(".spec.") || base.contains("_test.") || base.starts_with("test_") || base.ends_with("_test") {
+        return true
+    }
+    let low = std.text.lower(rel)
+    low.contains("/tests/") || low.starts_with("tests/") || low.contains("/__tests__/") || low.starts_with("__tests__/")
+}
+
+fn find_trim_modifiers(raw: str) -> str {
+    let cur = strip_cr(raw).trim().clone()
+    loop {
+        let changed = false
+        for pref in ["pub ", "export ", "default ", "async ", "static ", "extern ", "unsafe ", "public ", "private ", "protected "] {
+            if cur.starts_with(pref) {
+                cur = cur[pref.len()..cur.len()].trim().clone()
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+fn find_is_def_line(raw: str) -> bool {
+    let s = find_trim_modifiers(raw)
+    s.starts_with("def ")
+        || s.starts_with("fn ")
+        || s.starts_with("function ")
+        || s.starts_with("func ")
+        || s.starts_with("class ")
+        || s.starts_with("struct ")
+        || s.starts_with("interface ")
+        || s.starts_with("enum ")
+        || s.starts_with("type ")
+        || s.starts_with("typedef ")
+        || s.starts_with("trait ")
+        || s.starts_with("impl ")
+        || s.starts_with("macro_rules!")
+        || ((s.starts_with("const ") || s.starts_with("let ") || s.starts_with("var ")) && (s.contains("= (") || s.contains("= function") || s.contains("= async") || s.contains("=>")));
+}
+
+fn find_is_comment_line(trimmed: str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with("#")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("*")
+        || trimmed.starts_with("--")
+        || trimmed.starts_with("<!--")
+}
+
+fn find_is_import_line(trimmed: str) -> bool {
+    trimmed.starts_with("import ")
+        || trimmed.starts_with("from ")
+        || trimmed.starts_with("require(")
+        || trimmed.starts_with("pub use ")
+        || trimmed.starts_with("use ")
+}
+
+fn find_classify_role(rel: str, raw_line: str) -> str {
+    let trimmed = strip_cr(raw_line).trim()
+    if trimmed.is_empty() {
+        return "unknown".clone()
+    }
+    if find_is_comment_line(trimmed) {
+        return "unknown".clone()
+    }
+    if find_is_def_line(trimmed) {
+        return "def".clone()
+    }
+    if trimmed.starts_with("typedef ")
+        || trimmed.starts_with("interface ")
+        || trimmed.starts_with("struct ")
+        || trimmed.starts_with("enum ")
+    {
+        return "def".clone()
+    }
+    if find_is_import_line(trimmed) {
+        return "use".clone()
+    }
+    if find_is_test_path(rel)
+        || trimmed.contains("#[test]")
+        || trimmed.contains("@Test")
+        || trimmed.contains("def test_")
+        || trimmed.contains("it(")
+        || trimmed.contains("test(")
+    {
+        return "test".clone()
+    }
+    if find_is_config_ext(rel) {
+        return "config".clone()
+    }
+    // Any string-only line is unknown; other code lines count as use.
+    if trimmed.starts_with("\"") || trimmed.starts_with("'") || trimmed.starts_with("`") {
+        return "unknown".clone()
+    }
+    "use".clone()
+}
+
+fn find_scope_range(lines: Vec<str>, anchor: u64) -> FindScope {
+    if anchor < 1 || anchor > lines.len() {
+        return FindScope {}
+    }
+    let a_idx = anchor - 1
+    let start_idx: i64 = -1
+    let i = a_idx
+    loop {
+        if find_is_def_line(lines[i]) {
+            start_idx = i.to_i64()
+            break
+        }
+        if i == 0 {
+            break
+        }
+        i = i - 1
+    }
+    if start_idx < 0 {
+        return FindScope {}
+    }
+    let si = start_idx.to_u64()
+    let start_indent: u64 = 0
+    let sraw = strip_cr(lines[si])
+    let k: u64 = 0
+    while k < sraw.len() {
+        let b = sraw.byte(k)
+        if b == 0x20 || b == 0x09 {
+            start_indent = start_indent + 1
+            k = k + 1
+        } else {
+            break
+        }
+    }
+    let end_idx = lines.len() - 1
+    let j = si + 1
+    while j < lines.len() {
+        if find_is_def_line(lines[j]) {
+            let raw = strip_cr(lines[j])
+            let ind: u64 = 0
+            let q: u64 = 0
+            while q < raw.len() {
+                let b = raw.byte(q)
+                if b == 0x20 || b == 0x09 {
+                    ind = ind + 1
+                    q = q + 1
+                } else {
+                    break
+                }
+            }
+            if ind <= start_indent {
+                end_idx = j - 1
+                break
+            }
+        }
+        j = j + 1
+    }
+    FindScope { found: true, start: si + 1, end: end_idx + 1 }
+}
+
+// ------------------------------- regex/text --------------------------------
+
+fn find_compile_regex(pat: str) -> regex.Matcher fails { Error } {
+    let res: Option<regex.Matcher> = try {
+        Option.Some(regex.Matcher.compile(pat, regex.CompileOptions {})?)
+    } catch {
+        _ => .None
+    }
+    if res is .Some(m) {
+        m
+    } else {
+        fail err_hint("INVALID_REGEX", "Invalid regular expression: $pat", "check the regex syntax")
+    }
+}
+
+fn find_line_any_match(filters: Vec<str>, matchers: Vec<regex.Matcher>, regex_mode: bool, line: str) -> bool {
+    for pi in 0..filters.len() {
+        if regex_mode {
+            if regex.is_match(matchers[pi], line) {
+                return true
+            }
+        } else if line.contains(filters[pi]) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_line_all_match(filters: Vec<str>, matchers: Vec<regex.Matcher>, regex_mode: bool, line: str) -> bool {
+    for pi in 0..filters.len() {
+        if regex_mode {
+            if !regex.is_match(matchers[pi], line) {
+                return false
+            }
+        } else if !line.contains(filters[pi]) {
+            return false
+        }
+    }
+    true
+}
+
+fn find_file_all_match(filters: Vec<str>, matchers: Vec<regex.Matcher>, regex_mode: bool, text: str) -> bool {
+    for pi in 0..filters.len() {
+        if regex_mode {
+            if !regex.is_match(matchers[pi], text) {
+                return false
+            }
+        } else if !text.contains(filters[pi]) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+struct FindContentCheck {
+    pub ok: bool = false
+    pub anchor: u64 = 1
+}
+
+fn find_check_content(lines: Vec<str>, text: str, filters: Vec<str>, matchers: Vec<regex.Matcher>, regex_mode: bool, same_line: bool) -> FindContentCheck {
+    if filters.len() == 0 {
+        return FindContentCheck { ok: true, anchor: 1 }
+    }
+    if same_line {
+        for li in 0..lines.len() {
+            let line = strip_cr(lines[li])
+            if find_line_all_match(filters, matchers, regex_mode, line) {
+                return FindContentCheck { ok: true, anchor: li + 1 }
+            }
+        }
+        return FindContentCheck { ok: false, anchor: 1 }
+    }
+    if !find_file_all_match(filters, matchers, regex_mode, text) {
+        return FindContentCheck { ok: false, anchor: 1 }
+    }
+    let anchor: u64 = 1
+    let found = false
+    for li in 0..lines.len() {
+        let line = strip_cr(lines[li])
+        if find_line_any_match(filters, matchers, regex_mode, line) {
+            anchor = li + 1
+            found = true
+            break
+        }
+    }
+    if !found {
+        anchor = 1
+    }
+    FindContentCheck { ok: true, anchor: anchor }
+}
+
+// ----------------------------- time & git -----------------------------------
+
+fn find_is_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x30 || b > 0x39 {
+            return false
+        }
+    }
+    true
+}
+
+fn find_parse_modified_since(spec: str) -> FindModTime needs { std.sys.Clock } fails { Error } {
+    let s = spec.trim()
+    if s.is_empty() {
+        fail err_hint("INVALID_ARGS", "Invalid --modified-since: empty", "use 7d, YYYY-MM-DD, or @epoch")
+    }
+    if s.starts_with("@") {
+        let rest = s[1..s.len()].clone()
+        if !find_is_digits(rest) {
+            fail err_hint("INVALID_ARGS", "Invalid --modified-since epoch: $spec", "use @<unix-seconds>")
+        }
+        let secs = parse_u64_arg(rest, "--modified-since")?
+        if secs > 9223372036 {
+            fail err_hint("INVALID_ARGS", "Invalid --modified-since epoch: $spec", "epoch is out of supported range")
+        }
+        return FindModTime { ns: secs.to_i64() * 1000000000, relative: false }
+    }
+    if s.len() >= 2 {
+        let last_b = s.byte(s.len() - 1)
+        let is_unit = last_b == 0x64 || last_b == 0x68 || last_b == 0x6d || last_b == 0x73
+        if is_unit {
+            let num = s[0..s.len() - 1].clone()
+            if find_is_digits(num) {
+                let n = parse_u64_arg(num, "--modified-since")?
+                let mult: u64 = if last_b == 0x64 { 86400 } else if last_b == 0x68 { 3600 } else if last_b == 0x6d { 60 } else { 1 }
+                let total_secs = n * mult
+                if total_secs > 9223372036 {
+                    return FindModTime { ns: -9223372036854775807, relative: true }
+                }
+                let age_ns = total_secs * 1000000000
+                let now = std.time.wall_ns()
+                return FindModTime { ns: now - age_ns.to_i64(), relative: true }
+            }
+        }
+    }
+    // ISO date YYYY-MM-DD (or full RFC3339).
+    let parsed_date = try { Option.Some(std.time.parse_date(s)?) } catch { _ => .None }
+    if parsed_date is .Some(d) {
+        let days = std.time.days_from_civil(d)
+        let secs = days * 86400
+        return FindModTime { ns: secs * 1000000000, relative: false }
+    }
+    let parsed_ts = try { Option.Some(std.time.parse_rfc3339(s)?) } catch { _ => .None }
+    if parsed_ts is .Some(ts) {
+        let ns = ts.ns
+        return FindModTime { ns: ns, relative: false }
+    }
+    fail err_hint("INVALID_ARGS", "Invalid --modified-since: $spec", "use 7d, YYYY-MM-DD, or @epoch")
+}
+
+fn find_git_stdout(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        _ => .None
+    }
+    if out is .Some(o) {
+        .Some(o.stdout.clone())
+    } else {
+        .None
+    }
+}
+
+fn find_git_changed(root: str, base: str) -> Vec<str> needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("diff".clone())
+    args.push("--name-only".clone())
+    args.push(base.clone())
+    let out = find_git_stdout(root, args)
+    let paths = Vec.new<str>()
+    if out is .Some(text) {
+        let lines = split_raw_lines(text)
+        for i in 0..lines.len() {
+            let p = strip_cr(lines[i]).trim()
+            if !p.is_empty() {
+                paths.push(p.clone())
+            }
+        }
+    }
+    paths
+}
+
+fn find_git_commit_ns(root: str, rel: str) -> Option<i64> needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("log".clone())
+    args.push("-1".clone())
+    args.push("--format=%ct".clone())
+    args.push("--".clone())
+    args.push(rel.clone())
+    let out = find_git_stdout(root, args)
+    if out is .Some(text) {
+        let t = text.trim()
+        if find_is_digits(t) {
+            let secs = parse_range_u64(t)
+            if secs is .Some(s) {
+                return .Some(s.to_i64() * 1000000000)
+            }
+        }
+    }
+    .None
+}
+
+// ------------------------------ row rendering -------------------------------
+
+fn find_reasons_csv(items: Vec<str>) -> str {
+    if items.len() == 0 {
+        return "-"
+    }
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let s = items[i]
+        for j in 0..s.len() {
+            let b = s.byte(j)
+            if b == 0x5c || b == 0x2c {
+                out.push("\\")
+            }
+            out.push(s[j..j + 1])
+        }
+    }
+    out
+}
+
+fn find_opt_bool_json(o: Option<bool>) -> str {
+    if o is .Some(b) {
+        json_bool(b)
+    } else {
+        "null".clone()
+    }
+}
+
+fn find_opt_bool_tsv(o: Option<bool>) -> str {
+    if o is .Some(b) {
+        json_bool(b)
+    } else {
+        "-".clone()
+    }
+}
+
+fn find_opt_str_tsv(o: Option<str>) -> str {
+    if o is .Some(v) {
+        if v.is_empty() {
+            "-".clone()
+        } else {
+            ctl_escape(v)
+        }
+    } else {
+        "-".clone()
+    }
+}
+
+pub fn find_row_json(r: FindRow) -> str {
+    let out = "{\"v\":1,\"type\":\"find\",\"rank\":${r.rank},\"path\":"
+    out.push(json_str(r.path))
+    out.push(",\"line\":${r.line},\"scope\":")
+    out.push(json_opt_str(r.scope))
+    out.push(",\"scope_method\":")
+    out.push(json_str(r.scope_method))
+    out.push(",\"score\":")
+    out.push(f64_json(r.score))
+    out.push(",\"role\":")
+    out.push(json_str(r.role))
+    out.push(",\"reasons\":")
+    out.push(json_str_array(r.reasons))
+    out.push(",\"snippet\":")
+    out.push(json_opt_str(r.snippet))
+    out.push(",\"expanded\":")
+    out.push(find_opt_bool_json(r.expanded))
+    out.push(",\"complete_unit\":")
+    out.push(find_opt_bool_json(r.complete_unit))
+    out.push(",\"reason\":")
+    out.push(json_opt_str(r.reason))
+    out.push(",\"truncated\":")
+    out.push(json_bool(r.truncated))
+    out.push(",\"untrusted_repo_content\":")
+    out.push(json_bool(r.untrusted_repo_content))
+    out.push(",\"metadata\":")
+    out.push(metadata_json(r.metadata))
+    out.push("}")
+    out
+}
+
+pub fn find_row_tsv(r: FindRow) -> str {
+    let out = "${r.rank}\t"
+    out.push(ctl_escape(r.path))
+    out.push("\t${r.line}\t")
+    out.push(find_opt_str_tsv(r.scope))
+    out.push("\t")
+    out.push(ctl_escape(r.scope_method))
+    out.push("\t")
+    out.push(f64_6(r.score))
+    out.push("\t")
+    out.push(ctl_escape(r.role))
+    out.push("\t")
+    out.push(find_reasons_csv(r.reasons))
+    out.push("\t")
+    out.push(find_opt_str_tsv(r.snippet))
+    out.push("\t")
+    out.push(json_bool(r.untrusted_repo_content))
+    out.push("\t")
+    out.push(find_opt_bool_tsv(r.expanded))
+    out.push("\t")
+    out.push(find_opt_bool_tsv(r.complete_unit))
+    out.push("\t")
+    out.push(find_opt_str_tsv(r.reason))
+    out.push("\t")
+    out.push(json_bool(r.truncated))
+    out.push("\t")
+    out.push(metadata_tsv(r.metadata))
+    out
+}
+
+pub fn find_row_text(r: FindRow, style: str) -> str {
+    let out = "${r.rank}. "
+    out.push(ctl_escape(r.path))
+    out.push(":${r.line} score=")
+    out.push(f64_6(r.score))
+    out.push(" [")
+    out.push(ctl_escape(r.role))
+    out.push("]")
+    if style == "grammar" {
+        if r.metadata is .Some(mt) {
+            out.push(";meta=")
+            out.push(metadata_text_parts(mt))
+        }
+    }
+    out.push("\n")
+    if r.snippet is .Some(snippet) {
+        if !snippet.is_empty() {
+            let id = marker_id(snippet)
+            let lines = split_raw_lines(snippet)
+            let rendered = ""
+            for i in 0..lines.len() {
+                if i > 0 {
+                    rendered.push("\n")
+                }
+                rendered.push("${r.snippet_start + i}:")
+                rendered.push(lines[i])
+            }
+            out.push(wrap_untrusted_with_id(rendered, id))
+            out.push("\n")
+        }
+    }
+    if style != "grammar" {
+        if r.metadata is .Some(mt) {
+            out.push("meta: ")
+            out.push(metadata_text_parts(mt))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn find_render_row(r: FindRow, fmt: str, style: str) -> str {
+    if fmt == "jsonl" {
+        let s = find_row_json(r)
+        s.push("\n")
+        s
+    } else if fmt == "tsv" {
+        let s = find_row_tsv(r)
+        s.push("\n")
+        s
+    } else {
+        find_row_text(r, style)
+    }
+}
+
+// ------------------------------ output helpers ------------------------------
+
+fn find_budget_fixed_bytes(m: OutputMeta, fmt: str, style: str, no_hints: bool, quiet: bool) -> u64 {
+    if fmt == "jsonl" {
+        let s = meta_record_jsonl(m)
+        s.push("\n")
+        return s.len()
+    }
+    if fmt == "tsv" {
+        let s = "# meta: "
+        s.push(meta_json(m))
+        s.push("\n")
+        if m.cliffs is .Some(c) {
+            s.push("# cliffs: ")
+            s.push(c)
+            s.push("\n")
+        }
+        return s.len()
+    }
+    let s = footer_text(m, style)
+    s.push("\n")
+    if !no_hints && !quiet {
+        if hint_for(m) is .Some(hs) {
+            s.push(hs)
+            s.push("\n")
+        }
+    }
+    if m.cliffs is .Some(c) {
+        s.push("# cliffs: ")
+        s.push(c)
+        s.push("\n")
+    }
+    s.len()
+}
+
+fn find_write_stdout(s: str) -> () needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail map_io(e) }
+}
+
+fn find_write_stderr(s: str) -> () needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { e => fail map_io(e) }
+}
+
+fn find_emit_stats(o: Options, start_ns: u64) needs { std.sys.Stdio } fails { Error } {
+    if o.stats {
+        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000
+        let line = "# stats: {\"elapsed_ms\":$elapsed_ms,\"cache_hit\":false,\"snapshot_id\":0}\n"
+        find_write_stderr(line)?
+    }
+}
+
+fn find_render_and_emit(o: Options, m: OutputMeta, rows: Vec<FindRow>) needs { std.sys.Stdio } fails { Error } {
+    let fmt = o.format ?? "tsv"
+    let style = o.render
+    if fmt == "jsonl" {
+        let out = ""
+        for i in 0..rows.len() {
+            out.push(find_render_row(rows[i], fmt, style))
+        }
+        out.push(meta_record_jsonl(m))
+        out.push("\n")
+        find_write_stdout(out)?
+    } else if fmt == "tsv" {
+        let out = ""
+        for i in 0..rows.len() {
+            out.push(find_render_row(rows[i], fmt, style))
+        }
+        if out.len() > 0 {
+            find_write_stdout(out)?
+        }
+        let err = "# meta: "
+        err.push(meta_json(m))
+        err.push("\n")
+        if m.cliffs is .Some(c) {
+            err.push("# cliffs: ")
+            err.push(c)
+            err.push("\n")
+        }
+        find_write_stderr(err)?
+    } else {
+        let out = ""
+        for i in 0..rows.len() {
+            out.push(find_render_row(rows[i], fmt, style))
+        }
+        out.push(footer_text(m, style))
+        out.push("\n")
+        if !o.no_hints && !o.quiet {
+            if hint_for(m) is .Some(hs) {
+                out.push(hs)
+                out.push("\n")
+            }
+        }
+        if m.cliffs is .Some(c) {
+            out.push("# cliffs: ")
+            out.push(c)
+            out.push("\n")
+        }
+        find_write_stdout(out)?
+    }
+}
+
+// ------------------------------ candidate prep ------------------------------
+
+fn find_is_minified(text: str) -> bool {
+    let n = line_count(text)
+    if n == 0 {
+        return false
+    }
+    text.len() / n > 110
+}
+
+fn find_tokens_add(mut s: Set<str>, toks: Vec<str>, mut vocab: Vec<str>) {
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if !s.contains(t) {
+            s.insert(t.clone())
+        }
+        vocab.push(t.clone())
+    }
+}
+
+fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers: Vec<regex.Matcher>, mut warnings: Vec<str>, mut counts: SkipCounts, mut files_scanned: u64, mut vocab: Vec<str>) -> Option<FindCand> needs { std.sys.Fs } {
+    let has_query = o.args.len() > 0
+    let has_content_preds = o.content_filters.len() > 0
+    let level = if o.level_bits == 0 { 1 } else { o.level_bits }
+    let need_snippet = level >= 2
+    let need_content = has_query || has_content_preds || need_snippet
+    let need_open = need_content || o.metadata
+    if !need_open {
+        return .Some(FindCand {
+            rel: e.rel.clone(),
+            abs: e.abs.clone(),
+            size: e.size,
+            is_pred_only: true,
+        })
+    }
+    if e.size > o.max_file_bytes {
+        skip_add(mut counts, 6)
+        return .None
+    }
+    let sp = spool_file(e.abs, o.max_file_bytes)
+    if !sp.ok {
+        if sp.permission_denied || sp.denied {
+            skip_add(mut counts, 7)
+        } else {
+            skip_add(mut counts, 1)
+        }
+        return .None
+    }
+    if sp.overflow || sp.total_bytes > o.max_file_bytes {
+        skip_add(mut counts, 6)
+        return .None
+    }
+    files_scanned = files_scanned + 1
+    let raw = sp.data.view_of()
+    let src = decode_source(raw)
+    if need_content && src.binary {
+        skip_add(mut counts, 5)
+        return .None
+    }
+    if need_content && !o.no_ignore && find_is_minified(src.text) {
+        skip_add(mut counts, 4)
+        return .None
+    }
+    if src.fallback {
+        warnings.push("fallback:encoding".clone())
+    }
+    let lines = split_raw_lines(src.text)
+    let sens = e.sensitive || is_sensitive_path(e.rel)
+    let meta_opt: Option<FileMeta> = if o.metadata {
+        .Some(FileMeta {
+            bytes: sp.total_bytes,
+            lines: line_count(src.text),
+            lang: extension_lang(e.rel),
+            encoding: src.encoding,
+            eol: if src.binary { "none".clone() } else { detect_eol(src.text) },
+            hash: sp.hash,
+            mtime_ns: e.mtime_ns,
+            sensitive: sens,
+        })
+    } else {
+        .None
+    }
+    let c = FindCand {
+        rel: e.rel.clone(),
+        abs: e.abs.clone(),
+        size: e.size,
+        content: src.text.clone(),
+        have_content: true,
+        metadata: meta_opt,
+        is_pred_only: !has_query && !has_content_preds,
+    }
+    if has_content_preds {
+        let check = find_check_content(lines.clone(), src.text, o.content_filters.clone(), matchers.clone(), o.content_regex, o.content_same_line)
+        if !check.ok {
+            return .None
+        }
+        c.content_hit = true
+        c.content_anchor = check.anchor
+    }
+    if need_content {
+        let camel = find_camel_for_rel(e.rel)
+        let ptoks = find_tokenize(e.rel, camel)
+        for pi in 0..ptoks.len() {
+            let t = ptoks[pi]
+            if !c.path_tokens.contains(t) {
+                c.path_tokens.insert(t.clone())
+            }
+            vocab.push(t.clone())
+        }
+        for li in 0..lines.len() {
+            let line_toks = find_tokenize(strip_cr(lines[li]), camel)
+            for ti in 0..line_toks.len() {
+                let tok = line_toks[ti]
+                if !c.tokens.contains(tok) {
+                    c.tokens.insert(tok.clone())
+                    c.token_lines.insert(tok.clone(), li + 1)
+                }
+                vocab.push(tok.clone())
+            }
+        }
+    }
+    .Some(c)
+}
+
+// ------------------------------ row building --------------------------------
+
+fn find_anchor_for_query(c: FindCand, terms: Vec<QueryTerm>) -> u64 {
+    let best = std.u64.MAX
+    for ti in 0..terms.len() {
+        let vars = terms[ti].variants
+        for vi in 0..vars.len() {
+            if c.token_lines.lookup(vars[vi]) is .Some(ln) {
+                if ln < best {
+                    best = ln
+                }
+            }
+        }
+    }
+    if best == std.u64.MAX {
+        1
+    } else {
+        best
+    }
+}
+
+fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64, pred_flags: Vec<str>, include_zero: bool) -> Option<FindRow> {
+    let has_query = terms.len() > 0
+    let matched = if has_query { find_matched_count(c, terms.clone()) } else { 0 }
+    let score: f64 = if has_query {
+        if num_terms == 0 { 0.0 } else { matched.to_f64() / num_terms.to_f64() }
+    } else {
+        1.0
+    }
+    if has_query && matched == 0 && !include_zero {
+        return .None
+    }
+    let lines = split_raw_lines(c.content)
+    let line: u64 = 1
+    if has_query {
+        line = find_anchor_for_query(c, terms.clone())
+    } else if c.content_hit {
+        line = c.content_anchor
+    }
+    if line < 1 {
+        line = 1
+    }
+    let role = "unknown".clone()
+    let anchor_text = "".clone()
+    if c.have_content && line <= lines.len() {
+        anchor_text = strip_cr(lines[line - 1])
+    }
+    if c.is_pred_only {
+        role = "unknown".clone()
+    } else {
+        role = find_classify_role(c.rel, anchor_text)
+    }
+    let reasons = Vec.new<str>()
+    if has_query {
+        reasons.push("${matched}/${num_terms}")
+        reasons.push(role.clone())
+        for ti in 0..terms.len() {
+            let src = terms[ti].term
+            let vars = terms[ti].variants
+            for vi in 0..vars.len() {
+                let v = vars[vi]
+                if v != src && (c.path_tokens.contains(v) || c.tokens.contains(v)) {
+                    reasons.push("expanded:${src}→${v}")
+                }
+            }
+        }
+        for pi in 0..pred_flags.len() {
+            reasons.push(pred_flags[pi].clone())
+        }
+    } else {
+        for pi in 0..pred_flags.len() {
+            reasons.push(pred_flags[pi].clone())
+        }
+    }
+    reasons.sort()
+    let dedup = Vec.new<str>()
+    for i in 0..reasons.len() {
+        if dedup.len() == 0 || dedup[dedup.len() - 1] != reasons[i] {
+            dedup.push(reasons[i].clone())
+        }
+    }
+    let row = FindRow {
+        rank: 0,
+        path: c.rel.clone(),
+        line: line,
+        scope: .None,
+        scope_method: "none".clone(),
+        score: score,
+        role: role.clone(),
+        reasons: dedup,
+        snippet: .None,
+        snippet_start: 1,
+        expanded: .None,
+        complete_unit: .None,
+        reason: .None,
+        truncated: false,
+        untrusted_repo_content: false,
+        metadata: c.metadata.clone(),
+    }
+    let level = if o.level_bits == 0 { 1 } else { o.level_bits }
+    if level == 2 && c.have_content {
+        let n = o.snippet_lines
+        let start = if line > n + 1 { line - n } else { 1 }
+        let end = find_min(lines.len(), line + n)
+        let snip = ""
+        if lines.len() > 0 && start <= end {
+            for i in (start - 1)..end {
+                if i > start - 1 {
+                    snip.push("\n")
+                }
+                snip.push(lines[i])
+            }
+        }
+        row.snippet = .Some(snip.clone())
+        row.snippet_start = start
+        row.expanded = .Some(false)
+        row.complete_unit = .Some(false)
+        row.reason = .None
+        row.truncated = false
+        row.untrusted_repo_content = !snip.is_empty() && lines.len() > 0
+        let sc = find_scope_range(lines.clone(), line)
+        if sc.found {
+            row.scope = .Some("${sc.start}-${sc.end}")
+            row.scope_method = "heuristic".clone()
+        }
+    } else if level == 3 && c.have_content {
+        let b = find_boundary(lines.clone(), line)
+        if b.verified {
+            let us = b.unit_start
+            let ue = b.unit_end
+            let unit_lines = Vec.new<str>()
+            if us >= 1 && ue <= lines.len() && ue >= us {
+                for i in (us - 1)..ue {
+                    unit_lines.push(lines[i].clone())
+                }
+            }
+            let unit_text = join_lines(unit_lines)
+            let fits = (ue >= us) && (ue - us + 1 <= o.max_lines) && (unit_text.len() <= o.max_bytes)
+            row.scope = .Some("${us}-${ue}")
+            row.scope_method = "heuristic".clone()
+            if fits {
+                row.snippet = .Some(unit_text)
+                row.snippet_start = us
+                row.expanded = .Some(true)
+                row.complete_unit = .Some(true)
+                row.reason = .None
+                row.truncated = false
+                row.untrusted_repo_content = !(row.snippet ?? "").is_empty()
+            } else {
+                row.snippet = .Some(anchor_text.clone())
+                row.snippet_start = line
+                row.expanded = .Some(false)
+                row.complete_unit = .Some(false)
+                row.reason = .Some("exceeds_budget".clone())
+                row.truncated = true
+                row.untrusted_repo_content = !anchor_text.is_empty()
+            }
+        } else {
+            row.snippet = .Some(anchor_text.clone())
+            row.snippet_start = line
+            row.expanded = .Some(false)
+            row.complete_unit = .Some(false)
+            row.reason = .Some("boundary_unknown".clone())
+            row.truncated = false
+            row.untrusted_repo_content = !anchor_text.is_empty()
+        }
+    } else if level <= 1 && c.have_content && !c.is_pred_only && lines.len() > 0 {
+        let sc = find_scope_range(lines.clone(), line)
+        if sc.found {
+            row.scope = .Some("${sc.start}-${sc.end}")
+            row.scope_method = "heuristic".clone()
+        }
+    }
+    .Some(row)
+}
+
+fn find_cmp_row(a: FindRow, b: FindRow) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else if a.path != b.path {
+        std.text.cmp(a.path, b.path)
+    } else if a.line < b.line {
+        .Less
+    } else if a.line > b.line {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ------------------------------- facets -------------------------------------
+
+fn find_facet_bump(mut m: Map<str,u64>, key: str) {
+    let cur = m.lookup(key) ?? 0
+    m.insert(key.clone(), cur + 1)
+}
+
+fn find_facet_obj(m: Map<str,u64>) -> str {
+    let keys = Vec.new<str>()
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+    let out = "{"
+    for i in 0..keys.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let k = keys[i]
+        out.push(json_str(k))
+        out.push(":")
+        let v = m.lookup(k) ?? 0
+        out.push("$v")
+    }
+    out.push("}")
+    out
+}
+
+fn find_build_facets(rows: Vec<FindRow>) -> str {
+    let by_ext = Map.new<str,u64>()
+    let by_role = Map.new<str,u64>()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let ext = std.text.lower(path_extension(r.path))
+        find_facet_bump(mut by_ext, ext)
+        find_facet_bump(mut by_role, r.role.clone())
+    }
+    let out = "{\"by_ext\":"
+    out.push(find_facet_obj(by_ext))
+    out.push(",\"by_role\":")
+    out.push(find_facet_obj(by_role))
+    out.push("}")
+    out
+}
+
+// --------------------------------- main -------------------------------------
+
+pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+    let started = std.perf.now_ns()
+    let deadline_ns = started + o.timeout_ms * 1000000
+    let fmt = o.format ?? "tsv"
+    let style = o.render
+
+    // Predicate patterns.
+    let name_pats = Vec.new<GlobPattern>()
+    for i in 0..o.find_name.len() {
+        if o.find_name[i].is_empty() {
+            fail err_hint("INVALID_ARGS", "Empty --name pattern", "pass a non-empty glob pattern")
+        }
+        let pats = compile_glob(o.find_name[i], false)
+        if pats.len() == 0 {
+            fail err_hint("INVALID_ARGS", "Invalid --name pattern: ${o.find_name[i]}", "check braces and escapes")
+        }
+        for p in move pats {
+            name_pats.push(p)
+        }
+    }
+    let path_pats = Vec.new<GlobPattern>()
+    for i in 0..o.find_path.len() {
+        if o.find_path[i].is_empty() {
+            fail err_hint("INVALID_ARGS", "Empty --path pattern", "pass a non-empty glob pattern")
+        }
+        let pats = compile_glob(o.find_path[i], false)
+        if pats.len() == 0 {
+            fail err_hint("INVALID_ARGS", "Invalid --path pattern: ${o.find_path[i]}", "check braces and escapes")
+        }
+        for p in move pats {
+            path_pats.push(p)
+        }
+    }
+    let neg_pats = Vec.new<GlobPattern>()
+    for i in 0..o.exclude.len() {
+        if o.exclude[i].is_empty() {
+            fail err_hint("INVALID_ARGS", "Empty --exclude pattern", "pass a non-empty glob pattern")
+        }
+        let pats = compile_glob(o.exclude[i], false)
+        if pats.len() == 0 {
+            fail err_hint("INVALID_ARGS", "Invalid --exclude pattern: ${o.exclude[i]}", "check braces and escapes")
+        }
+        for p in move pats {
+            neg_pats.push(p)
+        }
+    }
+
+    // Content predicates.
+    if o.content_filters.len() > 0 {
+        for i in 0..o.content_filters.len() {
+            if o.content_filters[i].is_empty() {
+                fail err_hint("INVALID_PATTERN", "Empty --content pattern", "pass a non-empty pattern")
+            }
+        }
+    }
+    let matchers = Vec.new<regex.Matcher>()
+    if o.content_regex {
+        for i in 0..o.content_filters.len() {
+            matchers.push(find_compile_regex(o.content_filters[i])?)
+        }
+    }
+
+    // Query terms.
+    let terms = Vec.new<QueryTerm>()
+    if o.args.len() > 0 {
+        let qtext = std.text.join(o.args, " ")
+        let qtoks = find_tokenize(qtext, true)
+        for i in 0..qtoks.len() {
+            let t = qtoks[i]
+            if t.is_empty() {
+                continue
+            }
+            let exists = false
+            for j in 0..terms.len() {
+                if terms[j].term == t {
+                    exists = true
+                }
+            }
+            if !exists {
+                let vars = Vec.new<str>()
+                vars.push(t.clone())
+                terms.push(QueryTerm { term: t.clone(), variants: vars })
+            }
+        }
+        if terms.len() == 0 {
+            fail err_hint("INVALID_ARGS", "find query words contain no searchable terms", "pass alphanumeric query terms")
+        }
+    }
+    let has_query = terms.len() > 0
+    let has_content_preds = o.content_filters.len() > 0
+    let has_any_pred = name_pats.len() > 0 || path_pats.len() > 0 || neg_pats.len() > 0 || o.ext_filter.len() > 0 || o.type_filter.len() > 0 || o.find_size_set || o.depth_set || o.empty_only || o.nonempty_only || o.changed || o.modified_since is .Some(_) || has_content_preds
+    let is_predicate_mode = !has_query && has_any_pred
+
+    // Predicate reason names.
+    let pred_flags = Vec.new<str>()
+    if name_pats.len() > 0 { pred_flags.push("--name".clone()) }
+    if path_pats.len() > 0 { pred_flags.push("--path".clone()) }
+    if neg_pats.len() > 0 { pred_flags.push("--exclude".clone()) }
+    if o.type_filter.len() > 0 { pred_flags.push("--type".clone()) }
+    if o.ext_filter.len() > 0 { pred_flags.push("--ext".clone()) }
+    if o.find_size_set { pred_flags.push("--size".clone()) }
+    if o.depth_set { pred_flags.push("--depth".clone()) }
+    if o.empty_only { pred_flags.push("--empty".clone()) }
+    if o.nonempty_only { pred_flags.push("--nonempty".clone()) }
+    if o.changed { pred_flags.push("--changed".clone()) }
+    if o.changed_base is .Some(_) { pred_flags.push("--changed-base".clone()) }
+    if o.modified_since is .Some(_) { pred_flags.push("--modified-since".clone()) }
+    if o.mtime_only { pred_flags.push("--mtime".clone()) }
+    if has_content_preds { pred_flags.push("--content".clone()) }
+    if o.content_regex { pred_flags.push("--regex".clone()) }
+    if o.content_same_line { pred_flags.push("--same-line".clone()) }
+
+    // Time/base setup.
+    let mod_time = if o.modified_since is .Some(spec) {
+        find_parse_modified_since(spec)?
+    } else {
+        FindModTime { ns: 0, relative: false }
+    }
+    let warnings = o.config_warnings.clone()
+    if mod_time.relative {
+        warnings.push("time_sensitive".clone())
+    }
+    let changed_paths = if o.changed {
+        let base = o.changed_base ?? "HEAD".clone()
+        find_git_changed(root, base)
+    } else {
+        Vec.new<str>()
+    }
+
+    // Traverse with ignore/sensitive defaults. Sensitive files are excluded everywhere.
+    let st = WalkState { exclude_sensitive: true }
+    walk_tree(root, o, mut st)
+    let counts = st.counts
+    let files_scanned: u64 = 0
+    let timed_out = st.timed_out
+    let entries = st.entries
+
+    // Collect matching entries sorted by path for deterministic traversal.
+    let idxs = Vec.new<u64>()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_dir {
+            continue
+        }
+        if !find_depth_ok(e.rel, o) {
+            continue
+        }
+        if !find_size_ok(e.size, o) {
+            continue
+        }
+        if o.empty_only && e.size != 0 {
+            continue
+        }
+        if o.nonempty_only && e.size == 0 {
+            continue
+        }
+        if !find_ext_allowed(e.rel, o) {
+            continue
+        }
+        if name_pats.len() > 0 && !find_patterns_match(name_pats.clone(), e.rel, o) {
+            continue
+        }
+        if path_pats.len() > 0 && !find_patterns_match(path_pats.clone(), e.rel, o) {
+            continue
+        }
+        if neg_pats.len() > 0 && find_excluded(e.rel, neg_pats.clone(), o) {
+            continue
+        }
+        if o.changed && !changed_paths.contains(e.rel) {
+            continue
+        }
+        if o.modified_since is .Some(_) {
+            let pass = false
+            if o.mtime_only {
+                pass = e.mtime_ns >= mod_time.ns
+            } else {
+                let commit_ns = find_git_commit_ns(root, e.rel)
+                if commit_ns is .Some(cns) {
+                    pass = cns >= mod_time.ns
+                } else {
+                    pass = e.mtime_ns >= mod_time.ns
+                    warnings.push("fallback:modified_since".clone())
+                }
+            }
+            if !pass {
+                continue
+            }
+        }
+        idxs.push(i)
+    }
+    idxs.sort_by { (a, b) -> Ordering => std.text.cmp(entries[a].rel, entries[b].rel) }
+
+    // Content/metadata pass.
+    let cands = Vec.new<FindCand>()
+    let vocab_raw = Vec.new<str>()
+    for ii in 0..idxs.len() {
+        if timed_out || std.perf.now_ns() >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let e = entries[idxs[ii]]
+        if e.sensitive {
+            skip_add(mut counts, 3)
+            continue
+        }
+        let opt_c = find_cand_from_entry(e, o, o.content_filters.clone(), matchers.clone(), mut warnings, mut counts, mut files_scanned, mut vocab_raw)
+        if opt_c is .Some(c) {
+            cands.push(c)
+        }
+    }
+
+    // Deduplicate and sort repo vocabulary for deterministic expansion.
+    vocab_raw.sort()
+    let vocab = Vec.new<str>()
+    for i in 0..vocab_raw.len() {
+        if vocab.len() == 0 || vocab[vocab.len() - 1] != vocab_raw[i] {
+            vocab.push(vocab_raw[i].clone())
+        }
+    }
+
+    // Iterative deterministic expansion targeting the 5..15 result band.
+    let active_terms = terms.clone()
+    if has_query {
+        let count = find_positive_count(cands.clone(), active_terms.clone())
+        let rounds: u64 = 0
+        while !(count >= 5 && count <= 15) && rounds < 3 {
+            find_expand_round(mut active_terms, vocab.clone())
+            rounds = rounds + 1
+            count = find_positive_count(cands.clone(), active_terms.clone())
+        }
+    }
+    let num_terms = active_terms.len()
+    let include_zero = has_query && has_any_pred
+
+    // Build rows for the full matching set.
+    let all_rows = Vec.new<FindRow>()
+    for i in 0..cands.len() {
+        let c = cands[i]
+        let row_opt = find_build_row(c, o, active_terms.clone(), num_terms, pred_flags.clone(), include_zero)
+        if row_opt is .Some(r) {
+            all_rows.push(r)
+        }
+    }
+    all_rows.sort_by { (a, b) -> Ordering => find_cmp_row(a, b) }
+    for i in 0..all_rows.len() {
+        all_rows[i].rank = i + 1
+    }
+    let total_matching = all_rows.len()
+    let total_opt: Option<u64> = if timed_out { .None } else { .Some(total_matching) }
+
+    // Facets over the full matching set, only for completed scans.
+    let facets_opt: Option<str> = if timed_out { .None } else { .Some(find_build_facets(all_rows.clone())) }
+
+    // Apply --limit after exhaustive scan.
+    let limit_eff: u64 = o.limit ?? 0
+    let selected = Vec.new<FindRow>()
+    let limit_truncated = false
+    if limit_eff > 0 && all_rows.len() > limit_eff {
+        for i in 0..limit_eff {
+            selected.push(all_rows[i].clone())
+        }
+        limit_truncated = true
+    } else {
+        for i in 0..all_rows.len() {
+            selected.push(all_rows[i].clone())
+        }
+    }
+    let shown = selected.len()
+    let truncated = timed_out || limit_truncated
+    let omitted: u64 = if !timed_out && total_matching > shown {
+        total_matching - shown
+    } else {
+        0
+    }
+
+    // Budget pass (two-pass deterministic; withheld crossing row whole).
+    let budget_val = o.budget ?? 0
+    if budget_val > 0 && selected.len() > 0 {
+        let prefix = Vec.new<u64>()
+        prefix.push(0)
+        for i in 0..selected.len() {
+            let s = find_render_row(selected[i], fmt, style)
+            prefix.push(prefix[i] + s.len())
+        }
+        let n_rows = selected.len()
+        let n = n_rows
+        let accepted = false
+        loop {
+            let cut = n < n_rows
+            let om_n: u64 = if !timed_out && total_matching > n {
+                total_matching - n
+            } else {
+                0
+            }
+            let w = warnings.clone()
+            if cut {
+                w.push("cap_reached:budget".clone())
+            }
+            let m = OutputMeta {
+                command: "find".clone(),
+                mode: "entries".clone(),
+                completed: !timed_out,
+                total: total_opt,
+                shown: n,
+                files_scanned: files_scanned,
+                truncated: truncated || cut,
+                omitted: om_n,
+                timed_out: timed_out,
+                skipped: counts,
+                warnings: sort_dedup_warnings(w),
+                facets: facets_opt.clone(),
+            }
+            let est = (prefix[n] + find_budget_fixed_bytes(m, fmt, style, o.no_hints, o.quiet) + 3) / 4
+            if est <= budget_val {
+                shown = n
+                if cut {
+                    omitted = om_n
+                    truncated = true
+                    warnings.push("cap_reached:budget".clone())
+                }
+                accepted = true
+                break
+            }
+            if n == 0 {
+                fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+            }
+            n = n - 1
+        }
+        if !accepted {
+            fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
+        }
+    }
+    let kept = Vec.new<FindRow>()
+    for i in 0..shown {
+        kept.push(selected[i].clone())
+    }
+    if timed_out {
+        warnings.push("cap_reached:timeout".clone())
+    }
+    // Control characters in emitted paths / snippets.
+    let has_ctrl = false
+    for i in 0..kept.len() {
+        let r = kept[i]
+        if has_control(r.path) {
+            has_ctrl = true
+        }
+        if r.snippet is .Some(sn) {
+            if has_control_content(sn) {
+                has_ctrl = true
+            }
+        }
+    }
+    if has_ctrl {
+        warnings.push("control_chars".clone())
+    }
+    if timed_out && shown == 0 {
+        fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")
+    }
+    let meta = OutputMeta {
+        command: "find".clone(),
+        mode: "entries".clone(),
+        completed: !timed_out,
+        total: total_opt,
+        shown: shown,
+        files_scanned: files_scanned,
+        truncated: truncated,
+        omitted: omitted,
+        timed_out: timed_out,
+        skipped: counts,
+        warnings: sort_dedup_warnings(warnings),
+        facets: facets_opt,
+    }
+    find_render_and_emit(o, meta, kept)?
+    find_emit_stats(o, started)?
+    if shown > 0 {
+        return 0
+    }
+    if !timed_out {
+        return 1
+    }
+    0
+}
