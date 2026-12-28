@@ -1,0 +1,619 @@
+namespace agent_search
+
+/// One immutable CodeGraph generation plus its loaded catalog.
+pub struct GraphFile {
+    pub id: i64 = 0
+    pub worktree_id: str = ""
+    pub rel_path: str = ""
+    pub lang: str = "other"
+    pub lang_slug: str = "other"
+    pub content_hash: str = ""
+    pub mtime_ns: i64 = 0
+    pub size_bytes: u64 = 0
+    pub is_test: bool = false
+}
+
+pub struct GraphNode {
+    pub id: i64 = 0
+    pub node_id: str = ""
+    pub file_id: i64 = 0
+    pub kind: str = "constant"
+    pub name: str = ""
+    pub qname: str = ""
+    pub start_line: u64 = 1
+    pub unit_start_line: u64 = 1
+    pub start_col: u64 = 1
+    pub end_line: u64 = 1
+    pub signature: str = ""
+    pub is_exported: bool = false
+}
+
+pub struct GraphEdge {
+    pub src_id: i64 = 0
+    pub dst_id: i64 = 0
+    pub edge_type: str = ""
+    pub call_line: u64 = 0
+    pub call_col: u64 = 0
+    pub provenance: str = ""
+    pub strategy: u64 = 0
+    pub confidence: f64 = 0.0
+}
+
+pub struct GraphRef {
+    pub id: i64 = 0
+    pub worktree_id: str = ""
+    pub src_file_id: i64 = 0
+    pub src_node_id: str = ""
+    pub callee_text: str = ""
+    pub receiver_text: str = ""
+    pub receiver_type: str = ""
+    pub import_binding: str = ""
+    pub module_specifier: str = ""
+    pub local_binding: str = ""
+    pub arity: i64 = -1
+    pub arg_types: str = ""
+    pub scope_qname: str = ""
+    pub kind: str = "call"
+    pub call_line: u64 = 1
+    pub call_col: u64 = 1
+    pub dst_file_id: i64 = 0
+    pub dst_node_id: str = ""
+    pub candidate_node_ids: str = "[]"
+    pub status: str = "pending"
+}
+
+pub struct GraphAnchor {
+    pub id: i64 = 0
+    pub worktree_id: str = ""
+    pub node_id: str = ""
+    pub reason: str = ""
+    pub rel_path: str = ""
+    pub line: u64 = 1
+    pub col: u64 = 1
+    pub src_node_id: str = ""
+    pub dst_node_id: str = ""
+}
+
+pub struct CurrentGen {
+    pub present: bool = false
+    pub pub_id: str = ""
+    pub db_build_id: str = ""
+    pub generation: u64 = 0
+    pub path: str = ""
+}
+
+pub struct Graph {
+    pub files: Vec<GraphFile> = Vec.new<GraphFile>()
+    pub nodes: Vec<GraphNode> = Vec.new<GraphNode>()
+    pub edges: Vec<GraphEdge> = Vec.new<GraphEdge>()
+    pub refs: Vec<GraphRef> = Vec.new<GraphRef>()
+    pub anchors: Vec<GraphAnchor> = Vec.new<GraphAnchor>()
+    pub schema_version: u64 = 1
+    pub generation: u64 = 0
+    pub inferred_enabled: bool = false
+    pub db_build_id: str = ""
+    pub worktree_id: str = ""
+    pub last_scan_ts: i64 = 0
+    pub granularity_ns: u64 = 2000000000
+}
+
+pub const GRAPH_SCHEMA_SQL: str = """
+CREATE TABLE meta (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  schema_version INTEGER NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 0,
+  last_scan_ts INTEGER NOT NULL DEFAULT 0,
+  db_build_id TEXT NOT NULL,
+  inferred_enabled INTEGER NOT NULL DEFAULT 0 CHECK (inferred_enabled IN (0,1)),
+  build_lock_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE fs_granularity (
+  worktree_id TEXT NOT NULL,
+  mount_id TEXT NOT NULL,
+  granularity_ns INTEGER NOT NULL DEFAULT 2000000000 CHECK (granularity_ns >= 0),
+  PRIMARY KEY (worktree_id, mount_id)
+);
+CREATE TABLE files (
+  id INTEGER PRIMARY KEY,
+  worktree_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  lang TEXT NOT NULL CHECK (lang IN ('typescript','javascript','tsx','python','go','rust','other')),
+  lang_slug TEXT NOT NULL CHECK (length(lang_slug) > 0 AND lang_slug = lower(lang_slug) AND (lang = 'other' OR lang = lang_slug)),
+  content_hash TEXT NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  is_test INTEGER NOT NULL DEFAULT 0 CHECK (is_test IN (0,1)),
+  UNIQUE(worktree_id, rel_path)
+);
+CREATE INDEX idx_files_hash ON files(content_hash);
+CREATE TABLE nodes (
+  id INTEGER PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('file','module','class','interface','struct','enum','function','method','type','constant')),
+  name TEXT NOT NULL,
+  qname TEXT NOT NULL,
+  start_line INTEGER NOT NULL CHECK (start_line >= 1),
+  unit_start_line INTEGER NOT NULL DEFAULT 1 CHECK (unit_start_line >= 1),
+  start_col INTEGER NOT NULL DEFAULT 1 CHECK (start_col >= 1),
+  end_line INTEGER NOT NULL CHECK (end_line >= start_line),
+  signature TEXT,
+  is_exported INTEGER NOT NULL DEFAULT 0 CHECK (is_exported IN (0,1)),
+  UNIQUE(file_id, node_id)
+);
+CREATE INDEX idx_nodes_file ON nodes(file_id);
+CREATE INDEX idx_nodes_name_kind ON nodes(name, kind, id);
+CREATE INDEX idx_nodes_qname ON nodes(qname, id);
+CREATE INDEX idx_nodes_node_id ON nodes(node_id);
+CREATE UNIQUE INDEX idx_nodes_one_file_node ON nodes(file_id) WHERE kind = 'file';
+CREATE TABLE edges (
+  src_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  dst_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  edge_type TEXT NOT NULL CHECK (edge_type IN ('CONTAINS','DEFINES','CALLS','IMPORTS','EXPORTS','INHERITS','IMPLEMENTS','REFERENCES')),
+  call_line INTEGER NOT NULL DEFAULT 0 CHECK (call_line >= 0),
+  call_col INTEGER NOT NULL DEFAULT 0 CHECK (call_col >= 0),
+  provenance TEXT NOT NULL CHECK (provenance IN ('ast','type_hint','heuristic','inferred')),
+  strategy INTEGER NOT NULL CHECK (strategy BETWEEN 1 AND 6),
+  confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+  PRIMARY KEY (src_id, edge_type, dst_id, call_line, call_col),
+  CHECK ((call_line = 0) = (call_col = 0)),
+  CHECK ((provenance='ast' AND strategy IN (1,2,3)) OR (provenance='type_hint' AND strategy=4) OR (provenance='heuristic' AND strategy=5) OR (provenance='inferred' AND strategy=6))
+);
+CREATE INDEX idx_edges_in ON edges(dst_id, edge_type, src_id, confidence);
+CREATE TABLE "references" (
+  id INTEGER PRIMARY KEY,
+  worktree_id TEXT NOT NULL,
+  src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  src_node_id TEXT NOT NULL,
+  callee_text TEXT NOT NULL,
+  receiver_text TEXT NOT NULL DEFAULT '',
+  receiver_type TEXT NOT NULL DEFAULT '',
+  import_binding TEXT NOT NULL DEFAULT '',
+  module_specifier TEXT NOT NULL DEFAULT '',
+  local_binding TEXT NOT NULL DEFAULT '',
+  arity INTEGER NOT NULL DEFAULT -1,
+  arg_types TEXT NOT NULL DEFAULT '',
+  scope_qname TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL CHECK (kind IN ('call','import','type_ref','inherit','impl')),
+  call_line INTEGER NOT NULL CHECK (call_line >= 1),
+  call_col INTEGER NOT NULL CHECK (call_col >= 1),
+  dst_file_id INTEGER,
+  dst_node_id TEXT,
+  candidate_node_ids TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','resolved','unresolved')),
+  CHECK ((dst_file_id IS NULL) = (dst_node_id IS NULL)),
+  CHECK (status <> 'resolved' OR dst_node_id IS NOT NULL),
+  CHECK (status <> 'pending' OR dst_node_id IS NULL),
+  FOREIGN KEY (src_file_id, src_node_id) REFERENCES nodes(file_id, node_id) ON DELETE CASCADE,
+  FOREIGN KEY (dst_file_id, dst_node_id) REFERENCES nodes(file_id, node_id) ON DELETE SET NULL,
+  UNIQUE(src_file_id, kind, callee_text, receiver_text, import_binding, call_line, call_col)
+);
+CREATE INDEX idx_refs_worktree_status ON "references"(worktree_id, status);
+CREATE VIEW unresolved_counts AS
+  SELECT worktree_id, count(*) AS unresolved_count
+  FROM "references" WHERE status = 'unresolved'
+  GROUP BY worktree_id;
+CREATE TABLE cliff_anchors (
+  id INTEGER PRIMARY KEY,
+  worktree_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('unsupported_construct','dyn_dispatch')),
+  rel_path TEXT NOT NULL,
+  line INTEGER NOT NULL CHECK (line >= 1),
+  col INTEGER NOT NULL CHECK (col >= 1),
+  src_node_id TEXT,
+  dst_node_id TEXT,
+  UNIQUE(worktree_id, node_id, reason, line, col)
+);
+"""
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn g_db_error(e: bsqlite.Error) -> Error {
+    err_hint("INDEX_UNAVAILABLE", "Graph store error: ${e}", "run agent-search graph rebuild")
+}
+
+pub fn g_db_exec(mut db: bsqlite.Database, sql: str) -> bsqlite.Outcome needs { std.sys.Fs } fails { Error } {
+    try { db.exec(sql)? } catch { e => fail err_hint("INDEX_UNAVAILABLE", "Graph store error: ${e} in SQL [${sql[0..min_u64(sql.len(), 120)]}]", "run agent-search graph rebuild") }
+}
+
+pub fn g_db_exec_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    try { db.exec_params(sql, params)? } catch { e => fail err_hint("INDEX_UNAVAILABLE", "Graph store error: ${e} in SQL [${sql[0..min_u64(sql.len(), 120)]}]", "run agent-search graph rebuild") }
+}
+
+pub fn g_db_query(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    try { db.query(sql)? } catch { e => fail err_hint("INDEX_UNAVAILABLE", "Graph store error: ${e} in SQL [${sql[0..min_u64(sql.len(), 120)]}]", "run agent-search graph rebuild") }
+}
+
+pub fn g_db_query_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    try { db.query_params(sql, params)? } catch { e => fail err_hint("INDEX_UNAVAILABLE", "Graph store error: ${e} in SQL [${sql[0..min_u64(sql.len(), 120)]}]", "run agent-search graph rebuild") }
+}
+
+pub fn g_val_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(b) => {
+            try { std.text.from_utf8(b)? } catch { _ => "" }
+        }
+        .Blob(b) => {
+            try { std.text.from_utf8(b)? } catch { _ => "" }
+        }
+        .Int(n) => "$n",
+        .Real(f) => f64_json(f),
+        .Null => "",
+    }
+}
+
+pub fn g_val_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n,
+        .Real(f) => f.to_i64(),
+        .Text(b) => {
+            let s = try { std.text.from_utf8(b)? } catch { _ => return 0 }
+            try { std.num.parse_i64(s.trim())? } catch { _ => 0 }
+        }
+        _ => 0,
+    }
+}
+
+pub fn g_val_u64(v: bsqlite.OwnedVal) -> u64 {
+    let n = g_val_i64(v)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+pub fn g_val_f64(v: bsqlite.OwnedVal) -> f64 {
+    match v {
+        .Real(f) => f,
+        .Int(n) => n.to_f64(),
+        .Text(b) => {
+            let s = try { std.text.from_utf8(b)? } catch { _ => return 0.0 }
+            try { std.num.parse_f64(s.trim())? } catch { _ => 0.0 }
+        }
+        _ => 0.0,
+    }
+}
+
+pub fn g_cell_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(v) {
+        return g_val_str(v.clone())
+    }
+    ""
+}
+
+pub fn g_cell_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(v) {
+        return g_val_i64(v.clone())
+    }
+    0
+}
+
+pub fn g_cell_u64(rows: bsqlite.RowSet, r: u64, c: u64) -> u64 {
+    let n = g_cell_i64(rows, r, c)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+pub fn g_cell_f64(rows: bsqlite.RowSet, r: u64, c: u64) -> f64 {
+    if rows.cell(r, c) is .Some(v) {
+        return g_val_f64(v.clone())
+    }
+    0.0
+}
+
+pub fn g_cell_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(v) {
+        if v is .Null { return "" }
+        return g_val_str(v.clone())
+    }
+    ""
+}
+
+fn g_hex(bytes: [u8], take: u64) -> str {
+    let full = bytes_hex(bytes)
+    if full.len() <= take {
+        full
+    } else {
+        full[0..take].clone()
+    }
+}
+
+pub fn graph_repo_hash(root: str) -> str needs { std.sys.Fs } {
+    let canonical: Option<str> = try { Option.Some(std.sys.Fs.resolve(root)?) } catch { _ => .None }
+    let canon = canonical ?? normalize_abs_lexical(root)
+    let digest = std.hash.blake3(std.bytes.of_str(canon).view_of())
+    g_hex(digest, 16)
+}
+
+pub fn graph_worktree_id(root: str) -> str needs { std.sys.Fs } {
+    graph_repo_hash(root)
+}
+
+pub fn graph_cache_dir(o: Options, root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let base = resolve_cache_dir(o, root)?
+    let out = base.clone()
+    out.push("/")
+    out.push(graph_repo_hash(root))
+    out
+}
+
+pub fn g_path_join(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push("/")
+    out.push(b)
+    out
+}
+
+pub fn graph_current_path(cache_dir: str) -> str {
+    g_path_join(cache_dir, "CURRENT")
+}
+
+fn read_current_text(cache_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let p = graph_current_path(cache_dir)
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+}
+
+pub fn graph_read_current(cache_dir: str) -> CurrentGen needs { std.sys.Fs } {
+    let text = read_current_text(cache_dir) ?? return CurrentGen {}
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return CurrentGen {}
+    }
+    let parts = trimmed.split(" ")
+    let pub_id = if parts.len() > 0 { parts[0].clone() } else { "".clone() }
+    let build_id = if parts.len() > 1 { parts[1].clone() } else { "".clone() }
+    let gen_n = if parts.len() > 2 { parse_range_u64(parts[2]) ?? 0 } else { 0 }
+    if pub_id.is_empty() {
+        return CurrentGen {}
+    }
+    let file = g_path_join(cache_dir, "graph.${pub_id}.sqlite")
+    CurrentGen { present: true, pub_id: pub_id, db_build_id: build_id, generation: gen_n, path: file }
+}
+
+pub fn graph_current_exists(cache_dir: str) -> bool needs { std.sys.Fs } {
+    let cur = graph_read_current(cache_dir)
+    cur.present
+}
+
+pub fn g_open_read(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open(path)? } catch { e => fail g_db_error(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = g_db_exec(mut db, "PRAGMA foreign_keys=ON")?
+    db
+}
+
+pub fn load_file_rows(mut db: bsqlite.Database) -> Vec<GraphFile> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<GraphFile>()
+    let rs = g_db_query(mut db, "SELECT id, worktree_id, rel_path, lang, lang_slug, content_hash, mtime_ns, size_bytes, is_test FROM files ORDER BY rel_path")?
+    for r in 0..rs.len() {
+        out.push(GraphFile {
+            id: g_cell_i64(rs, r, 0),
+            worktree_id: g_cell_str(rs, r, 1),
+            rel_path: g_cell_str(rs, r, 2),
+            lang: g_cell_str(rs, r, 3),
+            lang_slug: g_cell_str(rs, r, 4),
+            content_hash: g_cell_str(rs, r, 5),
+            mtime_ns: g_cell_i64(rs, r, 6),
+            size_bytes: g_cell_u64(rs, r, 7),
+            is_test: g_cell_i64(rs, r, 8) != 0,
+        })
+    }
+    out
+}
+
+pub fn load_node_rows(mut db: bsqlite.Database) -> Vec<GraphNode> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<GraphNode>()
+    let rs = g_db_query(mut db, "SELECT id, node_id, file_id, kind, name, qname, start_line, unit_start_line, start_col, end_line, signature, is_exported FROM nodes ORDER BY id")?
+    for r in 0..rs.len() {
+        out.push(GraphNode {
+            id: g_cell_i64(rs, r, 0),
+            node_id: g_cell_str(rs, r, 1),
+            file_id: g_cell_i64(rs, r, 2),
+            kind: g_cell_str(rs, r, 3),
+            name: g_cell_str(rs, r, 4),
+            qname: g_cell_str(rs, r, 5),
+            start_line: g_cell_u64(rs, r, 6),
+            unit_start_line: g_cell_u64(rs, r, 7),
+            start_col: g_cell_u64(rs, r, 8),
+            end_line: g_cell_u64(rs, r, 9),
+            signature: g_cell_opt_str(rs, r, 10),
+            is_exported: g_cell_i64(rs, r, 11) != 0,
+        })
+    }
+    out
+}
+
+pub fn load_edge_rows(mut db: bsqlite.Database) -> Vec<GraphEdge> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<GraphEdge>()
+    let rs = g_db_query(mut db, "SELECT src_id, dst_id, edge_type, call_line, call_col, provenance, strategy, confidence FROM edges ORDER BY src_id, edge_type, dst_id, call_line, call_col")?
+    for r in 0..rs.len() {
+        out.push(GraphEdge {
+            src_id: g_cell_i64(rs, r, 0),
+            dst_id: g_cell_i64(rs, r, 1),
+            edge_type: g_cell_str(rs, r, 2),
+            call_line: g_cell_u64(rs, r, 3),
+            call_col: g_cell_u64(rs, r, 4),
+            provenance: g_cell_str(rs, r, 5),
+            strategy: g_cell_u64(rs, r, 6),
+            confidence: g_cell_f64(rs, r, 7),
+        })
+    }
+    out
+}
+
+pub fn load_ref_rows(mut db: bsqlite.Database) -> Vec<GraphRef> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<GraphRef>()
+    let rs = g_db_query(mut db, "SELECT id, worktree_id, src_file_id, src_node_id, callee_text, receiver_text, receiver_type, import_binding, module_specifier, local_binding, arity, arg_types, scope_qname, kind, call_line, call_col, dst_file_id, dst_node_id, candidate_node_ids, status FROM \"references\" ORDER BY id")?
+    for r in 0..rs.len() {
+        out.push(GraphRef {
+            id: g_cell_i64(rs, r, 0),
+            worktree_id: g_cell_str(rs, r, 1),
+            src_file_id: g_cell_i64(rs, r, 2),
+            src_node_id: g_cell_str(rs, r, 3),
+            callee_text: g_cell_str(rs, r, 4),
+            receiver_text: g_cell_str(rs, r, 5),
+            receiver_type: g_cell_str(rs, r, 6),
+            import_binding: g_cell_str(rs, r, 7),
+            module_specifier: g_cell_str(rs, r, 8),
+            local_binding: g_cell_str(rs, r, 9),
+            arity: g_cell_i64(rs, r, 10),
+            arg_types: g_cell_str(rs, r, 11),
+            scope_qname: g_cell_str(rs, r, 12),
+            kind: g_cell_str(rs, r, 13),
+            call_line: g_cell_u64(rs, r, 14),
+            call_col: g_cell_u64(rs, r, 15),
+            dst_file_id: g_cell_i64(rs, r, 16),
+            dst_node_id: g_cell_opt_str(rs, r, 17),
+            candidate_node_ids: g_cell_str(rs, r, 18),
+            status: g_cell_str(rs, r, 19),
+        })
+    }
+    out
+}
+
+pub fn load_anchor_rows(mut db: bsqlite.Database) -> Vec<GraphAnchor> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<GraphAnchor>()
+    let rs = g_db_query(mut db, "SELECT id, worktree_id, node_id, reason, rel_path, line, col, src_node_id, dst_node_id FROM cliff_anchors ORDER BY id")?
+    for r in 0..rs.len() {
+        out.push(GraphAnchor {
+            id: g_cell_i64(rs, r, 0),
+            worktree_id: g_cell_str(rs, r, 1),
+            node_id: g_cell_str(rs, r, 2),
+            reason: g_cell_str(rs, r, 3),
+            rel_path: g_cell_str(rs, r, 4),
+            line: g_cell_u64(rs, r, 5),
+            col: g_cell_u64(rs, r, 6),
+            src_node_id: g_cell_opt_str(rs, r, 7),
+            dst_node_id: g_cell_opt_str(rs, r, 8),
+        })
+    }
+    out
+}
+
+pub fn graph_load_from_path(path: str, worktree_id: str) -> Graph needs { std.sys.Fs } fails { Error } {
+    let db = g_open_read(path)?
+    errdefer bsqlite.Database.close(move db)
+    let meta_rs = g_db_query(mut db, "SELECT schema_version, generation, db_build_id, inferred_enabled, last_scan_ts FROM meta WHERE singleton=1")?
+    let schema_v = if meta_rs.len() > 0 { g_cell_u64(meta_rs, 0, 0) } else { 1 }
+    let gen_n = if meta_rs.len() > 0 { g_cell_u64(meta_rs, 0, 1) } else { 0 }
+    let build_id = if meta_rs.len() > 0 { g_cell_str(meta_rs, 0, 2) } else { "".clone() }
+    let inferred = if meta_rs.len() > 0 { g_cell_i64(meta_rs, 0, 3) != 0 } else { false }
+    let last_scan = if meta_rs.len() > 0 { g_cell_i64(meta_rs, 0, 4) } else { 0 }
+    let gran_rs = g_db_query_params(mut db, "SELECT granularity_ns FROM fs_granularity WHERE worktree_id=? AND mount_id='default'", [bsqlite.OwnedVal.text(worktree_id.clone())])?
+    let granularity: u64 = if gran_rs.len() > 0 { g_cell_u64(gran_rs, 0, 0) } else { 2000000000 }
+    let files = load_file_rows(mut db)?
+    let nodes = load_node_rows(mut db)?
+    let edges = load_edge_rows(mut db)?
+    let refs = load_ref_rows(mut db)?
+    let anchors = load_anchor_rows(mut db)?
+    bsqlite.Database.close(move db)
+    Graph {
+        files: files,
+        nodes: nodes,
+        edges: edges,
+        refs: refs,
+        anchors: anchors,
+        schema_version: schema_v,
+        generation: gen_n,
+        inferred_enabled: inferred,
+        db_build_id: build_id,
+        worktree_id: worktree_id.clone(),
+        last_scan_ts: last_scan,
+        granularity_ns: granularity,
+    }
+}
+
+pub fn graph_load_current(cache_dir: str, worktree_id: str) -> Graph needs { std.sys.Fs } fails { Error } {
+    let cur = graph_read_current(cache_dir)
+    if !cur.present {
+        fail err_hint("INDEX_UNAVAILABLE", "Graph index is not built for this worktree", "run agent-search graph index")
+    }
+    if !(try { std.sys.Fs.exists(cur.path)? } catch { _ => false }) {
+        fail err_hint("INDEX_UNAVAILABLE", "Graph generation is missing", "run agent-search graph rebuild")
+    }
+    let g = graph_load_from_path(cur.path, worktree_id)?
+    g
+}
+
+pub fn graph_next_pub_id(cache_dir: str, root: str, old_pub: str, gen_n: u64) -> str needs { std.sys.Fs } {
+    let seed = "pub\n"
+    seed.push(root)
+    seed.push("\n")
+    seed.push(old_pub)
+    seed.push("\n${gen_n}\n")
+    let nonce: u64 = 0
+    loop {
+        let trial = seed.clone()
+        trial.push("${nonce}")
+        let digest = std.hash.blake3(std.bytes.of_str(trial).view_of())
+        let cand = g_hex(digest, 32)
+        let p = g_path_join(cache_dir, "graph.${cand}.sqlite")
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if !exists {
+            return cand
+        }
+        nonce = nonce + 1
+    }
+    g_hex(std.hash.blake3(std.bytes.of_str(seed).view_of()), 32)
+}
+
+pub fn graph_next_build_id(root: str, old_build: str, rebuild: bool) -> str {
+    let seed = "build\n"
+    seed.push(root)
+    seed.push("\n")
+    seed.push(old_build)
+    if rebuild {
+        seed.push("\nrebuild\n")
+    } else {
+        seed.push("\nnew\n")
+    }
+    let digest = std.hash.blake3(std.bytes.of_str(seed).view_of())
+    g_hex(digest, 32)
+}
+
+pub fn graph_init_schema(mut db: bsqlite.Database, build_id: str, inferred: bool) needs { std.sys.Fs } fails { Error } {
+    let _ = g_db_exec(mut db, "PRAGMA foreign_keys=ON")?
+    let _ = g_db_exec(mut db, GRAPH_SCHEMA_SQL.clone())?
+    let _ = g_db_exec_params(mut db, "INSERT INTO meta(singleton, schema_version, generation, last_scan_ts, db_build_id, inferred_enabled, build_lock_hash) VALUES (1, 1, 0, 0, ?, ?, '')", [bsqlite.OwnedVal.text(build_id), bsqlite.OwnedVal.Int(if inferred { 1 } else { 0 })])?
+}
+
+pub fn graph_seal_db(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _ = try { let _ = db.exec("PRAGMA wal_checkpoint(FULL)")?; () } catch { _ => () }
+    let _ = try { let _ = db.exec("PRAGMA journal_mode=DELETE")?; () } catch { _ => () }
+}
+
+pub fn g_bytes_from_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn g_remove_if_exists(path: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    }
+}
+
+/// Publish a sealed temp database at `<cache_dir>/graph.<pub_id>.sqlite` and
+/// atomically replace CURRENT. Caller holds the graph.lock writer lock.
+pub fn graph_publish(cache_dir: str, pub_id: str, db_build_id: str, generation: u64, sealed_path: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.make_dir_all(cache_dir)? } catch { e => fail map_io(e) }
+    let dest = g_path_join(cache_dir, "graph.${pub_id}.sqlite")
+    try { std.sys.Fs.rename(sealed_path, dest)? } catch { e => fail map_io(e) }
+    let ptr = "${pub_id} ${db_build_id} ${generation}"
+    let cur_path = graph_current_path(cache_dir)
+    try { std.sys.Fs.write_atomic(cur_path, g_bytes_from_str(ptr))? } catch { e => fail map_io(e) }
+        // Retire older generations and sidecars once the pointer names the new one.
+    let entries = try { std.sys.Fs.list(cache_dir)? } catch { _ => return }
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if nm == "CURRENT" || nm == "graph.lock" {
+            continue
+        }
+        let keep_sql = nm == "graph.${pub_id}.sqlite"
+        let keep_csr = nm == "graph.${pub_id}.csr"
+        if (nm.starts_with("graph.") && (nm.ends_with(".sqlite") || nm.ends_with(".csr"))) && !keep_sql && !keep_csr {
+            let p = g_path_join(cache_dir, nm)
+            let _ = try { std.sys.Fs.remove(p)? } catch { _ => () }
+        }
+    }
+}
