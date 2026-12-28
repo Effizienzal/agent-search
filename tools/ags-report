@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Personal analytics & baseline comparison report for agent-search (ags).
+
+Reads ~/.local/share/agent-search/usage.jsonl and reports:
+  - Usage breakdown by subcommand, exit codes, latency, bytes & est. tokens
+  - Blocked legacy search/read attempts by harness (opencode vs agy)
+  - Optional `--compare [N]` replaying recent real ags queries against rg/find/sed
+"""
+import argparse
+import collections
+import json
+import math
+import os
+import re
+import statistics
+import subprocess
+import time
+
+LOG_PATH = os.path.expanduser("~/.local/share/agent-search/usage.jsonl")
+REAL_AGS = "/Users/effizienzal/.t3/projects/agent-search/agent-search"
+
+
+def load_events():
+    if not os.path.exists(LOG_PATH):
+        return []
+    events = []
+    with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                pass
+    return events
+
+
+def fmt_bytes(n):
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n / (1024 * 1024):.2f} MiB"
+
+
+def build_legacy_equivalent(ev):
+    """Map a real logged ags grep/glob/read call to a fair rg/find/sed equivalent."""
+    cmd = ev.get("command")
+    args = ev.get("args") or []
+    # Strip subcommand
+    rest = []
+    seen_cmd = False
+    for a in args:
+        if not seen_cmd and a == cmd:
+            seen_cmd = True
+            continue
+        rest.append(a)
+
+    # Extract positional operands (ignoring known flags)
+    val_flags = {
+        "--root", "--format", "--render", "--level", "--limit", "--budget",
+        "--snippet-lines", "--sort", "--timeout-ms", "--ast-budget-nodes",
+        "--cache", "--cache-dir", "--depth", "--exclude", "--ext", "--type",
+        "--path", "--filter-kind", "--encoding", "--max-line-len", "--per-file",
+        "--around", "--expect-hash", "--delta-from", "--max-file-bytes",
+        "--max-bytes", "--max-lines", "--max-line-chars", "--max-total-bytes",
+    }
+    positionals = []
+    fixed = False
+    ignore_case = False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            positionals.extend(rest[i + 1:])
+            break
+        if a in ("-F", "--fixed"):
+            fixed = True
+            i += 1
+        elif a in ("-i", "--ignore-case"):
+            ignore_case = True
+            i += 1
+        elif a in val_flags:
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            positionals.append(a)
+            i += 1
+
+    if cmd == "grep" and positionals:
+        pat = positionals[0]
+        paths = positionals[1:] or ["."]
+        legacy = ["rg", "-n"]
+        if fixed:
+            legacy.append("-F")
+        if ignore_case:
+            legacy.append("-i")
+        legacy.append("--")
+        legacy.append(pat)
+        legacy.extend(paths)
+        return "rg", legacy
+
+    if cmd == "glob" and positionals:
+        pat = positionals[0]
+        if "/" not in pat:
+            return "find", ["find", ".", "-name", pat, "-not", "-path", "*/.git/*"]
+        return None, None
+
+    if cmd == "read" and len(positionals) == 1:
+        sel = positionals[0]
+        m = re.match(r"^([^:#]+):(\d+)-(\d+)$", sel)
+        if m:
+            path, a, b = m.group(1), m.group(2), m.group(3)
+            return "sed", ["sed", "-n", f"{a},{b}p", path]
+        if ":" not in sel and "#" not in sel:
+            return "cat", ["cat", sel]
+
+    return None, None
+
+
+def run_compare(ags_events, limit):
+    comparable = []
+    for ev in reversed(ags_events):
+        if ev.get("exit_code") != 0:
+            continue
+        cwd = ev.get("cwd") or ""
+        if not cwd or not os.path.isdir(cwd):
+            continue
+        tool_name, legacy_cmd = build_legacy_equivalent(ev)
+        if legacy_cmd:
+            comparable.append((ev, tool_name, legacy_cmd))
+        if len(comparable) >= limit:
+            break
+
+    if not comparable:
+        print("\nNo comparable grep/glob/read queries found yet.")
+        return
+
+    print(f"\n=== Head-to-Head Replay vs Normal Tools (last {len(comparable)} real queries) ===")
+    tot_ags_b = tot_leg_b = 0
+    tot_ags_ms = tot_leg_ms = 0.0
+    print(f"{'Query':<42} {'ags B':>8} {'legacy B':>9} {'Saved':>8} {'ags ms':>8} {'leg ms':>8}")
+    print("-" * 89)
+    for ev, tool_name, legacy_cmd in reversed(comparable):
+        cwd = ev["cwd"]
+        ags_cmd = [REAL_AGS, *(ev.get("args") or [])]
+        t0 = time.perf_counter_ns()
+        p_ags = subprocess.run(ags_cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ags_ms = (time.perf_counter_ns() - t0) / 1e6
+        ags_b = len(p_ags.stdout)
+
+        t1 = time.perf_counter_ns()
+        p_leg = subprocess.run(legacy_cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        leg_ms = (time.perf_counter_ns() - t1) / 1e6
+        leg_b = len(p_leg.stdout)
+
+        tot_ags_b += ags_b
+        tot_leg_b += leg_b
+        tot_ags_ms += ags_ms
+        tot_leg_ms += leg_ms
+        saved = ((leg_b - ags_b) / leg_b * 100.0) if leg_b > 0 else 0.0
+        label = ("ags " + " ".join(ev.get("args") or []))[:41]
+        print(f"{label:<42} {ags_b:>8} {leg_b:>9} {saved:>7.1f}% {ags_ms:>7.1f}ms {leg_ms:>7.1f}ms")
+
+    tot_saved = ((tot_leg_b - tot_ags_b) / tot_leg_b * 100.0) if tot_leg_b > 0 else 0.0
+    ags_tok = math.ceil(tot_ags_b / 4)
+    leg_tok = math.ceil(tot_leg_b / 4)
+    print("-" * 89)
+    print(
+        f"{'TOTAL (' + str(len(comparable)) + ' queries)':<42} "
+        f"{tot_ags_b:>8} {tot_leg_b:>9} {tot_saved:>7.1f}% "
+        f"{tot_ags_ms:>7.1f}ms {tot_leg_ms:>7.1f}ms"
+    )
+    print(f"Estimated model tokens: ags={ags_tok:,} vs legacy={leg_tok:,} (saved {leg_tok - ags_tok:+,} tokens / {tot_saved:.1f}%)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Personal agent-search (ags) usage & comparison report")
+    ap.add_argument("--compare", nargs="?", const=20, type=int, help="Replay last N queries vs rg/find/sed")
+    ap.add_argument("--tail", nargs="?", const=15, type=int, help="Show last N raw events")
+    ap.add_argument("--clear", action="store_true", help="Clear the usage log")
+    args = ap.parse_args()
+
+    if args.clear:
+        if os.path.exists(LOG_PATH):
+            os.remove(LOG_PATH)
+        print(f"Cleared {LOG_PATH}")
+        return
+
+    events = load_events()
+    if not events:
+        print(f"No events logged yet at {LOG_PATH}")
+        return
+
+    if args.tail:
+        for ev in events[-args.tail:]:
+            ts = ev.get("ts", "")
+            kind = ev.get("event", "")
+            if kind == "ags_call":
+                cmd_s = "ags " + " ".join(ev.get("args") or [])
+                print(f"[{ts}] ags ({ev.get('exit_code')}, {ev.get('elapsed_ms')}ms, {ev.get('stdout_bytes')}B/~{ev.get('est_tokens')}tok): {cmd_s}")
+            else:
+                print(f"[{ts}] BLOCKED ({ev.get('harness')}/{ev.get('tool')}): {ev.get('target')}")
+        return
+
+    ags_calls = [e for e in events if e.get("event") == "ags_call"]
+    blocked = [e for e in events if e.get("event") == "blocked_legacy"]
+
+    total_actions = len(ags_calls) + len(blocked)
+    adoption = (len(ags_calls) / total_actions * 100.0) if total_actions else 0.0
+
+    print(f"=== agent-search (ags) Personal Usage Report ===")
+    print(f"Log file       : {LOG_PATH} ({len(events)} total events)")
+    print(f"ags calls      : {len(ags_calls)}")
+    print(f"Legacy blocked : {len(blocked)}")
+    print(f"Adoption rate  : {adoption:.1f}%")
+
+    if ags_calls:
+        tot_b = sum(e.get("stdout_bytes", 0) for e in ags_calls)
+        tot_tok = sum(e.get("est_tokens", 0) for e in ags_calls)
+        lat = [e.get("elapsed_ms", 0.0) for e in ags_calls]
+        med_ms = statistics.median(lat)
+        p95_ms = sorted(lat)[max(0, int(len(lat) * 0.95) - 1)]
+        rc_cnt = collections.Counter(e.get("exit_code", 0) for e in ags_calls)
+        print(f"Total output   : {fmt_bytes(tot_b)} (~{tot_tok:,} est. tokens)")
+        print(f"Latency        : median {med_ms:.2f} ms | p95 {p95_ms:.2f} ms")
+        print(f"Exit codes     : ok(0)={rc_cnt[0]}  empty(1)={rc_cnt[1]}  err(2)={rc_cnt[2]}")
+
+        by_cmd = collections.defaultdict(list)
+        for e in ags_calls:
+            by_cmd[e.get("command") or "(none)"].append(e)
+        print("\nBy subcommand:")
+        print(f"  {'cmd':<10} {'calls':>6} {'med ms':>8} {'avg B':>9} {'tot tok':>9}")
+        for cmd, rows in sorted(by_cmd.items(), key=lambda kv: -len(kv[1])):
+            m_ms = statistics.median(r.get("elapsed_ms", 0.0) for r in rows)
+            avg_b = sum(r.get("stdout_bytes", 0) for r in rows) / len(rows)
+            t_tok = sum(r.get("est_tokens", 0) for r in rows)
+            print(f"  {cmd:<10} {len(rows):>6} {m_ms:>8.2f} {avg_b:>9.0f} {t_tok:>9,}")
+
+    if blocked:
+        by_ht = collections.Counter((e.get("harness", "?"), e.get("tool", "?")) for e in blocked)
+        print("\nBlocked legacy attempts:")
+        for (h, t), c in by_ht.most_common():
+            print(f"  {h:<10} {t:<14} {c}")
+
+    if args.compare is not None:
+        run_compare(ags_calls, args.compare)
+
+
+if __name__ == "__main__":
+    main()
