@@ -1,0 +1,226 @@
+namespace agent_search
+
+pub struct PprEdge {
+    pub src_node: str = ""
+    pub dst_node: str = ""
+    pub edge_type: str = ""
+    pub call_line: u64 = 0
+    pub call_col: u64 = 0
+    pub confidence: f64 = 0.0
+    pub provenance: str = ""
+    pub test_flag: bool = false
+}
+
+pub struct PprNodeScore {
+    pub node_id: str = ""
+    pub micro: i64 = 0
+    pub score: f64 = 0.0
+    pub seeds: Vec<str> = Vec.new<str>()
+    pub path: Vec<str> = Vec.new<str>()
+}
+
+pub struct PprResult {
+    pub scores: Vec<PprNodeScore> = Vec.new<PprNodeScore>()
+    pub residual: f64 = 0.0
+    pub iterations: u64 = 12
+}
+
+fn p_cmp_vec(a: Vec<str>, b: Vec<str>) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let c = std.text.cmp(a[i], b[i])
+        if c == .Less { return -1 }
+        if c == .Greater { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn p_find_idx(ids: Vec<str>, id: str) -> i64 {
+    for i in 0..ids.len() {
+        if ids[i] == id { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn ppr_rank(universe_in: Vec<str>, edges_in: Vec<PprEdge>, seeds_in: Vec<str>, depth: u64) -> PprResult {
+    // Canonical node_id ASC order.
+    let universe = universe_in.clone()
+    universe.sort()
+    // Deduplicate universe ids.
+    let uniq = Vec.new<str>()
+    for i in 0..universe.len() {
+        if i == 0 || universe[i] != universe[i - 1] {
+            uniq.push(universe[i].clone())
+        }
+    }
+    let ids = uniq.clone()
+    let n = ids.len()
+    if n == 0 {
+        return PprResult {}
+    }
+    // Resolve seeds inside the universe, deduplicated and sorted.
+    let seeds_raw = seeds_in.clone()
+    seeds_raw.sort()
+    let seeds = Vec.new<str>()
+    for i in 0..seeds_raw.len() {
+        let s = seeds_raw[i]
+        if p_find_idx(ids.clone(), s.clone()) >= 0 && !seeds.contains(s) {
+            seeds.push(s.clone())
+        }
+    }
+    if seeds.len() == 0 {
+        return PprResult {}
+    }
+    // Aggregate oriented weights: distinct (src,dst,edge_type,call_line,call_col).
+    let agg = Vec.new<i64>() // n*n weights, row-major
+    for i in 0..n {
+        for j in 0..n {
+            agg.push(0)
+        }
+    }
+    let seen_edges = Vec.new<str>()
+    for ei in 0..edges_in.len() {
+        let e = edges_in[ei]
+        let si = p_find_idx(ids.clone(), e.src_node.clone())
+        let di = p_find_idx(ids.clone(), e.dst_node.clone())
+        if si < 0 || di < 0 { continue }
+        let key = "${e.src_node}|${e.dst_node}|${e.edge_type}|${e.call_line}|${e.call_col}"
+        if seen_edges.contains(key) { continue }
+        seen_edges.push(key)
+        let pos = si.to_u64() * n + di.to_u64()
+        agg[pos] = agg[pos] + 1
+    }
+    // Out degree weight sums.
+    let outdeg = Vec.new<f64>()
+    for i in 0..n {
+        let sum: i64 = 0
+        for j in 0..n {
+            sum = sum + agg[i * n + j]
+        }
+        outdeg.push(sum.to_f64())
+    }
+    // Teleport vector over S'
+    let tele = Vec.new<f64>()
+    let inv = 1.0 / seeds.len().to_f64()
+    for i in 0..n {
+        if seeds.contains(ids[i].clone()) { tele.push(inv) } else { tele.push(0.0) }
+    }
+    let p = tele.clone()
+    let d = 0.85
+    let residual: f64 = 0.0
+    let iters: u64 = 12
+    for iter in 0..iters {
+        let prev = p.clone()
+        let dangling: f64 = 0.0
+        for j in 0..n {
+            if outdeg[j] == 0.0 {
+                dangling = dangling + p[j]
+            }
+        }
+        let next = Vec.new<f64>()
+        for j in 0..n {
+            next.push(0.0)
+        }
+        for i in 0..n {
+            if outdeg[i] <= 0.0 { continue }
+            let pi = p[i]
+            if pi == 0.0 { continue }
+            let row = i * n
+            for j in 0..n {
+                let w = agg[row + j]
+                if w > 0 {
+                    // Deterministic accumulation in j ASC (node_id ASC) order.
+                    next[j] = next[j] + pi * (w.to_f64() / outdeg[i])
+                }
+            }
+        }
+        for j in 0..n {
+            let val = d * (next[j] + dangling * tele[j]) + (1.0 - d) * tele[j]
+            next[j] = val
+        }
+        residual = 0.0
+        for j in 0..n {
+            residual = residual + std.f64.abs(next[j] - prev[j])
+        }
+        for j in 0..n {
+            p[j] = next[j]
+        }
+    }
+    // Seed provenance shortest paths (lexicographically smallest shortest path,
+    // path edge distance capped at depth).
+    let paths = Vec.new<Vec<str>>()
+    let has_path = Vec.new<bool>()
+    for i in 0..n {
+        paths.push(Vec.new<str>())
+        has_path.push(false)
+    }
+    for si in 0..seeds.len() {
+        let idx = p_find_idx(ids.clone(), seeds[si].clone())
+        if idx >= 0 {
+            let ii = idx.to_u64()
+            paths[ii].push(seeds[si].clone())
+            has_path[ii] = true
+        }
+    }
+    // Build neighbor list (all distinct destination node_ids with any aggregated edge)
+    let nbrs = Vec.new<Vec<u64>>()
+    for i in 0..n {
+        let row = i * n
+        let list = Vec.new<u64>()
+        for j in 0..n {
+            if agg[row + j] > 0 {
+                list.push(j)
+            }
+        }
+        nbrs.push(list)
+    }
+    let max_edges: u64 = depth
+    let changed = true
+    let rounds: u64 = 0
+    while changed && rounds <= n + 2 {
+        changed = false
+        rounds = rounds + 1
+        for i in 0..n {
+            if !has_path[i] { continue }
+            let cur_path = paths[i].clone()
+            if cur_path.len() == 0 { continue }
+            let edges_used = cur_path.len() - 1
+            if edges_used >= max_edges { continue }
+            let row = i * n
+            for jj in 0..nbrs[i].len() {
+                let j = nbrs[i][jj]
+                let cand = cur_path.clone()
+                cand.push(ids[j].clone())
+                if !has_path[j] {
+                    paths[j] = cand
+                    has_path[j] = true
+                    changed = true
+                } else {
+                    let cmp = p_cmp_vec(cand.clone(), paths[j].clone())
+                    if cmp < 0 {
+                        paths[j] = cand
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let out = Vec.new<PprNodeScore>()
+    for i in 0..n {
+        let scaled = p[i] * 1000000.0
+        let micro = std.f64.round_ties_even(scaled).to_i64()
+        let score = micro.to_f64() / 1000000.0
+        let sp = Vec.new<str>()
+        if has_path[i] && paths[i].len() > 0 {
+            sp.push(paths[i][0].clone())
+        }
+        let pp = Vec.new<str>()
+        if has_path[i] {
+            for k in 0..paths[i].len() {
+                pp.push(paths[i][k].clone())
+            }
+        }
+        out.push(PprNodeScore { node_id: ids[i].clone(), micro: micro, score: score, seeds: sp, path: pp })
+    }
+    PprResult { scores: out, residual: residual, iterations: iters }
+}

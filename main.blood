@@ -123,6 +123,13 @@ fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.
                     2
                 }
             }
+        } else if cmd == "graph" {
+            try { run_graph(move opts, root)? } catch {
+                e => {
+                    emit_error(e, cmd, fmt)
+                    2
+                }
+            }
         } else if cmd == "read" {
             try { run_read(move opts, root)? } catch {
                 e => {
@@ -131,7 +138,7 @@ fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.
                 }
             }
         } else {
-            fail err_hint("INVALID_ARGS", "Unsupported command: $cmd", "supported commands: glob, read, cache, mcp")
+            fail err_hint("INVALID_ARGS", "Unsupported command: $cmd", "supported commands: glob, grep, read, find, cache, graph, mcp")
         }
         rc
     } catch {

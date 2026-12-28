@@ -1,0 +1,1570 @@
+namespace agent_search
+
+pub struct XNode {
+    pub qname: str = ""
+    pub name: str = ""
+    pub kind: str = "function"
+    pub signature: str = ""
+    pub start_line: u64 = 1
+    pub start_col: u64 = 1
+    pub end_line: u64 = 1
+    pub is_exported: bool = false
+    pub parent_qname: str = ""
+}
+
+pub struct XRef {
+    pub src_qname: str = ""
+    pub callee_text: str = ""
+    pub receiver_text: str = ""
+    pub receiver_type: str = ""
+    pub import_binding: str = ""
+    pub module_specifier: str = ""
+    pub local_binding: str = ""
+    pub arity: i64 = -1
+    pub arg_types: str = ""
+    pub scope_qname: str = ""
+    pub kind: str = "call"
+    pub call_line: u64 = 1
+    pub call_col: u64 = 1
+}
+
+pub struct XAnchor {
+    pub src_qname: str = ""
+    pub reason: str = "unsupported_construct"
+    pub line: u64 = 1
+    pub col: u64 = 1
+}
+
+pub struct Extracted {
+    pub nodes: Vec<XNode> = Vec.new<XNode>()
+    pub refs: Vec<XRef> = Vec.new<XRef>()
+    pub anchors: Vec<XAnchor> = Vec.new<XAnchor>()
+}
+
+pub struct ImportBind {
+    pub local: str = ""
+    pub imported: str = ""
+    pub spec: str = ""
+}
+
+pub struct VarType {
+    pub name: str = ""
+    pub type_name: str = ""
+}
+
+pub struct ScopeEnt {
+    pub qname: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+    pub depth: u64 = 0
+    pub node_idx: i64 = -1
+}
+
+pub fn x_esc_segment(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s[i..i + 1]
+        if c == "\\" {
+            out.push("\\\\")
+        } else if c == "#" {
+            out.push("\\#")
+        } else if c == "@" {
+            out.push("\\@")
+        } else if c == ":" {
+            out.push("\\:")
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn x_unesc_segment(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0x5c && i + 1 < s.len() {
+            out.push(s[i + 1..i + 2])
+            i = i + 2
+        } else {
+            out.push(s[i..i + 1])
+            i = i + 1
+        }
+    }
+    out
+}
+
+pub fn x_node_id(rel: str, qname: str, line: u64, col: u64) -> str {
+    let out = x_esc_segment(rel)
+    out.push("#")
+    out.push(x_esc_segment(qname))
+    out.push("@${line}:${col}")
+    out
+}
+
+pub fn x_file_node_id(rel: str) -> str {
+    let out = x_esc_segment(rel)
+    out.push("#<file>")
+    out
+}
+
+pub fn x_is_ident_start(b: u8) -> bool {
+    (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || b == 0x5f || b == 0x24 || b >= 0x80
+}
+
+pub fn x_is_ident_byte(b: u8) -> bool {
+    x_is_ident_start(b) || (b >= 0x30 && b <= 0x39)
+}
+
+fn x_skip_ws(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && (s.byte(i) == 0x20 || s.byte(i) == 0x09) {
+        i = i + 1
+    }
+    i
+}
+
+fn x_ident_at(s: str, at: u64) -> (str, u64) {
+    if at >= s.len() || !x_is_ident_start(s.byte(at)) {
+        return ("", at)
+    }
+    let i = at
+    while i < s.len() && x_is_ident_byte(s.byte(i)) {
+        i = i + 1
+    }
+    (s[at..i].clone(), i)
+}
+
+pub fn x_mask_line(line: str, lang: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let quote: u8 = 0
+    let in_line_comment = false
+    let in_block = false
+    let allow_single = !(lang == "rust")
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_block {
+            out.push(" ")
+            if b == 0x2a && i + 1 < line.len() && line.byte(i + 1) == 0x2f {
+                out.push(" ")
+                i = i + 2
+                in_block = false
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        if in_line_comment {
+            out.push(" ")
+            i = i + 1
+            continue
+        }
+        if quote != 0 {
+            if b == 0x5c && i + 1 < line.len() {
+                out.push(" ")
+                out.push(" ")
+                i = i + 2
+                continue
+            }
+            if b == quote {
+                out.push(line[i..i + 1])
+                quote = 0
+                i = i + 1
+                continue
+            }
+            out.push(" ")
+            i = i + 1
+            continue
+        }
+        if b == 0x2f && i + 1 < line.len() && line.byte(i + 1) == 0x2f {
+            in_line_comment = true
+            out.push(" ")
+            out.push(" ")
+            i = i + 2
+            continue
+        }
+        if b == 0x2f && i + 1 < line.len() && line.byte(i + 1) == 0x2a {
+            in_block = true
+            out.push(" ")
+            out.push(" ")
+            i = i + 2
+            continue
+        }
+        if b == 0x23 && (lang == "python") {
+            in_line_comment = true
+            out.push(" ")
+            i = i + 1
+            continue
+        }
+        if b == 0x22 || b == 0x27 || b == 0x60 {
+            if b == 0x27 && !allow_single {
+                out.push(line[i..i + 1])
+                i = i + 1
+                continue
+            }
+            quote = b
+            out.push(line[i..i + 1])
+            i = i + 1
+            continue
+        }
+        out.push(line[i..i + 1])
+        i = i + 1
+    }
+    out
+}
+
+fn x_leading_indent(line: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 0x20 {
+            n = n + 1
+            i = i + 1
+        } else if b == 0x09 {
+            n = n + 4
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    n
+}
+
+fn x_first_col(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == 0x20 || line.byte(i) == 0x09) {
+        i = i + 1
+    }
+    scalar_count(line[0..i]) + 1
+}
+
+fn x_name_col(line_raw: str, line_masked: str, name: str, fallback: u64) -> u64 {
+    let i: u64 = 0
+    while i < line_masked.len() {
+        if x_is_ident_start(line_masked.byte(i)) {
+            let (w, e) = x_ident_at(line_masked, i)
+            if w == name {
+                return scalar_count(line_raw[0..i]) + 1
+            }
+            i = e
+        } else {
+            i = i + 1
+        }
+    }
+    fallback
+}
+
+fn x_brace_delta(masked: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..masked.len() {
+        let b = masked.byte(i)
+        if b == 0x7b {
+            n = n + 1
+        } else if b == 0x7d {
+            n = n - 1
+        }
+    }
+    n
+}
+
+fn x_scope_qname(stack: Vec<ScopeEnt>) -> str {
+    if stack.len() == 0 {
+        return ""
+    }
+    stack[stack.len() - 1].qname.clone()
+}
+
+fn x_enclosing_kind(stack: Vec<ScopeEnt>, kind: str) -> str {
+    let i = stack.len()
+    while i > 0 {
+        i = i - 1
+        if stack[i].kind == kind {
+            return stack[i].qname.clone()
+        }
+    }
+    ""
+}
+
+fn x_enclosing_any_kind(stack: Vec<ScopeEnt>, k1: str, k2: str, k3: str) -> str {
+    let i = stack.len()
+    while i > 0 {
+        i = i - 1
+        let k = stack[i].kind
+        if k == k1 || k == k2 || k == k3 {
+            return stack[i].qname.clone()
+        }
+    }
+    ""
+}
+
+fn x_find_var(vars: Vec<VarType>, name: str) -> str {
+    let i = vars.len()
+    while i > 0 {
+        i = i - 1
+        if vars[i].name == name {
+            return vars[i].type_name.clone()
+        }
+    }
+    ""
+}
+
+fn x_find_import(imports: Vec<ImportBind>, local: str) -> Option<ImportBind> {
+    let i = imports.len()
+    while i > 0 {
+        i = i - 1
+        if imports[i].local == local {
+            return .Some(ImportBind { local: imports[i].local.clone(), imported: imports[i].imported.clone(), spec: imports[i].spec.clone() })
+        }
+    }
+    .None
+}
+
+fn x_push_unique_node(mut out: Extracted, n: XNode) -> bool {
+    for i in 0..out.nodes.len() {
+        if out.nodes[i].qname == n.qname && out.nodes[i].start_line == n.start_line && out.nodes[i].start_col == n.start_col {
+            return false
+        }
+    }
+    out.nodes.push(n.clone())
+    true
+}
+
+fn x_add_ref(mut out: Extracted, r: XRef) {
+    for i in 0..out.refs.len() {
+        let e = out.refs[i]
+        if e.kind == r.kind && e.callee_text == r.callee_text && e.receiver_text == r.receiver_text && e.import_binding == r.import_binding && e.call_line == r.call_line && e.call_col == r.call_col && e.src_qname == r.src_qname {
+            return
+        }
+    }
+    out.refs.push(r.clone())
+}
+
+fn x_add_anchor(mut out: Extracted, src_qname: str, reason: str, line: u64, col: u64) {
+    for i in 0..out.anchors.len() {
+        let a = out.anchors[i]
+        if a.src_qname == src_qname && a.reason == reason && a.line == line && a.col == col {
+            return
+        }
+    }
+    out.anchors.push(XAnchor { src_qname: src_qname.clone(), reason: reason.clone(), line: line, col: col })
+}
+
+fn x_add_import(mut out: Extracted, mut imports: Vec<ImportBind>, line: u64, col: u64, imported: str, local: str, spec: str) {
+    let already = false
+    for i in 0..imports.len() {
+        if imports[i].local == local && imports[i].spec == spec {
+            already = true
+        }
+    }
+    if !already {
+        imports.push(ImportBind { local: local.clone(), imported: imported.clone(), spec: spec.clone() })
+    }
+    x_add_ref(mut out, XRef {
+        src_qname: "",
+        callee_text: imported.clone(),
+        import_binding: imported.clone(),
+        module_specifier: spec.clone(),
+        local_binding: local.clone(),
+        kind: "import",
+        call_line: line,
+        call_col: col,
+    })
+}
+
+fn x_parse_args(raw: str, open_at: u64) -> (i64, str) {
+    let depth: i64 = 0
+    let i = open_at
+    let args = Vec.new<str>()
+    let cur = ""
+    let started = false
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0x28 || b == 0x5b || b == 0x7b {
+            depth = depth + 1
+            if depth > 1 {
+                cur.push(raw[i..i + 1])
+            } else {
+                started = true
+            }
+        } else if b == 0x29 || b == 0x5d || b == 0x7d {
+            depth = depth - 1
+            if depth == 0 {
+                if started {
+                    let t = cur.trim()
+                    if !t.is_empty() {
+                        args.push(t.clone())
+                    }
+                }
+                break
+            }
+            cur.push(raw[i..i + 1])
+        } else if b == 0x2c && depth == 1 {
+            args.push(cur.trim().clone())
+            cur = ""
+        } else if depth >= 1 {
+            cur.push(raw[i..i + 1])
+        }
+        i = i + 1
+    }
+    let types = ""
+    for ai in 0..args.len() {
+        let a = args[ai]
+        let colon = a.find(":") catch { std.NotFound { .. } => a.len() }
+        let ty = if colon < a.len() { a[colon + 1..a.len()].trim() } else { "" }
+        if ai > 0 {
+            types.push(",")
+        }
+        types.push(ty)
+    }
+    let arity: i64 = if args.len() == 0 && !started { -1 } else { args.len().to_i64() }
+    // Empty parentheses () means arity 0, tracked via started.
+    if args.len() == 0 && started {
+        arity = 0
+    }
+    (arity, types)
+}
+
+fn x_scan_calls(mut out: Extracted, line_raw: str, line_masked: str, line_no: u64, lang: str, scope_qname: str, receiver_type_self: str, vars: Vec<VarType>, imports: Vec<ImportBind>) {
+    let i: u64 = 0
+    let prev_word = ""
+    while i < line_masked.len() {
+        let b = line_masked.byte(i)
+        if !x_is_ident_start(b) {
+            i = i + 1
+            continue
+        }
+        let start = i
+        let (word, end) = x_ident_at(line_masked, i)
+        let seg = word.clone()
+        let seg_end = end
+        let receiver = ""
+        let callee_start = start
+        let callee_end = end
+        let guard: u64 = 0
+        loop {
+            if guard > 8 {
+                break
+            }
+            guard = guard + 1
+            let nxt = x_skip_ws(line_masked, seg_end)
+            let sep_len: u64 = 0
+            if nxt < line_masked.len() && line_masked.byte(nxt) == 0x2e {
+                sep_len = 1
+            } else if nxt + 1 < line_masked.len() && line_masked.byte(nxt) == 0x3a && line_masked.byte(nxt + 1) == 0x3a {
+                sep_len = 2
+            } else if nxt + 1 < line_masked.len() && line_masked.byte(nxt) == 0x2d && line_masked.byte(nxt + 1) == 0x3e {
+                sep_len = 2
+            }
+            if sep_len == 0 {
+                break
+            }
+            let ns = x_skip_ws(line_masked, nxt + sep_len)
+            if ns >= line_masked.len() || !x_is_ident_start(line_masked.byte(ns)) {
+                break
+            }
+            let (nw, ne) = x_ident_at(line_masked, ns)
+            if receiver.is_empty() {
+                receiver = seg.clone()
+            } else {
+                receiver.push(".")
+                receiver.push(seg)
+            }
+            seg = nw.clone()
+            callee_start = ns
+            callee_end = ne
+            seg_end = ne
+        }
+        let after = x_skip_ws(line_masked, seg_end)
+        let is_call = after < line_masked.len() && line_masked.byte(after) == 0x28
+        // Any ident followed by ! (Rust/JS macro) is an unsupported construct.
+        if seg_end < line_masked.len() && line_masked.byte(seg_end) == 0x21 && after < line_masked.len() && line_masked.byte(after) == 0x28 && lang == "rust" {
+            let c = scalar_count(line_raw[0..start]) + 1
+            x_add_anchor(mut out, scope_qname, "unsupported_construct", line_no, c)
+        }
+        let kw = seg == "if" || seg == "for" || seg == "while" || seg == "switch" || seg == "catch" || seg == "return" || seg == "typeof" || seg == "sizeof" || seg == "function" || seg == "def" || seg == "class" || seg == "fn" || seg == "func" || seg == "match" || seg == "loop" || seg == "when" || seg == "else" || seg == "in" || seg == "new" || seg == "delete" || seg == "await" || seg == "yield" || seg == "raise" || seg == "print" || seg == "assert" || seg == "super" || seg == "import" || seg == "from" || seg == "use" || seg == "type" || seg == "struct" || seg == "enum" || seg == "interface" || seg == "trait" || seg == "impl" || seg == "pub" || seg == "let" || seg == "var" || seg == "const" || seg == "static" || seg == "async" || seg == "public" || seg == "private" || seg == "protected" || seg == "readonly" || seg == "override" || seg == "abstract" || seg == "get" || seg == "set" || seg == "defer" || seg == "go" || seg == "select" || seg == "range"
+        let decl_prev = prev_word == "function" || prev_word == "class" || prev_word == "def" || prev_word == "fn" || prev_word == "func" || prev_word == "struct" || prev_word == "interface" || prev_word == "enum" || prev_word == "trait" || prev_word == "impl" || prev_word == "type" || prev_word == "new"
+        if is_call && !kw && !decl_prev {
+            let (arity, arg_types) = x_parse_args(line_raw, after)
+            let col = scalar_count(line_raw[0..callee_start]) + 1
+            let rtype = ""
+            let ib = ""
+            let ms = ""
+            let lb = ""
+            if !receiver.is_empty() {
+                if receiver == "self" || receiver == "cls" || receiver == "this" || receiver == "Self" {
+                    rtype = receiver_type_self.clone()
+                } else if receiver == "super" {
+                    rtype = receiver_type_self.clone()
+                } else {
+                    let vt = x_find_var(vars, receiver)
+                    if !vt.is_empty() {
+                        rtype = vt
+                    } else if receiver.byte(0) >= 0x41 && receiver.byte(0) <= 0x5a {
+                        rtype = receiver.clone()
+                    }
+                }
+                if x_find_import(imports, receiver) is .Some(imp) {
+                    ib = "*".clone()
+                    ms = imp.spec.clone()
+                    lb = receiver.clone()
+                }
+            } else {
+                if x_find_import(imports, seg) is .Some(imp) {
+                    ib = imp.imported.clone()
+                    ms = imp.spec.clone()
+                    lb = seg.clone()
+                }
+            }
+            let src = if scope_qname.is_empty() { "" } else { scope_qname.clone() }
+            x_add_ref(mut out, XRef {
+                src_qname: src,
+                callee_text: seg.clone(),
+                receiver_text: receiver.clone(),
+                receiver_type: rtype,
+                import_binding: ib,
+                module_specifier: ms,
+                local_binding: lb,
+                arity: arity,
+                arg_types: arg_types,
+                scope_qname: scope_qname.clone(),
+                kind: "call",
+                call_line: line_no,
+                call_col: col,
+            })
+            // Continue inside the argument list so nested calls are found.
+            prev_word = seg.clone()
+            i = after + 1
+            continue
+        }
+        prev_word = word.clone()
+        i = end
+    }
+}
+
+fn x_strip_modifiers(trimmed: str) -> (str, bool) {
+    let s = trimmed.clone()
+    let exported = false
+    loop {
+        if s.starts_with("export ") {
+            exported = true
+            s = s[7..s.len()].trim().clone()
+            continue
+        }
+        if s.starts_with("default ") {
+            s = s[8..s.len()].trim().clone()
+            continue
+        }
+        if s.starts_with("async ") {
+            s = s[6..s.len()].trim().clone()
+            continue
+        }
+        if s.starts_with("pub ") {
+            exported = true
+            s = s[4..s.len()].trim().clone()
+            continue
+        }
+        if s.starts_with("pub(") {
+            exported = true
+            let rp = s.find(")") catch { std.NotFound { .. } => s.len() }
+            if rp < s.len() {
+                s = s[rp + 1..s.len()].trim().clone()
+            }
+            continue
+        }
+        if s.starts_with("public ") || s.starts_with("private ") || s.starts_with("protected ") || s.starts_with("static ") || s.starts_with("readonly ") || s.starts_with("abstract ") || s.starts_with("override ") || s.starts_with("declare ") {
+            let sp = s.find(" ") catch { std.NotFound { .. } => s.len() }
+            s = s[sp + 1..s.len()].trim().clone()
+            continue
+        }
+        break
+    }
+    (s, exported)
+}
+
+fn x_name_after_prefix(s: str, prefix: str) -> (str, u64) {
+    if !s.starts_with(prefix) {
+        return ("", 0)
+    }
+    let at = x_skip_ws(s, prefix.len())
+    let (nm, _e) = x_ident_at(s, at)
+    (nm, at)
+}
+
+fn x_line_has(s: str, needle: str) -> bool {
+    s.contains(needle)
+}
+
+fn x_find_decl_name(s: str, prefix: str) -> str {
+    if !s.starts_with(prefix) {
+        return ""
+    }
+    let at = x_skip_ws(s, prefix.len())
+    let (nm, _) = x_ident_at(s, at)
+    nm
+}
+
+fn x_find_after_token(s: str, token: str) -> str {
+    let pos = s.find(token) catch { std.NotFound { .. } => return "" }
+    let after = x_skip_ws(s, pos + token.len())
+    let (nm, _) = x_ident_at(s, after)
+    nm
+}
+
+fn x_add_simple_node(mut out: Extracted, stack: Vec<ScopeEnt>, name: str, kind: str, line_no: u64, col: u64, signature: str, exported: bool, parent_override: str) -> str {
+    let parent = if parent_override.is_empty() { x_scope_qname(stack) } else { parent_override.clone() }
+    let qname = if parent.is_empty() { name.clone() } else { "${parent}.${name}" }
+    let node = XNode {
+        qname: qname.clone(),
+        name: name.clone(),
+        kind: kind.clone(),
+        signature: signature.clone(),
+        start_line: line_no,
+        start_col: col,
+        end_line: line_no,
+        is_exported: exported,
+        parent_qname: parent.clone(),
+    }
+    let _ = x_push_unique_node(mut out, node)
+    qname
+}
+
+fn x_parse_string_literal(s: str, at: u64, quote: u8) -> (str, u64) {
+    if at >= s.len() || s.byte(at) != quote {
+        return ("", at)
+    }
+    let out = ""
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x5c && i + 1 < s.len() {
+            out.push(s[i + 1..i + 2])
+            i = i + 2
+            continue
+        }
+        if b == quote {
+            return (out, i + 1)
+        }
+        out.push(s[i..i + 1])
+        i = i + 1
+    }
+    (out, i)
+}
+
+fn x_parse_bindings_braces(text: str, base_col: u64, line_no: u64, mut out: Extracted, mut imports: Vec<ImportBind>, spec: str) {
+    // text is contents inside { ... }
+    let parts = text.split(",")
+    for pi in 0..parts.len() {
+        let p = parts[pi].trim()
+        if p.is_empty() {
+            continue
+        }
+        let as_pos = p.find(" as ") catch { std.NotFound { .. } => p.len() }
+        let imported = if as_pos < p.len() { p[0..as_pos].trim().clone() } else { p.clone() }
+        let local = if as_pos < p.len() { p[as_pos + 4..p.len()].trim().clone() } else { imported.clone() }
+        if imported.is_empty() || local.is_empty() {
+            continue
+        }
+        let c = scalar_count(p[0..if as_pos < p.len() { as_pos } else { p.len() }]) + 1
+        x_add_import(mut out, mut imports, line_no, base_col + c, imported, local, spec.clone())
+    }
+}
+
+fn x_parse_js_import(mut out: Extracted, mut imports: Vec<ImportBind>, raw: str, line_no: u64, trimmed: str) {
+    if trimmed.starts_with("export * from") || trimmed.starts_with("export *") {
+        x_add_anchor(mut out, "", "unsupported_construct", line_no, x_first_col(raw))
+        return
+    }
+    let from_pos = trimmed.find(" from ") catch { std.NotFound { .. } => trimmed.len() }
+    let head = ""
+    let spec = ""
+    if from_pos < trimmed.len() {
+        head = trimmed[0..from_pos].trim().clone()
+        let rest = trimmed[from_pos + 6..trimmed.len()]
+        let dq = rest.find("\"") catch { std.NotFound { .. } => rest.len() }
+        let sq = rest.find("'") catch { std.NotFound { .. } => rest.len() }
+        if dq < rest.len() {
+            let (sp, _) = x_parse_string_literal(rest, dq, 0x22)
+            spec = sp.clone()
+        } else if sq < rest.len() {
+            let (sp, _) = x_parse_string_literal(rest, sq, 0x27)
+            spec = sp.clone()
+        } else {
+            return
+        }
+    } else if trimmed.starts_with("import ") {
+        let rest = trimmed[7..trimmed.len()].trim()
+        if rest.starts_with("\"") {
+            let (sp, _) = x_parse_string_literal(rest, 0, 0x22)
+            spec = sp.clone()
+        } else if rest.starts_with("'") {
+            let (sp, _) = x_parse_string_literal(rest, 0, 0x27)
+            spec = sp.clone()
+        }
+        head = ""
+    } else {
+        return
+    }
+    if spec.is_empty() {
+        return
+    }
+    x_js_import_head(mut out, mut imports, head, spec, line_no, raw)
+}
+
+fn x_js_import_head(mut out: Extracted, mut imports: Vec<ImportBind>, head: str, spec: str, line_no: u64, raw: str) {
+    let col0 = x_first_col(raw)
+    let h = head.clone()
+    if h.starts_with("import ") {
+        h = h[7..h.len()].trim().clone()
+    }
+    // Namespace import:* as ns
+    if h.contains("* as ") {
+        let p = h.find("* as ") catch { std.NotFound { .. } => 0 }
+        let (nm, _) = x_ident_at(h, x_skip_ws(h, p + 5))
+        if !nm.is_empty() {
+            x_add_import(mut out, mut imports, line_no, col0, "*".clone(), nm, spec.clone())
+        }
+        return
+    }
+    let brace = h.find("{") catch { std.NotFound { .. } => h.len() }
+    if brace < h.len() {
+        let prefix = h[0..brace].trim().clone()
+        if !prefix.is_empty() {
+            let name = prefix.replace(",", "").trim()
+            x_add_import(mut out, mut imports, line_no, col0, "default".clone(), name, spec.clone())
+        }
+        let close = h.find("}") catch { std.NotFound { .. } => h.len() }
+        if close < h.len() && close > brace {
+            let inside = h[brace + 1..close].clone()
+            x_parse_bindings_braces(inside, col0, line_no, mut out, mut imports, spec.clone())
+        }
+        return
+    }
+    let clean = h.replace(",", "").trim()
+    if !clean.is_empty() {
+        let (nm, _) = x_ident_at(clean, 0)
+        if !nm.is_empty() {
+            x_add_import(mut out, mut imports, line_no, col0, "default".clone(), nm, spec.clone())
+        }
+    }
+}
+
+fn x_parse_python_import(mut out: Extracted, mut imports: Vec<ImportBind>, raw: str, line_no: u64, trimmed: str) {
+    let col0 = x_first_col(raw)
+    if trimmed.starts_with("from ") {
+        let imp = trimmed.find(" import ") catch { std.NotFound { .. } => return }
+        let mod_part = trimmed[5..imp].trim().clone()
+        let names = trimmed[imp + 8..trimmed.len()].trim().clone()
+        // strip trailing comment / parens
+        let clean = names.clone()
+        if clean.starts_with("(") {
+            clean = clean[1..clean.len()].trim().clone()
+        }
+        if clean.ends_with(")") {
+            clean = clean[0..clean.len() - 1].trim().clone()
+        }
+        let parts = clean.split(",")
+        for pi in 0..parts.len() {
+            let p = parts[pi].trim()
+            if p.is_empty() {
+                continue
+            }
+            let as_pos = p.find(" as ") catch { std.NotFound { .. } => p.len() }
+            let imported = if as_pos < p.len() { p[0..as_pos].trim().clone() } else { p.clone() }
+            let local = if as_pos < p.len() { p[as_pos + 4..p.len()].trim().clone() } else { imported.clone() }
+            // Drop trailing garbage such as backslash.
+            if imported.is_empty() || local.is_empty() || imported == "\\" {
+                continue
+            }
+            x_add_import(mut out, mut imports, line_no, col0, imported, local, mod_part.clone())
+        }
+    } else if trimmed.starts_with("import ") {
+        let rest = trimmed[7..trimmed.len()].clone()
+        let parts = rest.split(",")
+        for pi in 0..parts.len() {
+            let p = parts[pi].trim()
+            if p.is_empty() {
+                continue
+            }
+            let as_pos = p.find(" as ") catch { std.NotFound { .. } => p.len() }
+            let modname = if as_pos < p.len() { p[0..as_pos].trim().clone() } else { p.clone() }
+            let alias = if as_pos < p.len() { p[as_pos + 4..p.len()].trim().clone() } else {
+                let segs = modname.split(".")
+                if segs.len() > 0 { segs[0].clone() } else { modname.clone() }
+            }
+            if modname.is_empty() || alias.is_empty() {
+                continue
+            }
+            let segs = modname.split(".")
+            let last = if segs.len() > 0 { segs[segs.len() - 1].clone() } else { modname.clone() }
+            x_add_import(mut out, mut imports, line_no, col0, last, alias, modname.clone())
+        }
+    }
+}
+
+fn x_parse_go_import_line(mut out: Extracted, mut imports: Vec<ImportBind>, raw: str, line_no: u64, trimmed: str) -> bool {
+    // Returns true if import block opened/closed or handled.
+    let body = trimmed.clone()
+    if body == "import (" {
+        return true
+    }
+    if body.starts_with("import ") {
+        let rest = body[7..body.len()].trim().clone()
+        if rest == "(" {
+            return true
+        }
+        x_go_import_spec(mut out, mut imports, raw, line_no, rest)
+        return false
+    }
+    x_go_import_spec(mut out, mut imports, raw, line_no, body)
+    false
+}
+
+fn x_go_import_spec(mut out: Extracted, mut imports: Vec<ImportBind>, raw: str, line_no: u64, spec_text: str) {
+    let t = spec_text.trim()
+    if t.is_empty() || t == ")" {
+        return
+    }
+    let qpos = t.find("\"") catch { std.NotFound { .. } => t.find("`") catch { std.NotFound { .. } => return } }
+    let quote = t.byte(qpos)
+    let (spec, _) = x_parse_string_literal(t, qpos, quote)
+    if spec.is_empty() {
+        return
+    }
+    let alias_raw = t[0..qpos].trim().clone()
+    let base = basename(spec.clone())
+    let local = if alias_raw.is_empty() { base.clone() } else { alias_raw.clone() }
+    if local == "_" || local == "." {
+        return
+    }
+    let col0 = x_first_col(raw)
+    x_add_import(mut out, mut imports, line_no, col0, "*".clone(), local, spec)
+}
+
+fn x_split_last_dot(s: str) -> (str, str) {
+    let dot = s.rfind(".") catch { std.NotFound { .. } => return ("", s.clone()) }
+    (s[0..dot].clone(), s[dot + 1..s.len()].clone())
+}
+
+fn x_split_last_colon(s: str) -> (str, str) {
+    let last: u64 = s.len()
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == 0x3a && s.byte(i + 1) == 0x3a {
+            last = i
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    if last == s.len() {
+        return ("", s.clone())
+    }
+    (s[0..last].clone(), s[last + 2..s.len()].clone())
+}
+
+fn x_parse_rust_use(mut out: Extracted, mut imports: Vec<ImportBind>, raw: str, line_no: u64, trimmed: str) {
+    let rest = trimmed[4..trimmed.len()].trim().clone()
+    let body = rest.clone()
+    if body.ends_with(";") {
+        body = body[0..body.len() - 1].trim().clone()
+    }
+    let col0 = x_first_col(raw)
+    let brace = body.find("{") catch { std.NotFound { .. } => body.len() }
+    if brace < body.len() {
+        let prefix = body[0..brace].trim().clone()
+        let prefix_clean = if prefix.ends_with("::") { prefix[0..prefix.len() - 2].clone() } else { prefix.clone() }
+        let close = body.rfind("}") catch { std.NotFound { .. } => body.len() }
+        if close < body.len() && close > brace {
+            let inside = body[brace + 1..close].clone()
+            let parts = inside.split(",")
+            for pi in 0..parts.len() {
+                let p = parts[pi].trim()
+                if p.is_empty() || p == "*" || p == "self" {
+                    continue
+                }
+                let as_pos = p.find(" as ") catch { std.NotFound { .. } => p.len() }
+                let imported = if as_pos < p.len() { p[0..as_pos].trim().clone() } else { p.clone() }
+                let local = if as_pos < p.len() { p[as_pos + 4..p.len()].trim().clone() } else { imported.clone() }
+                if imported.is_empty() || local.is_empty() {
+                    continue
+                }
+                x_add_import(mut out, mut imports, line_no, col0, imported, local, prefix_clean.clone())
+            }
+        }
+        return
+    }
+    if body.ends_with("::*") {
+        return
+    }
+    let as_pos = body.find(" as ") catch { std.NotFound { .. } => body.len() }
+    let path_part = if as_pos < body.len() { body[0..as_pos].trim().clone() } else { body.clone() }
+    let alias = if as_pos < body.len() { body[as_pos + 4..body.len()].trim().clone() } else { "".clone() }
+    let (prefix, last) = x_split_last_colon(path_part.clone())
+    if prefix.is_empty() {
+        let local = if alias.is_empty() { last.clone() } else { alias.clone() }
+        x_add_import(mut out, mut imports, line_no, col0, "*".clone(), local, last)
+    } else {
+        let local = if alias.is_empty() { last.clone() } else { alias.clone() }
+        x_add_import(mut out, mut imports, line_no, col0, last, local, prefix)
+    }
+}
+
+fn x_line_is_keyword_control(name: str) -> bool {
+    name == "if" || name == "for" || name == "while" || name == "switch" || name == "catch" || name == "function" || name == "return" || name == "constructor" || name == "super" || name == "new"
+}
+
+fn x_js_method_name(s: str) -> str {
+    // s begins at identifier or modifier; find method-shaped `name(...)`
+    let t = s.clone()
+    loop {
+        if t.starts_with("async ") || t.starts_with("static ") || t.starts_with("public ") || t.starts_with("private ") || t.starts_with("protected ") || t.starts_with("readonly ") || t.starts_with("abstract ") || t.starts_with("override ") || t.starts_with("get ") || t.starts_with("set ") {
+            let sp = t.find(" ") catch { std.NotFound { .. } => t.len() }
+            t = t[sp + 1..t.len()].trim().clone()
+            continue
+        }
+        break
+    }
+    let (nm, end) = x_ident_at(t, 0)
+    if nm.is_empty() || x_line_is_keyword_control(nm) {
+        return ""
+    }
+    let after = x_skip_ws(t, end)
+    if after < t.len() && t.byte(after) == 0x28 {
+        // Exclude calls/assignments: method declaration has no '=' before '(' and either
+        // ends with '{', ':', ';', or has a return type.
+        return nm
+    }
+    ""
+}
+
+fn x_parse_ts_arrow_name(s: str) -> str {
+    let t = s.clone()
+    let keyword = ""
+    if t.starts_with("const ") {
+        t = t[6..t.len()].trim().clone()
+    } else if t.starts_with("let ") {
+        t = t[4..t.len()].trim().clone()
+    } else if t.starts_with("var ") {
+        t = t[4..t.len()].trim().clone()
+    } else {
+        return ""
+    }
+    let (nm, end) = x_ident_at(t, 0)
+    if nm.is_empty() {
+        return ""
+    }
+    let after = x_skip_ws(t, end)
+    if after < t.len() && t.byte(after) == 0x3a {
+        // skip type annotation until =
+        let eq = t.find("=") catch { std.NotFound { .. } => return "" }
+        let rhs = t[eq + 1..t.len()].trim().clone()
+        if rhs.starts_with("(") || rhs.starts_with("async (") || rhs.starts_with("async(") || rhs.starts_with("function") || rhs.starts_with("<") {
+            return nm
+        }
+        return ""
+    }
+    if after < t.len() && t.byte(after) == 0x3d {
+        let rhs = t[after + 1..t.len()].trim().clone()
+        if rhs.starts_with("(") || rhs.starts_with("async (") || rhs.starts_with("async(") || rhs.starts_with("function") || rhs.starts_with("<") || rhs.starts_with("async <") {
+            return nm
+        }
+    }
+    ""
+}
+
+fn x_parse_ts_const_name(s: str) -> str {
+    let t = s.clone()
+    if t.starts_with("const ") || t.starts_with("let ") || t.starts_with("var ") {
+        let sp = t.find(" ") catch { std.NotFound { .. } => return "" }
+        t = t[sp + 1..t.len()].trim().clone()
+    } else {
+        return ""
+    }
+    let (nm, _end) = x_ident_at(t, 0)
+    nm
+}
+
+fn x_var_type_from_line(s: str, lang: str) -> VarType {
+    // Handles let x: Type / const x: Type / x: Type = / var x Type / let x: Type =
+    let t = s.trim().clone()
+    let rest = t.clone()
+    if rest.starts_with("let ") || rest.starts_with("const ") || rest.starts_with("var ") {
+        let sp = rest.find(" ") catch { std.NotFound { .. } => return VarType {} }
+        rest = rest[sp + 1..rest.len()].trim().clone()
+    }
+    let (nm, end) = x_ident_at(rest, 0)
+    if nm.is_empty() {
+        return VarType {}
+    }
+    let after = x_skip_ws(rest, end)
+    if after < rest.len() && rest.byte(after) == 0x3a {
+        let ty_start = x_skip_ws(rest, after + 1)
+        if lang == "python" {
+            let eq = rest.find("=") catch { std.NotFound { .. } => rest.len() }
+            let ty = rest[ty_start..eq].trim().clone()
+            let (base, _rr) = x_split_last_dot(ty.clone())
+            if base.is_empty() { return VarType { name: nm, type_name: ty } }
+            return VarType { name: nm, type_name: ty }
+        }
+        let (ty, _e) = x_ident_at(rest, ty_start)
+        if !ty.is_empty() {
+            return VarType { name: nm, type_name: ty }
+        }
+    }
+    if lang == "go" {
+        let (ty, _e) = x_ident_at(rest, after)
+        if !ty.is_empty() && (ty.byte(0) >= 0x41 && ty.byte(0) <= 0x5a) {
+            return VarType { name: nm, type_name: ty }
+        }
+    }
+    // Constructor / composite-literal assignment: `w = Worker()`, `const s = new Shape()`, `p := &Shape{}`.
+    let eq = rest.find("=") catch { std.NotFound { .. } => rest.len() }
+    if eq < rest.len() {
+        let rhs = rest[eq + 1..rest.len()].trim().clone()
+        if rhs.starts_with("new ") {
+            rhs = rhs[4..rhs.len()].trim().clone()
+        }
+        if rhs.starts_with("&") {
+            rhs = rhs[1..rhs.len()].trim().clone()
+        }
+        let (ty, ty_end) = x_ident_at(rhs, 0)
+        if !ty.is_empty() && ty.byte(0) >= 0x41 && ty.byte(0) <= 0x5a {
+            let tail = x_skip_ws(rhs, ty_end)
+            if tail < rhs.len() && (rhs.byte(tail) == 0x28 || rhs.byte(tail) == 0x7b) {
+                return VarType { name: nm, type_name: ty }
+            }
+        }
+    }
+    VarType {}
+}
+
+fn x_filter_self_decl_refs(mut out: Extracted) {
+    let kept = Vec.new<XRef>()
+    for ri in 0..out.refs.len() {
+        let r = out.refs[ri].clone()
+        let drop_it = false
+        if r.kind == "call" && r.receiver_text.is_empty() {
+            for ni in 0..out.nodes.len() {
+                let n = out.nodes[ni]
+                if n.start_line == r.call_line && n.start_col == r.call_col && (n.name == r.callee_text || n.kind == "class") {
+                    drop_it = true
+                }
+            }
+        }
+        if !drop_it {
+            kept.push(r)
+        }
+    }
+    out.refs.clear()
+    for i in 0..kept.len() {
+        out.refs.push(kept[i].clone())
+    }
+}
+
+pub fn extract_tier1(rel: str, lang: str, text: str) -> Extracted {
+    let out = Extracted {}
+    let lines = split_raw_lines(text)
+    let tree = Vec.new<ScopeEnt>()
+    let imports = Vec.new<ImportBind>()
+    let vars = Vec.new<VarType>()
+    let brace_depth: i64 = 0
+    let py_indent: u64 = 0
+    let in_go_import = false
+    let in_rust_use = false
+    let total_lines = lines.len()
+    let li: u64 = 0
+    while li < lines.len() {
+        let line_no = li + 1
+        let raw = strip_cr(lines[li]).clone()
+        let masked = x_mask_line(raw, lang)
+        let trimmed = raw.trim().clone()
+        let is_py = lang == "python"
+        let is_blank = trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#") || trimmed.starts_with("/*") || trimmed.starts_with("*")
+        if is_py {
+            if !is_blank {
+                py_indent = x_leading_indent(raw)
+                while tree.len() > 0 && py_indent <= tree[tree.len() - 1].depth {
+                    let popped = tree.pop() catch { _ => ScopeEnt {} }
+                    if popped.node_idx >= 0 {
+                        let idx = popped.node_idx.to_u64()
+                        if idx < out.nodes.len() {
+                            let prev = if line_no > 1 { line_no - 1 } else { 1 }
+                            if prev >= out.nodes[idx].start_line {
+                                out.nodes[idx].end_line = prev
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            while tree.len() > 0 && brace_depth < tree[tree.len() - 1].depth.to_i64() {
+                let popped = tree.pop() catch { _ => ScopeEnt {} }
+                if popped.node_idx >= 0 {
+                    let idx = popped.node_idx.to_u64()
+                    if idx < out.nodes.len() {
+                        let prev = if line_no > 1 { line_no - 1 } else { 1 }
+                        if prev >= out.nodes[idx].start_line {
+                            out.nodes[idx].end_line = prev
+                        }
+                    }
+                }
+            }
+        }
+        if is_blank {
+            li = li + 1
+            continue
+        }
+        let indent_col = x_first_col(raw)
+        let cur_scope = if is_py { x_scope_qname(tree) } else { x_scope_qname(tree) }
+        let class_self = x_enclosing_any_kind(tree, "class", "struct", "impl")
+        let before_nodes = out.nodes.len()
+        let pushed_scope = false
+        let pushed_qname = ""
+        let pushed_kind = ""
+        let pushed_node_idx: i64 = -1
+        let brace_consumed = false
+        if lang == "typescript" || lang == "javascript" || lang == "tsx" {
+            let (s, exported) = x_strip_modifiers(trimmed.clone())
+            // imports
+            if s.starts_with("import ") && (s.contains(" from ") || s.contains("\"") || s.contains("'")) {
+                x_parse_js_import(mut out, mut imports, raw.clone(), line_no, trimmed.clone())
+            } else if s.starts_with("export *") {
+                x_add_anchor(mut out, cur_scope, "unsupported_construct", line_no, indent_col)
+            }
+            let kw_fn = s.starts_with("function ")
+            if kw_fn {
+                let nm = x_find_decl_name(s, "function ")
+                if !nm.is_empty() {
+                    // advance past optional generics? simple
+                    let q = x_add_simple_node(mut out, tree, nm, "function", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                    pushed_scope = true
+                    pushed_qname = q
+                    pushed_kind = "function"
+                }
+            } else if s.starts_with("class ") {
+                let nm = x_find_decl_name(s, "class ")
+                if !nm.is_empty() {
+                    let q = x_add_simple_node(mut out, tree, nm, "class", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                    // extends / implements
+                    let ext = x_find_after_token(s, " extends ")
+                    if !ext.is_empty() {
+                        let (_, base) = x_split_last_dot(ext)
+                        x_add_ref(mut out, XRef { src_qname: q.clone(), callee_text: base, kind: "inherit", call_line: line_no, call_col: indent_col })
+                    }
+                    let imp = x_find_after_token(s, " implements ")
+                    if !imp.is_empty() {
+                        let (_, base) = x_split_last_dot(imp)
+                        x_add_ref(mut out, XRef { src_qname: q.clone(), callee_text: base, kind: "impl", call_line: line_no, call_col: indent_col })
+                    }
+                    pushed_scope = true
+                    pushed_qname = q
+                    pushed_kind = "class"
+                }
+            } else if s.starts_with("interface ") {
+                let nm = x_find_decl_name(s, "interface ")
+                if !nm.is_empty() {
+                    let q = x_add_simple_node(mut out, tree, nm, "interface", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                    pushed_scope = true
+                    pushed_qname = q
+                    pushed_kind = "interface"
+                }
+            } else if s.starts_with("enum ") {
+                let nm = x_find_decl_name(s, "enum ")
+                if !nm.is_empty() {
+                    let q = x_add_simple_node(mut out, tree, nm, "enum", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                    pushed_scope = true
+                    pushed_qname = q
+                    pushed_kind = "enum"
+                }
+            } else if s.starts_with("type ") {
+                let nm = x_find_decl_name(s, "type ")
+                if !nm.is_empty() {
+                    let _ = x_add_simple_node(mut out, tree, nm, "type", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                }
+            } else if x_parse_ts_arrow_name(s) != "" {
+                let nm = x_parse_ts_arrow_name(s)
+                let q = x_add_simple_node(mut out, tree, nm, "function", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                pushed_scope = true
+                pushed_qname = q
+                pushed_kind = "function"
+            } else if s.starts_with("const ") || s.starts_with("let ") || s.starts_with("var ") {
+                let nm = x_parse_ts_const_name(s)
+                if !nm.is_empty() {
+                    let _ = x_add_simple_node(mut out, tree, nm, "constant", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                }
+            } else if (x_enclosing_any_kind(tree, "class", "interface", "enum")) != "" {
+                let mname = x_js_method_name(s)
+                if !mname.is_empty() {
+                    let cls = x_scope_qname(tree)
+                    let q = x_add_simple_node(mut out, tree, mname, "method", line_no, x_name_col(raw.clone(), masked.clone(), mname.clone(), indent_col), trimmed.clone(), true, cls)
+                    pushed_scope = true
+                    pushed_qname = q
+                    pushed_kind = "method"
+                }
+            }
+            // var type capture
+            let vt = x_var_type_from_line(trimmed.clone(), lang)
+            if !vt.name.is_empty() && !vt.type_name.is_empty() {
+                let (_, base) = x_split_last_dot(vt.type_name.clone())
+                vars.push(VarType { name: vt.name, type_name: base })
+            }
+            // JSX / TSX uppercase component invocations
+            if lang == "tsx" || lang == "javascript" {
+                let j: u64 = 0
+                while j + 1 < masked.len() {
+                    if masked.byte(j) == 0x3c && masked.byte(j + 1) >= 0x41 && masked.byte(j + 1) <= 0x5a {
+                        let prev_b = if j > 0 { masked.byte(j - 1) } else { 0x20 }
+                        if !(prev_b >= 0x30 && prev_b <= 0x39) {
+                            let c = scalar_count(raw[0..j]) + 1
+                            x_add_anchor(mut out, cur_scope, "unsupported_construct", line_no, c)
+                            break
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        } else if lang == "python" {
+            if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+                x_parse_python_import(mut out, mut imports, raw.clone(), line_no, trimmed.clone())
+            } else {
+                let (s, exported) = x_strip_modifiers(trimmed.clone())
+                let exported_py = !trimmed.starts_with("_") && tree.len() == 0 && !x_scope_qname(tree).contains(".")
+                if s.starts_with("async def ") || s.starts_with("def ") {
+                    let nm = if s.starts_with("async def ") { x_find_decl_name(s, "async def ") } else { x_find_decl_name(s, "def ") }
+                    if !nm.is_empty() {
+                        let kind = if x_enclosing_kind(tree, "class") != "" && tree.len() > 0 && tree[tree.len() - 1].kind == "class" { "method".clone() } else { "function".clone() }
+                        let q = x_add_simple_node(mut out, tree, nm, kind, line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported_py, "")
+                        pushed_scope = true
+                        pushed_qname = q
+                        pushed_kind = if tree.len() > 0 && tree[tree.len() - 1].kind == "class" { "method".clone() } else { "function".clone() }
+                    }
+                } else if s.starts_with("class ") {
+                    let nm = x_find_decl_name(s, "class ")
+                    if !nm.is_empty() {
+                        let q = x_add_simple_node(mut out, tree, nm, "class", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported_py, "")
+                        let lp = s.find("(") catch { std.NotFound { .. } => s.len() }
+                        let rp = s.find(")") catch { std.NotFound { .. } => s.len() }
+                        if lp < rp && lp < s.len() {
+                            let bases = s[lp + 1..rp].clone()
+                            let parts = bases.split(",")
+                            for bi in 0..parts.len() {
+                                let b = parts[bi].trim()
+                                if b.is_empty() || b == "object" || b == "ABC" {
+                                    continue
+                                }
+                                let (_, base) = x_split_last_dot(b.clone())
+                                x_add_ref(mut out, XRef { src_qname: q.clone(), callee_text: base, kind: "inherit", call_line: line_no, call_col: indent_col })
+                            }
+                        }
+                        pushed_scope = true
+                        pushed_qname = q
+                        pushed_kind = "class"
+                    }
+                }
+                let vt = x_var_type_from_line(trimmed.clone(), lang)
+                if !vt.name.is_empty() && !vt.type_name.is_empty() {
+                    vars.push(VarType { name: vt.name, type_name: vt.type_name })
+                }
+                if x_line_has(trimmed.clone(), "getattr(") {
+                    let p = trimmed.find("getattr(") catch { std.NotFound { .. } => 0 }
+                    x_add_anchor(mut out, cur_scope, "dyn_dispatch", line_no, scalar_count(raw[0..p]) + 1)
+                }
+                // computed member call obj[...](
+                let j: u64 = 0
+                while j + 1 < masked.len() {
+                    if masked.byte(j) == 0x5d && masked.byte(j + 1) == 0x28 {
+                        let c = scalar_count(raw[0..j]) + 1
+                        x_add_anchor(mut out, cur_scope, "dyn_dispatch", line_no, c)
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+        } else if lang == "go" {
+            let skip_calls_line = false
+            if in_go_import {
+                let t = trimmed.clone()
+                if t.starts_with(")") {
+                    in_go_import = false
+                } else {
+                    x_go_import_spec(mut out, mut imports, raw.clone(), line_no, t)
+                }
+                skip_calls_line = true
+            } else if trimmed.starts_with("import ") {
+                if trimmed.trim() == "import (" {
+                    in_go_import = true
+                } else {
+                    let _ = x_parse_go_import_line(mut out, mut imports, raw.clone(), line_no, trimmed.clone())
+                }
+                skip_calls_line = true
+            }
+            if !skip_calls_line {
+                let (s, exported) = x_strip_modifiers(trimmed.clone())
+                if s.starts_with("func ") {
+                    let rest = s[5..s.len()].trim().clone()
+                    let nm = ""
+                    let recv_type = ""
+                    if rest.starts_with("(") {
+                        let rp = rest.find(")") catch { std.NotFound { .. } => rest.len() }
+                        let recv = if rp < rest.len() { rest[1..rp].clone() } else { "".clone() }
+                        // receiver type: last identifier, skipping *
+                        let last_id = ""
+                        let i: u64 = 0
+                        while i < recv.len() {
+                            if x_is_ident_start(recv.byte(i)) {
+                                let (id, e) = x_ident_at(recv, i)
+                                last_id = id.clone()
+                                i = e
+                            } else {
+                                i = i + 1
+                            }
+                        }
+                        recv_type = last_id
+                        let after_r = if rp + 1 < rest.len() { rest[rp + 1..rest.len()].trim().clone() } else { "".clone() }
+                        let (n2, _e2) = x_ident_at(after_r, 0)
+                        nm = n2
+                    } else {
+                        let (n2, _e2) = x_ident_at(rest, 0)
+                        nm = n2
+                    }
+                    if !nm.is_empty() {
+                        let exp_go = if nm.len() > 0 && nm.byte(0) >= 0x41 && nm.byte(0) <= 0x5a { true } else { exported }
+                        if !recv_type.is_empty() {
+                            let q = x_add_simple_node(mut out, tree, nm, "method", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exp_go, recv_type.clone())
+                            pushed_scope = true
+                            pushed_qname = q
+                            pushed_kind = "method"
+                        } else {
+                            let q = x_add_simple_node(mut out, tree, nm, "function", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exp_go, "")
+                            pushed_scope = true
+                            pushed_qname = q
+                            pushed_kind = "function"
+                        }
+                    }
+                } else if s.starts_with("type ") {
+                    let nm = x_find_decl_name(s, "type ")
+                    if !nm.is_empty() {
+                        let is_struct = s.contains(" struct")
+                        let is_iface = s.contains(" interface")
+                        let kind = if is_struct { "struct".clone() } else if is_iface { "interface".clone() } else { "type".clone() }
+                        let exp_go = nm.byte(0) >= 0x41 && nm.byte(0) <= 0x5a
+                        let q = x_add_simple_node(mut out, tree, nm, kind.clone(), line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exp_go, "")
+                        if is_struct || is_iface {
+                            pushed_scope = true
+                            pushed_qname = q
+                            pushed_kind = kind
+                        }
+                    }
+                } else if tree.len() > 0 && (tree[tree.len() - 1].kind == "struct" || tree[tree.len() - 1].kind == "interface") {
+                    let t = trimmed.clone()
+                    if !t.starts_with("}") && !t.contains("(") && !t.contains("{") && !t.contains(" ") {
+                        if t.contains(".") || (t.len() > 0 && (t.byte(0) >= 0x41 && t.byte(0) <= 0x5a)) {
+                            x_add_anchor(mut out, cur_scope, "unsupported_construct", line_no, indent_col)
+                        }
+                    }
+                }
+                let vt = x_var_type_from_line(trimmed.clone(), lang)
+                if !vt.name.is_empty() && !vt.type_name.is_empty() {
+                    vars.push(VarType { name: vt.name, type_name: vt.type_name })
+                }
+            }
+        } else if lang == "rust" {
+            let (s, exported) = x_strip_modifiers(trimmed.clone())
+            if s.starts_with("use ") {
+                x_parse_rust_use(mut out, mut imports, raw.clone(), line_no, s.clone())
+            } else {
+                if s.starts_with("impl ") || s.starts_with("unsafe impl ") || s.starts_with("impl<") {
+                    let rest = s.clone()
+                    if rest.starts_with("unsafe ") {
+                        rest = rest[7..rest.len()].trim().clone()
+                    }
+                    if rest.starts_with("impl") {
+                        rest = rest[4..rest.len()].trim().clone()
+                        if rest.starts_with("<") {
+                            let gt = rest.find(">") catch { std.NotFound { .. } => rest.len() }
+                            if gt < rest.len() {
+                                rest = rest[gt + 1..rest.len()].trim().clone()
+                            }
+                        }
+                        let for_pos = rest.find(" for ") catch { std.NotFound { .. } => rest.len() }
+                        let trait_name_raw = if for_pos < rest.len() { rest[0..for_pos].trim().clone() } else { "".clone() }
+                        let type_raw = if for_pos < rest.len() { rest[for_pos + 5..rest.len()].trim().clone() } else { rest.clone() }
+                        let type_clean = type_raw.clone()
+                        let brace = type_clean.find("{") catch { std.NotFound { .. } => type_clean.len() }
+                        if brace < type_clean.len() { type_clean = type_clean[0..brace].trim().clone() }
+                        let (_, type_name) = x_split_last_colon(type_clean)
+                        let trait_name = ""
+                        if !trait_name_raw.is_empty() {
+                            let tr = trait_name_raw.clone()
+                            let lt = tr.find("<") catch { std.NotFound { .. } => tr.len() }
+                            if lt < tr.len() { tr = tr[0..lt].trim().clone() }
+                            let (_, tn) = x_split_last_colon(tr)
+                            trait_name = tn
+                        }
+                        pushed_scope = true
+                        pushed_qname = type_name.clone()
+                        pushed_kind = "impl"
+                        pushed_node_idx = -1
+                        if !trait_name.is_empty() {
+                            // Source for IMPLEMENTS: type node if known, else file-level.
+                            let src = ""
+                            for ni in 0..out.nodes.len() {
+                                if out.nodes[ni].name == type_name && (out.nodes[ni].kind == "struct" || out.nodes[ni].kind == "enum" || out.nodes[ni].kind == "class") {
+                                    src = out.nodes[ni].qname.clone()
+                                }
+                            }
+                            x_add_ref(mut out, XRef { src_qname: src, callee_text: trait_name, kind: "impl", call_line: line_no, call_col: indent_col })
+                        }
+                    }
+                } else if s.starts_with("fn ") || s.starts_with("async fn ") || s.starts_with("const fn ") || s.starts_with("pub async fn ") {
+                    let rest = s.clone()
+                    if rest.starts_with("async ") { rest = rest[6..rest.len()].trim().clone() }
+                    if rest.starts_with("const ") { rest = rest[6..rest.len()].trim().clone() }
+                    let nm = x_find_decl_name(rest.clone(), "fn ")
+                    if !nm.is_empty() {
+                        let parent_scope = if tree.len() > 0 && tree[tree.len() - 1].kind == "impl" { tree[tree.len() - 1].qname.clone() } else { x_scope_qname(tree) }
+                        let kind = if !parent_scope.is_empty() && tree.len() > 0 && tree[tree.len() - 1].kind == "impl" { "method".clone() } else { "function".clone() }
+                        let q = x_add_simple_node(mut out, tree, nm, kind, line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, if kind == "method" { parent_scope } else { "" })
+                        pushed_scope = true
+                        pushed_qname = q
+                        pushed_kind = "function"
+                        if kind == "method" { pushed_kind = "method".clone() }
+                    }
+                } else if s.starts_with("struct ") {
+                    let nm = x_find_decl_name(s, "struct ")
+                    if !nm.is_empty() {
+                        let q = x_add_simple_node(mut out, tree, nm, "struct", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                        pushed_scope = true; pushed_qname = q; pushed_kind = "struct";
+                    }
+                } else if s.starts_with("enum ") {
+                    let nm = x_find_decl_name(s, "enum ")
+                    if !nm.is_empty() {
+                        let q = x_add_simple_node(mut out, tree, nm, "enum", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                        pushed_scope = true; pushed_qname = q; pushed_kind = "enum";
+                    }
+                } else if s.starts_with("trait ") {
+                    let nm = x_find_decl_name(s, "trait ")
+                    if !nm.is_empty() {
+                        let q = x_add_simple_node(mut out, tree, nm, "interface", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "")
+                        pushed_scope = true; pushed_qname = q; pushed_kind = "interface";
+                    }
+                } else if s.starts_with("type ") {
+                    let nm = x_find_decl_name(s, "type ")
+                    if !nm.is_empty() {
+                        let _ = x_add_simple_node(mut out, tree, nm, "type", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "");
+                    }
+                } else if s.starts_with("const ") || s.starts_with("static ") {
+                    let nm = if s.starts_with("const ") { x_find_decl_name(s, "const ") } else { x_find_decl_name(s, "static ") }
+                    if !nm.is_empty() {
+                        let _ = x_add_simple_node(mut out, tree, nm, "constant", line_no, x_name_col(raw.clone(), masked.clone(), nm.clone(), indent_col), trimmed.clone(), exported, "");
+                    }
+                }
+                if s.starts_with("macro_rules!") {
+                    x_add_anchor(mut out, cur_scope, "unsupported_construct", line_no, indent_col)
+                }
+                let vt = x_var_type_from_line(trimmed.clone(), lang)
+                if !vt.name.is_empty() && !vt.type_name.is_empty() {
+                    let (_, base) = x_split_last_colon(vt.type_name.clone());
+                    vars.push(VarType { name: vt.name, type_name: base })
+                }
+            }
+        }
+        // Scan calls on the declaration line using the enclosing scope before push?
+        // Use new scope if declaration is a function/method so calls in same-line bodies belong to it.
+        let scan_scope = if pushed_scope && (pushed_kind == "function" || pushed_kind == "method") { pushed_qname.clone() } else { cur_scope.clone() }
+        let self_type = if !class_self.is_empty() { class_self.clone() } else { pushed_qname.clone() }
+        if !(lang == "python" && (trimmed.starts_with("import ") || trimmed.starts_with("from "))) && !(lang == "rust" && s_starts_use(trimmed.clone())) && !(lang == "go" && (trimmed.starts_with("import") || in_go_import)) && !(lang == "typescript" && false) {
+            x_scan_calls(mut out, raw.clone(), masked.clone(), line_no, lang, scan_scope, self_type, vars.clone(), imports.clone())
+        }
+        // Update brace depth and push scopes after processing.
+        if !is_py {
+            let delta = x_brace_delta(masked.clone())
+            brace_depth = brace_depth + delta
+            if pushed_scope && pushed_qname != "" {
+                let opens = masked.contains("{")
+                let closes = masked.contains("}")
+                let self_contained = opens && closes && delta == 0
+                if !self_contained && opens {
+                    let idx: i64 = if pushed_node_idx >= 0 { pushed_node_idx } else {
+                        // find last node matching pushed_qname
+                        let found: i64 = -1
+                        for ni in 0..out.nodes.len() {
+                            if out.nodes[ni].qname == pushed_qname && out.nodes[ni].start_line == line_no {
+                                found = ni.to_i64()
+                            }
+                        }
+                        found
+                    }
+                    tree.push(ScopeEnt { qname: pushed_qname.clone(), name: pushed_qname.clone(), kind: pushed_kind.clone(), depth: brace_depth.to_u64(), node_idx: idx })
+                }
+            }
+        } else if pushed_scope && pushed_qname != "" {
+            let idx: i64 = -1
+            for ni in 0..out.nodes.len() {
+                if out.nodes[ni].qname == pushed_qname && out.nodes[ni].start_line == line_no {
+                    idx = ni.to_i64()
+                }
+            }
+            tree.push(ScopeEnt { qname: pushed_qname.clone(), name: pushed_qname.clone(), kind: pushed_kind.clone(), depth: py_indent, node_idx: idx })
+        }
+        li = li + 1
+    }
+    // close remaining scopes at EOF
+    while tree.len() > 0 {
+        let popped = tree.pop() catch { _ => ScopeEnt {} }
+        if popped.node_idx >= 0 {
+            let idx = popped.node_idx.to_u64()
+            if idx < out.nodes.len() {
+                if total_lines >= out.nodes[idx].start_line {
+                    out.nodes[idx].end_line = total_lines
+                }
+            }
+        }
+    }
+    x_filter_self_decl_refs(mut out)
+    out
+}
+
+fn s_starts_use(s: str) -> bool {
+    s.starts_with("use ")
+}
+
+pub fn tier1_lang(slug: str) -> bool {
+    slug == "typescript" || slug == "javascript" || slug == "tsx" || slug == "python" || slug == "go" || slug == "rust"
+}
+
+pub fn graph_lang_slug(rel: str) -> str {
+    let slug = extension_lang(rel)
+    if slug.is_empty() {
+        return "other".clone()
+    }
+    std.text.lower(slug)
+}
+
+pub fn graph_tier_lang(slug: str) -> str {
+    if tier1_lang(slug) {
+        slug.clone()
+    } else {
+        "other".clone()
+    }
+}
+
+pub fn graph_is_test_path(rel: str) -> bool {
+    let parts = split_path_parts(rel)
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p == "test" || p == "tests" || p == "__tests__" || p == "spec" {
+            return true
+        }
+    }
+    let base = basename(rel.clone())
+    if base.starts_with("test_") {
+        return true
+    }
+    if base.contains("_test.") || base.contains(".test.") || base.contains(".spec.") {
+        return true
+    }
+    false
+}
