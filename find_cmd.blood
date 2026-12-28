@@ -1463,11 +1463,181 @@ fn find_build_facets(rows: Vec<FindRow>) -> str {
 
 // --------------------------------- main -------------------------------------
 
-pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Error } {
+pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Error } {
     let started = std.perf.now_ns()
     let deadline_ns = started + o.timeout_ms * 1000000
     let fmt = o.format ?? "tsv"
     let style = o.render
+
+    // Part II.6: --impact-of / --reachable-from primary traversal mode.
+    if o.impact_of is .Some(_) || o.reachable_from is .Some(_) {
+        let is_impact = o.impact_of is .Some(_)
+        let target = if is_impact { o.impact_of ?? "".clone() } else { o.reachable_from ?? "".clone() }
+        let lg = graph_load_for_query(o.clone(), root.clone())?
+        let g = lg.graph
+        let wid = lg.wid
+        let warns = o.config_warnings.clone()
+        for wi in 0..lg.warnings.len() { warns.push(lg.warnings[wi].clone()) }
+        let r = gc_resolve_operand(g.clone(), target.clone(), target.contains("/"))
+        if !r.found && !r.ambiguous {
+            let completed = !lg.stale_off
+            let total: Option<u64> = if completed { .Some(0) } else { .None }
+            let cj: Option<str> = if lg.stale_off {
+                gc_cliff_json(g.clone(), wid.clone(), CliffAccum { stale_files: lg.stale }, lg.stale, false)
+            } else {
+                .None
+            }
+            let meta = OutputMeta {
+                command: "find".clone(),
+                mode: "entries".clone(),
+                completed: completed,
+                total: total,
+                shown: 0,
+                files_scanned: lg.files_scanned,
+                truncated: false,
+                omitted: 0,
+                timed_out: false,
+                stale: lg.stale,
+                skipped: SkipCounts {},
+                warnings: sort_dedup_warnings(warns),
+                did_you_mean: r.suggestions,
+                cliffs: cj,
+            }
+            find_render_and_emit(o, meta, Vec.new<FindRow>())?
+            find_emit_stats(o, started)?
+            return 1
+        }
+        let idxs = gc_operand_or_error(g.clone(), target.clone(), target.contains("/"), o.all_matches)?
+        let gopt = o.clone()
+        if !gopt.depth_set {
+            let d: u64 = if is_impact { 2 } else { 5 }
+            gopt.depth = DepthRange { min: d, max: d, unbounded: false }
+        } else if gopt.depth.max > 5 || gopt.depth.unbounded {
+            fail err_hint("INVALID_ARGS", "Graph --depth exceeds maximum 5", "use --depth N with N <= 5")
+        }
+        let trav_op = if is_impact { "impact".clone() } else { "callees".clone() }
+        let all_trows = Vec.new<GraphRow>()
+        let acc = CliffAccum { stale_files: if lg.stale_off { lg.stale } else { 0 } }
+        let any_capped = false
+        let any_timed = false
+        let any_incomplete = lg.stale_off
+        for ii in 0..idxs.len() {
+            let trav = gc_traverse_single(g.clone(), gopt.clone(), trav_op.clone(), idxs[ii], deadline_ns)
+            if trav.capped { any_capped = true }
+            if trav.timed_out { any_timed = true }
+            if !trav.completed { any_incomplete = true }
+            for ci in 0..trav.acc.sites.len() { acc.sites.push(trav.acc.sites[ci].clone()) }
+            for ti in 0..trav.rows.len() { all_trows.push(trav.rows[ti].clone()) }
+        }
+        // Sort by (depth ASC, path ASC, line ASC).
+        all_trows.sort_by { (a, b) -> Ordering => {
+            if a.depth < b.depth { .Less }
+            else if a.depth > b.depth { .Greater }
+            else if a.path < b.path { .Less }
+            else if a.path > b.path { .Greater }
+            else if a.line < b.line { .Less }
+            else if a.line > b.line { .Greater }
+            else { .Equal }
+        } }
+        // Deduplicate by (path, line, depth).
+        let uniq = Vec.new<GraphRow>()
+        for i in 0..all_trows.len() {
+            let tr = all_trows[i]
+            let dup = false
+            for j in 0..uniq.len() {
+                if uniq[j].path == tr.path && uniq[j].line == tr.line {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                uniq.push(tr.clone())
+            }
+        }
+        let limit_eff: u64 = o.limit ?? 100
+        let shown_n = if limit_eff > 0 && uniq.len() > limit_eff { limit_eff } else { uniq.len() }
+        let rows = Vec.new<FindRow>()
+        let role_name = if is_impact { "impact".clone() } else { "reachable".clone() }
+        let flag_name = if is_impact { "--impact-of".clone() } else { "--reachable-from".clone() }
+        for i in 0..shown_n {
+            let tr = uniq[i]
+            let line_no: u64 = if tr.line > 0 { tr.line } else { 1 }
+            let d_f: f64 = if tr.depth > 0 { tr.depth.to_f64() } else { 1.0 }
+            let sc: f64 = 1.0 / d_f
+            let reasons = Vec.new<str>()
+            reasons.push(flag_name.clone())
+            reasons.push("depth:${tr.depth}")
+            reasons.sort()
+            let meta_opt: Option<FileMeta> = if o.metadata {
+                let abs = abs_join(root, tr.path)
+                let sp = spool_file(abs, 1048576)
+                if sp.ok && !sp.overflow {
+                    let src = decode_source(sp.data.view_of())
+                    let st_m: i64 = try { std.sys.Fs.stat(abs)?.modified.ns } catch { _ => 0 }
+                    .Some(FileMeta {
+                        bytes: sp.total_bytes,
+                        lines: line_count(src.text),
+                        lang: extension_lang(tr.path),
+                        encoding: src.encoding,
+                        eol: if src.binary { "none".clone() } else { detect_eol(src.text) },
+                        hash: sp.hash,
+                        mtime_ns: st_m,
+                        sensitive: is_sensitive_path(tr.path),
+                    })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            rows.push(FindRow {
+                rank: i + 1,
+                path: tr.path.clone(),
+                line: line_no,
+                scope: .None,
+                scope_method: "none".clone(),
+                score: sc,
+                role: role_name.clone(),
+                reasons: reasons,
+                snippet: .None,
+                expanded: .None,
+                complete_unit: .None,
+                reason: .None,
+                truncated: false,
+                untrusted_repo_content: false,
+                metadata: meta_opt,
+            })
+        }
+        if rows.len() == 0 && (any_timed || any_capped) {
+            fail err_hint("RESOURCE_LIMIT", "Traversal stopped by resource cap before any results", "raise --max-nodes, --depth, or --timeout-ms")
+        }
+        let completed = !any_incomplete
+        let total: Option<u64> = if completed { .Some(uniq.len()) } else { .None }
+        let omitted: u64 = if completed && uniq.len() >= rows.len() { uniq.len() - rows.len() } else { 0 }
+        let truncated = any_capped || any_timed || rows.len() < uniq.len()
+        if any_timed { warns.push("cap_reached:timeout".clone()) }
+        if any_capped && !any_timed { warns.push("cap_reached:max_nodes".clone()) }
+        let cj = gc_cliff_json(g.clone(), wid.clone(), acc, if lg.stale_off { lg.stale } else { 0 }, any_capped || any_timed)
+        let meta = OutputMeta {
+            command: "find".clone(),
+            mode: "entries".clone(),
+            completed: completed,
+            total: total,
+            shown: rows.len(),
+            files_scanned: lg.files_scanned,
+            truncated: truncated,
+            omitted: omitted,
+            timed_out: any_timed,
+            stale: lg.stale,
+            skipped: SkipCounts {},
+            warnings: sort_dedup_warnings(warns),
+            cliffs: cj,
+        }
+        find_render_and_emit(o, meta, rows)?
+        find_emit_stats(o, started)?
+        if meta.shown > 0 { return 0 }
+        return 1
+    }
 
     // Predicate patterns.
     let name_pats = Vec.new<GlobPattern>()
@@ -1553,7 +1723,8 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     }
     let has_query = terms.len() > 0
     let has_content_preds = o.content_filters.len() > 0
-    let has_any_pred = name_pats.len() > 0 || path_pats.len() > 0 || neg_pats.len() > 0 || o.ext_filter.len() > 0 || o.type_filter.len() > 0 || o.find_size_set || o.depth_set || o.empty_only || o.nonempty_only || o.changed || o.modified_since is .Some(_) || has_content_preds
+    let has_sym_filter = o.has_symbol is .Some(_)
+    let has_any_pred = name_pats.len() > 0 || path_pats.len() > 0 || neg_pats.len() > 0 || o.ext_filter.len() > 0 || o.type_filter.len() > 0 || o.find_size_set || o.depth_set || o.empty_only || o.nonempty_only || o.changed || o.modified_since is .Some(_) || has_content_preds || has_sym_filter
     let is_predicate_mode = !has_query && has_any_pred
 
     // Predicate reason names.
@@ -1574,6 +1745,36 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if has_content_preds { pred_flags.push("--content".clone()) }
     if o.content_regex { pred_flags.push("--regex".clone()) }
     if o.content_same_line { pred_flags.push("--same-line".clone()) }
+    if has_sym_filter { pred_flags.push("--has-symbol".clone()) }
+
+    // Part II.6: --has-symbol filter.
+    let has_sym_paths = Vec.new<str>()
+    let has_sym_stale: u64 = 0
+    let has_sym_stale_off = false
+    let has_sym_warnings = Vec.new<str>()
+    let has_sym_did = Vec.new<str>()
+    let has_sym_cliffs: Option<str> = .None
+    if o.has_symbol is .Some(sym_name) {
+        let lg = graph_load_for_query(o.clone(), root.clone())?
+        has_sym_stale = lg.stale
+        has_sym_stale_off = lg.stale_off
+        for wi in 0..lg.warnings.len() { has_sym_warnings.push(lg.warnings[wi].clone()) }
+        let r = gc_resolve_operand(lg.graph.clone(), sym_name.clone(), false)
+        if !r.found && !r.ambiguous {
+            has_sym_did = r.suggestions.clone()
+        } else {
+            let idxs = gc_operand_or_error(lg.graph.clone(), sym_name.clone(), false, o.all_matches)?
+            for ii in 0..idxs.len() {
+                let nf = gc_node_file(lg.graph.clone(), lg.graph.nodes[idxs[ii]])
+                if nf.worktree_id == lg.wid && !has_sym_paths.contains(nf.rel_path) {
+                    has_sym_paths.push(nf.rel_path.clone())
+                }
+            }
+        }
+        if lg.stale_off {
+            has_sym_cliffs = gc_cliff_json(lg.graph.clone(), lg.wid.clone(), CliffAccum { stale_files: lg.stale }, lg.stale, false)
+        }
+    }
 
     // Time/base setup.
     let mod_time = if o.modified_since is .Some(spec) {
@@ -1582,6 +1783,9 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         FindModTime { ns: 0, relative: false }
     }
     let warnings = o.config_warnings.clone()
+    for gi in 0..has_sym_warnings.len() {
+        warnings.push(has_sym_warnings[gi].clone())
+    }
     if mod_time.relative {
         warnings.push("time_sensitive".clone())
     }
@@ -1620,6 +1824,9 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             continue
         }
         if !find_ext_allowed(e.rel, o) {
+            continue
+        }
+        if has_sym_filter && !has_sym_paths.contains(e.rel) {
             continue
         }
         if name_pats.len() > 0 && !find_patterns_match(name_pats.clone(), e.rel, o) {
@@ -1824,15 +2031,18 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     let meta = OutputMeta {
         command: "find".clone(),
         mode: "entries".clone(),
-        completed: !timed_out,
-        total: total_opt,
+        completed: !timed_out && !has_sym_stale_off,
+        total: if has_sym_stale_off { .None } else { total_opt },
         shown: shown,
         files_scanned: files_scanned,
         truncated: truncated,
         omitted: omitted,
         timed_out: timed_out,
+        stale: has_sym_stale,
         skipped: counts,
         warnings: sort_dedup_warnings(warnings),
+        did_you_mean: has_sym_did,
+        cliffs: has_sym_cliffs,
         facets: facets_opt,
     }
     find_render_and_emit(o, meta, kept)?

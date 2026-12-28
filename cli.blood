@@ -134,6 +134,22 @@ pub struct Options {
     pub per_file: u64 = 0
     pub grep_flag_used: bool = false
 
+    // Part II.6 cross-command integration flags.
+    pub symbol_only: bool = false
+    pub exact_symbol: Option<str> = .None
+    pub grep_callers: Option<str> = .None
+    pub grep_callees: Option<str> = .None
+    pub has_symbol: Option<str> = .None
+    pub glob_imports: Option<str> = .None
+    pub glob_imported_by: Option<str> = .None
+    pub glob_orphans: bool = false
+    pub read_symbol: Option<str> = .None
+    pub signature_only: bool = false
+    pub with_callers: bool = false
+    pub with_callees: bool = false
+    pub impact_of: Option<str> = .None
+    pub reachable_from: Option<str> = .None
+
     pub help: bool = false
     pub version: bool = false
     pub config_warnings: Vec<str> = Vec.new<str>()
@@ -350,6 +366,83 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             consumed_next = inline is .None
             o.per_file = parse_u64_arg(v, name)?
             o.grep_flag_used = true
+        } else if name == "--symbol-only" {
+            o.symbol_only = true
+            o.grep_flag_used = true
+        } else if name == "--exact-symbol" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --exact-symbol value", "pass a symbol name or node_id")
+            }
+            o.exact_symbol = .Some(v)
+            o.grep_flag_used = true
+        } else if name == "--callers" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --callers value", "pass a symbol name or node_id")
+            }
+            o.grep_callers = .Some(v)
+            o.grep_flag_used = true
+        } else if name == "--callees" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --callees value", "pass a symbol name or node_id")
+            }
+            o.grep_callees = .Some(v)
+            o.grep_flag_used = true
+        } else if name == "--has-symbol" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --has-symbol value", "pass a symbol name or node_id")
+            }
+            o.has_symbol = .Some(v)
+        } else if name == "--imports" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --imports value", "pass a file path")
+            }
+            o.glob_imports = .Some(v)
+        } else if name == "--imported-by" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --imported-by value", "pass a file path")
+            }
+            o.glob_imported_by = .Some(v)
+        } else if name == "--orphans" {
+            o.glob_orphans = true
+        } else if name == "--symbol" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --symbol value", "pass a symbol name or node_id")
+            }
+            o.read_symbol = .Some(v)
+        } else if name == "--signature-only" {
+            o.signature_only = true
+        } else if name == "--with-callers" {
+            o.with_callers = true
+        } else if name == "--with-callees" {
+            o.with_callees = true
+        } else if name == "--impact-of" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --impact-of value", "pass a target symbol, file, or node_id")
+            }
+            o.impact_of = .Some(v)
+        } else if name == "--reachable-from" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v.is_empty() {
+                fail err_hint("INVALID_ARGS", "Empty --reachable-from value", "pass a target symbol, file, or node_id")
+            }
+            o.reachable_from = .Some(v)
         } else if name == "--root" {
             o.root = .Some(need_value(args, i, inline, name)?)
             consumed_next = inline is .None
@@ -670,6 +763,18 @@ pub fn validate_command(o: Options) -> () fails { Error } {
     if o.max_age_days_set && o.command != "cache" {
         fail err_hint("INVALID_ARGS", "--max-age-days applies only to cache prune", "remove --max-age-days")
     }
+    if (o.has_symbol is .Some(_)) && o.command != "glob" && o.command != "find" {
+        fail err_hint("INVALID_ARGS", "--has-symbol applies only to glob and find", "remove --has-symbol")
+    }
+    if (o.glob_imports is .Some(_) || o.glob_imported_by is .Some(_) || o.glob_orphans) && o.command != "glob" {
+        fail err_hint("INVALID_ARGS", "--imports/--imported-by/--orphans apply only to glob", "remove the glob graph flag")
+    }
+    if (o.read_symbol is .Some(_) || o.signature_only || o.with_callers || o.with_callees) && o.command != "read" {
+        fail err_hint("INVALID_ARGS", "--symbol/--signature-only/--with-callers/--with-callees apply only to read", "remove the read graph flag")
+    }
+    if (o.impact_of is .Some(_) || o.reachable_from is .Some(_)) && o.command != "find" {
+        fail err_hint("INVALID_ARGS", "--impact-of/--reachable-from apply only to find", "remove the find graph flag")
+    }
     if o.command == "grep" {
         if o.fixed_set && o.regex_set {
             fail err_hint("INVALID_ARGS", "Conflicting pattern flags: --fixed and --regex", "pass only one of -F or -E")
@@ -682,8 +787,14 @@ pub fn validate_command(o: Options) -> () fails { Error } {
         if o.tree_summary || o.exhaustive || o.depth_set || o.around is .Some(_) || o.complete_unit || o.raw || o.stdin_mode || o.expect_hash is .Some(_) || o.delta_from is .Some(_) || o.force || o.max_file_bytes_set || o.max_bytes_set || o.max_lines_set || o.max_line_chars_set || o.max_total_bytes_set {
             fail err_hint("INVALID_ARGS", "Flag does not apply to grep", "remove the glob/read-specific flag")
         }
-        if o.args.len() == 0 {
+        if o.args.len() == 0 && o.exact_symbol is .None {
             fail err_hint("INVALID_ARGS", "grep requires a pattern", "usage: agent-search grep PATTERN [PATH...]")
+        }
+        if o.no_graph && (o.symbol_only || o.exact_symbol is .Some(_) || o.grep_callers is .Some(_) || o.grep_callees is .Some(_)) {
+            fail err_hint("INVALID_ARGS", "Part II.6 graph flags cannot be combined with --no-graph", "remove --no-graph or the graph flag")
+        }
+        if o.grep_callers is .Some(_) && o.grep_callees is .Some(_) {
+            // Both allowed together: union of depth-1 incoming and outgoing annotations.
         }
     } else if o.command == "glob" {
         if o.grep_flag_used {
@@ -702,6 +813,9 @@ pub fn validate_command(o: Options) -> () fails { Error } {
         }
         if o.around is .Some(_) || o.complete_unit || o.raw || o.stdin_mode || o.expect_hash is .Some(_) || o.delta_from is .Some(_) || o.force {
             fail err_hint("INVALID_ARGS", "Read-only flag used with glob", "remove the read-specific flag")
+        }
+        if o.no_graph && (o.has_symbol is .Some(_) || o.glob_imports is .Some(_) || o.glob_imported_by is .Some(_) || o.glob_orphans) {
+            fail err_hint("INVALID_ARGS", "Part II.6 graph flags cannot be combined with --no-graph", "remove --no-graph or the graph flag")
         }
     } else if o.command == "read" {
         if o.grep_flag_used {
@@ -727,6 +841,12 @@ pub fn validate_command(o: Options) -> () fails { Error } {
         }
         if o.expect_hash is .Some(_) && (o.stdin_mode || o.args.len() > 1) {
             fail err_hint("INVALID_ARGS", "--expect-hash applies to a single read", "remove --expect-hash")
+        }
+        if o.read_symbol is .Some(_) && (o.stdin_mode || o.args.len() > 1) {
+            fail err_hint("INVALID_ARGS", "--symbol applies to a single read", "remove --symbol or pass one file")
+        }
+        if o.no_graph && (o.read_symbol is .Some(_) || o.signature_only || o.with_callers || o.with_callees) {
+            fail err_hint("INVALID_ARGS", "Part II.6 graph flags cannot be combined with --no-graph", "remove --no-graph or the graph flag")
         }
     } else if o.command == "cache" {
         if o.metadata {
@@ -761,9 +881,15 @@ pub fn validate_command(o: Options) -> () fails { Error } {
         if o.mtime_only && o.modified_since is .None {
             fail err_hint("INVALID_ARGS", "--mtime requires --modified-since", "add --modified-since TIME")
         }
-        let has_pred = o.find_name.len() > 0 || o.find_path.len() > 0 || o.exclude.len() > 0 || o.ext_filter.len() > 0 || o.type_filter.len() > 0 || o.find_size_set || o.depth_set || o.empty_only || o.nonempty_only || o.changed || o.modified_since is .Some(_) || o.content_filters.len() > 0
+        let has_pred = o.find_name.len() > 0 || o.find_path.len() > 0 || o.exclude.len() > 0 || o.ext_filter.len() > 0 || o.type_filter.len() > 0 || o.find_size_set || o.depth_set || o.empty_only || o.nonempty_only || o.changed || o.modified_since is .Some(_) || o.content_filters.len() > 0 || o.has_symbol is .Some(_) || o.impact_of is .Some(_) || o.reachable_from is .Some(_)
         if o.args.len() == 0 && !has_pred {
             fail err_hint("INVALID_ARGS", "find requires bare query words or at least one predicate", "pass words or flags such as --name, --content, or --modified-since")
+        }
+        if o.no_graph && (o.has_symbol is .Some(_) || o.impact_of is .Some(_) || o.reachable_from is .Some(_)) {
+            fail err_hint("INVALID_ARGS", "Part II.6 graph flags cannot be combined with --no-graph", "remove --no-graph or the graph flag")
+        }
+        if o.impact_of is .Some(_) && o.reachable_from is .Some(_) {
+            fail err_hint("INVALID_ARGS", "--impact-of and --reachable-from cannot be combined", "choose one traversal predicate")
         }
     } else if o.command == "graph" {
         if o.index_full && o.index_incremental {
@@ -844,5 +970,5 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
 }
 
 pub fn help_text() -> str {
-    "agent-search 1.0.2 — fast native retrieval CLI for coding agents\n\nUsage:\n  agent-search <command> [options] [-- operands]\n\nCommands:\n  glob [patterns...]   Linear-time file discovery by path pattern\n  read PATH[:RANGE]    Exact, context-aware, and batched source retrieval\n\nUniversal flags:\n  --root PATH  --format text|tsv|jsonl  --render textual|grammar|terminal\n  --level location|snippet|full  --loc --snippet --hit --full  --metadata\n  --limit N  --budget TOKENS  --sort path|mtime|size|none\n  --hidden  --no-ignore  --follow  --allow-escape\n  --cache auto|read-only|off  --cache-dir PATH  --max-age-days N  --stats  --no-hints\n  --quiet  --verbose  --timeout-ms N  --ast-budget-nodes N  --no-graph\n\nGlob flags:\n  --depth N|MIN..MAX|MIN..|..MAX  --tree-summary  --exhaustive\n  --exclude PATTERN  --type LANG  --ext EXT\n\nRead flags:\n  --around N  --complete-unit  --raw  --stdin  --expect-hash HASH\n  --delta-from TOKEN  --force  --max-file-bytes N  --max-bytes N\n  --max-lines N  --max-line-chars N  --max-total-bytes N\n"
+    "agent-search 1.0.2 — fast native retrieval CLI for coding agents\n\nUsage:\n  agent-search <command> [options] [-- operands]\n\nCommands:\n  grep PATTERN [PATH...]  Fast exact/regex text search with ignore defaults\n  glob [patterns...]      Linear-time file discovery by path pattern\n  read PATH[:RANGE|#SYM]  Exact, context-aware, and batched source retrieval\n  find [WORDS...]         Adaptive discovery controller (intent + predicates)\n  cache status|prune|clear  Inspect, prune, or clear local content-hash cache\n  graph SUBCMD [ARGS...]  Structural CodeGraph navigation (index/query)\n  mcp                     Optional stdio MCP wrapper over core commands\n\nUniversal flags:\n  --root PATH  --format text|tsv|jsonl  --render textual|grammar|terminal\n  --level location|snippet|full  --loc --snippet --hit --full  --metadata\n  --limit N  --budget TOKENS  --sort path|mtime|size|none  --snippet-lines N\n  --hidden  --no-ignore  --follow  --allow-escape\n  --cache auto|read-only|off  --cache-dir PATH  --stats  --no-hints\n  --quiet  --verbose  --timeout-ms N  --ast-budget-nodes N  --no-graph\n\nGrep flags:\n  -F/--fixed  -E/--regex  -S/--smart-case  -i/--ignore-case  -w/--word\n  --allow-empty-pattern  --scope  --kind  --filter-kind KINDS  --counts\n  --path GLOB  --exclude GLOB  --type LANG  --ext EXT  --encoding MODE\n  --max-line-len N  --per-file N\n  Graph (II.6): --symbol-only  --exact-symbol NAME  --callers NAME  --callees NAME\n\nGlob flags:\n  --depth N|MIN..MAX|MIN..|..MAX  --tree-summary  --exhaustive\n  --exclude PATTERN  --type LANG  --ext EXT\n  Graph (II.6): --has-symbol NAME  --imports FILE  --imported-by FILE  --orphans\n\nRead flags:\n  --around N  --complete-unit  --raw  --stdin  --expect-hash HASH\n  --delta-from TOKEN  --force  --max-file-bytes N  --max-bytes N\n  --max-lines N  --max-line-chars N  --max-total-bytes N\n  Graph (II.6): --symbol NAME  --signature-only  --with-callers  --with-callees\n\nFind flags:\n  --name GLOB  --path GLOB  --exclude GLOB  --type LANG  --ext EXT\n  --size MIN..MAX  --depth MIN..MAX  --empty  --nonempty  --changed\n  --changed-base REF  --modified-since TIME  --mtime  --content PAT\n  --regex  --same-line\n  Graph (II.6): --has-symbol NAME  --impact-of TARGET  --reachable-from TARGET\n\nCache flags:\n  cache status | cache prune [--max-age-days N] | cache clear\n\nGraph subcommands:\n  status  index [--incremental|--full] [--inferred|--no-inferred]\n  rebuild [--inferred|--no-inferred]  symbol NAME  callers NAME  callees NAME\n  impact TARGET  imports FILE  importers FILE  hierarchy TYPE  path FROM TO\n  Flags: --graph-sync auto|strict|off  --min-confidence ast|type_hint|heuristic|inferred\n  --depth N  --direction up|down|both  --max-nodes N  --include-tests\n  --all-matches  --rank ppr --seed SYM[,SYM...]\n"
 }

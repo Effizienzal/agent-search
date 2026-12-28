@@ -412,11 +412,6 @@ fn build_graph_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> f
     push_str_flag(mut out, c, "graph_sync", "--graph-sync")?
     push_str_flag(mut out, c, "min_confidence", "--min-confidence")?
     push_u64_flag(mut out, c, "depth", "--depth")?
-    let dnum = arg_u64(c, "depth")?
-    if dnum is .Some(n) {
-        out.push("--depth".clone())
-        out.push("$n")
-    }
     push_u64_flag(mut out, c, "max_nodes", "--max-nodes")?
     push_str_flag(mut out, c, "direction", "--direction")?
     push_bool_flag(mut out, c, "include_tests", "--include-tests")?

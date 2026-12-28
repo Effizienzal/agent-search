@@ -1307,12 +1307,188 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     }
 
     // Single read.
-    let spec = parse_selector(o.args[0])?
+    let raw_target = o.args[0].clone()
+    let hash_pos = raw_target.find("#") catch { std.NotFound { .. } => raw_target.len() }
+    let has_hash_sym = hash_pos < raw_target.len()
+    let sym_mode = has_hash_sym || o.read_symbol is .Some(_)
+    if has_hash_sym && o.read_symbol is .Some(_) {
+        fail err_hint("INVALID_ARGS", "Cannot combine path#symbol with --symbol", "use one symbol selector")
+    }
+    if sym_mode || o.signature_only || o.with_callers || o.with_callees {
+        if o.signature_only && !sym_mode {
+            let probe_spec = parse_selector(raw_target.clone())?
+            if probe_spec.kind == "line" || probe_spec.kind == "range" {
+                fail err_hint("INVALID_ARGS", "--signature-only cannot be combined with an exact line range", "use path#symbol or --symbol NAME")
+            }
+        }
+        let target_path = if has_hash_sym { raw_target[0..hash_pos].clone() } else { raw_target.clone() }
+        let sym_name = if has_hash_sym {
+            raw_target[hash_pos + 1..raw_target.len()].clone()
+        } else {
+            o.read_symbol ?? "".clone()
+        }
+        if has_hash_sym {
+            let pcolon = target_path.rfind(":") catch { std.NotFound { .. } => target_path.len() }
+            if pcolon > 0 && pcolon < target_path.len() {
+                fail err_hint("INVALID_ARGS", "Cannot combine an exact line range with path#symbol", "use path#symbol or path:range")
+            }
+        }
+        if sym_mode {
+            let lg = graph_load_for_query(o.clone(), root.clone())?
+            let g = lg.graph
+            let wid = lg.wid
+            for wi in 0..lg.warnings.len() { base_warnings.push(lg.warnings[wi].clone()) }
+            // Resolve symbol inside target_path (also accept full node_id `raw_target`).
+            let r = graph_resolve_symbol_in_file(g.clone(), wid.clone(), target_path.clone(), sym_name.clone())
+            if !r.found && !r.ambiguous && has_hash_sym {
+                r = graph_resolve_symbol_in_file(g.clone(), wid.clone(), target_path.clone(), raw_target.clone())
+            }
+            if !r.found && !r.ambiguous {
+                // Spec II.4 rule 1 / §6.1: read --symbol miss emits 1 not_found row + meta (total:1, shown:1) and exits 1.
+                let miss = make_error_row(0, target_path.clone(), .Some(sym_name.clone()), "not_found".clone(), "PATH_NOT_FOUND".clone(), o.delta_from.clone(), r.suggestions.clone())
+                let meta = OutputMeta {
+                    command: "read".clone(),
+                    mode: "entries".clone(),
+                    completed: true,
+                    total: .Some(1),
+                    shown: 1,
+                    files_scanned: 1,
+                    truncated: false,
+                    omitted: 0,
+                    timed_out: false,
+                    stale: lg.stale,
+                    skipped: SkipCounts {},
+                    warnings: sort_dedup_warnings(base_warnings),
+                }
+                if fmt == "jsonl" {
+                    let out = read_row_json(miss)
+                    out.push("\n")
+                    out.push(meta_record_jsonl(meta))
+                    out.push("\n")
+                    write_stdout_read(out)?
+                } else if fmt == "tsv" {
+                    let out = read_row_tsv(miss)
+                    out.push("\n")
+                    write_stdout_read(out)?
+                    let err = "# meta: "
+                    err.push(meta_json(meta))
+                    err.push("\n")
+                    write_stderr_read(err)?
+                } else {
+                    let out = render_read_single_text(miss, style, o.raw)
+                    out.push(footer_text(meta, style))
+                    out.push("\n")
+                    write_stdout_read(out)?
+                }
+                emit_stats_read(o, started)?
+                return 1
+            }
+            if r.ambiguous && !o.all_matches {
+                let cands = Vec.new<str>()
+                for ci in 0..r.indices.len() {
+                    cands.push(g.nodes[r.indices[ci]].node_id.clone())
+                }
+                fail err_candidates("SYMBOL_AMBIGUOUS", "Ambiguous symbol: ${sym_name}", "pass an exact node_id or --all-matches", cands)
+            }
+            let n_idx = r.indices[0]
+            let n = g.nodes[n_idx]
+            let nf = gc_node_file(g.clone(), n)
+            let unit_r = "${n.unit_start_line}-${n.end_line}"
+            let spec = TargetSpec {
+                path: nf.rel_path.clone(),
+                kind: "range".clone(),
+                start: n.unit_start_line,
+                end: n.end_line,
+                open_end: false,
+            }
+            let outcome = read_one(root, o, spec, 0, false, o.max_total_bytes, cd, true)
+            if outcome.error is .Some(e) {
+                fail e
+            }
+            let row = outcome.row
+            for wi in 0..outcome.warnings.len() { base_warnings.push(outcome.warnings[wi].clone()) }
+            if o.signature_only {
+                let sig_text = if !n.signature.is_empty() {
+                    n.signature.clone()
+                } else {
+                    // Fallback: first line of the unit range.
+                    let nl = row.content.find("\n") catch { std.NotFound { .. } => row.content.len() }
+                    row.content[0..nl].clone()
+                }
+                row.content = sig_text
+                row.requested = .Some(unit_r.clone())
+                row.returned = .Some(unit_r.clone())
+                row.unit_range = .Some(unit_r.clone())
+                row.expanded = false
+                row.complete_unit = false
+                row.boundary_method = "none".clone()
+                row.boundary_confidence = .None
+                row.reason = .Some("signature_only".clone())
+                row.untrusted_repo_content = !row.content.is_empty()
+            } else {
+                row.unit_range = .Some(unit_r.clone())
+            }
+            if o.with_callers || o.with_callees {
+                row.edge_annotations = graph_edge_annotations_for_node(g.clone(), wid.clone(), o.clone(), n_idx, o.with_callers, o.with_callees)
+            }
+            let meta = OutputMeta {
+                command: "read".clone(),
+                mode: "entries".clone(),
+                completed: true,
+                total: .Some(1),
+                shown: 1,
+                files_scanned: 1,
+                truncated: row.truncated,
+                omitted: 0,
+                timed_out: false,
+                stale: lg.stale,
+                skipped: SkipCounts {},
+                warnings: sort_dedup_warnings(base_warnings),
+            }
+            if fmt == "jsonl" {
+                let out = read_row_json(row)
+                out.push("\n")
+                out.push(meta_record_jsonl(meta))
+                out.push("\n")
+                write_stdout_read(out)?
+            } else if fmt == "tsv" {
+                let out = read_row_tsv(row)
+                out.push("\n")
+                write_stdout_read(out)?
+                let err = "# meta: "
+                err.push(meta_json(meta))
+                err.push("\n")
+                write_stderr_read(err)?
+            } else {
+                let out = render_read_single_text(row, style, o.raw)
+                out.push(footer_text(meta, style))
+                out.push("\n")
+                if !o.no_hints && !o.quiet {
+                    if hint_for(meta) is .Some(hs) {
+                        out.push(hs)
+                        out.push("\n")
+                    }
+                }
+                write_stdout_read(out)?
+            }
+            emit_stats_read(o, started)?
+            return 0
+        }
+    }
+    let spec = parse_selector(raw_target)?
     let outcome = read_one(root, o, spec, 0, false, o.max_total_bytes, cd, true)
     if outcome.error is .Some(e) {
         fail e
     }
     let row = outcome.row
+    if o.with_callers || o.with_callees {
+        let lg = graph_load_for_query(o.clone(), root.clone())?
+        for wi in 0..lg.warnings.len() { base_warnings.push(lg.warnings[wi].clone()) }
+        let fidx = graph_file_node_idx(lg.graph.clone(), lg.wid.clone(), row.path.clone())
+        if fidx >= 0 {
+            row.edge_annotations = graph_edge_annotations_for_node(lg.graph.clone(), lg.wid.clone(), o.clone(), fidx.to_u64(), o.with_callers, o.with_callees)
+        }
+    }
     for wi in 0..outcome.warnings.len() {
         base_warnings.push(outcome.warnings[wi].clone())
     }
