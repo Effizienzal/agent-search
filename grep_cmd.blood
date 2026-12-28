@@ -1500,7 +1500,7 @@ fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kin
             row.expanded = .Some(false)
             row.complete_unit = .Some(false)
             row.reason = .Some(if br.verified { "exceeds_budget".clone() } else { "boundary_unknown".clone() })
-            row.truncated = cl.1
+            row.truncated = br.verified || cl.1
             row.render_lines = one
             row.render_start = line_no
             row.payload_kind = "full".clone()
