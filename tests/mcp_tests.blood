@@ -211,4 +211,8 @@ test "windows separators in is_under_abs and has_vcs_segment" {
     assert is_under_abs("D:\\repo\\README.md", "D:/repo")
     assert has_vcs_segment("D:\\repo\\.git\\config")
     assert !has_vcs_segment("D:\\repo\\.gitignore")
+    assert normalize_abs_lexical("C:\\Users\\a\\..\\b/.cache") == "C:/Users/b/.cache"
+    assert normalize_abs_lexical("/a/b/../c") == "/a/c"
+    assert dirname("C:\\a\\b\\c") == "C:\\a\\b"
+    assert basename("C:\\a\\b\\c.ts") == "c.ts"
 }
