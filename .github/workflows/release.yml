@@ -50,7 +50,7 @@ jobs:
         run: |
           set -eu
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install-blood.sh
-          sh install-blood.sh
+          sh install-blood.sh --version 0.0.25
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Install Blood 0.0.25 (Windows)
@@ -58,7 +58,7 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install-blood.ps1
-          pwsh -File install-blood.ps1
+          pwsh -File install-blood.ps1 -Version 0.0.25
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Verify pinned compiler version
