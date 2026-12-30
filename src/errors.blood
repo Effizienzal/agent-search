@@ -21,6 +21,73 @@ pub fn err_candidates(code: str, message: str, hint: str, candidates: Vec<str>) 
     Error { code: code.clone(), message: message.clone(), hint: hint.clone(), candidates: candidates.clone() }
 }
 
+fn hint_clean(s: str) -> str {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x1b {
+            i = i + 1
+            if i < s.len() && s.byte(i) == 0x5b {
+                i = i + 1
+                while i < s.len() {
+                    let c = s.byte(i)
+                    i = i + 1
+                    if c >= 0x40 && c <= 0x7e {
+                        break
+                    }
+                }
+            } else if i < s.len() {
+                i = i + 1
+            }
+        } else if b == 0x0a || b == 0x0d || b == 0x09 {
+            out.push(0x20)
+            i = i + 1
+        } else if b < 0x20 || b == 0x7f {
+            i = i + 1
+        } else {
+            out.push(b)
+            i = i + 1
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Single-line, ANSI-free hint capped at 25 whitespace tokens.
+pub fn format_hint_line(tag: str, detail: str, try_cmd: str) -> str {
+    let out = "ags:"
+    out.push(hint_clean(tag).trim())
+    out.push(" ")
+    out.push(hint_clean(detail).trim())
+    out.push(" | ")
+    out.push(hint_clean(try_cmd).trim())
+    let tokens: u64 = 0
+    let in_tok = false
+    let cut = out.len()
+    let i: u64 = 0
+    while i < out.len() {
+        let b = out.byte(i)
+        if b == 0x20 {
+            in_tok = false
+            i = i + 1
+            continue
+        }
+        if !in_tok {
+            if tokens >= 25 {
+                cut = i
+                break
+            }
+            tokens = tokens + 1
+            in_tok = true
+        }
+        i = i + 1
+    }
+    if cut < out.len() {
+        return out[0..cut].clone().trim()
+    }
+    out
+}
+
 pub fn map_io(e: std.sys.IoError) -> Error {
     match e.kind {
         .NotFound => err_hint("PATH_NOT_FOUND", "Path not found: ${e.path}", "check the path and --root"),

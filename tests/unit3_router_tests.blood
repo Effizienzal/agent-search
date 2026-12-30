@@ -1,0 +1,129 @@
+namespace agent_search
+
+fn u3_route(args: Vec<str>, cwd: str) -> RouteDecision needs { std.sys.Fs } {
+    route_bare_query(args, cwd)
+}
+
+test "router rules and counterexamples" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("let x = 1\n"))?
+
+        let r1 = u3_route(["src/a.ts:10-20"], "/repo")
+        assert r1.matched
+        assert r1.verb == "read"
+        let r1b = u3_route(["src/a.ts#Foo"], "/repo")
+        assert r1b.matched
+        assert r1b.verb == "read"
+
+        let g1 = u3_route(["src/**/*.ts"], "/repo")
+        assert g1.matched
+        assert g1.verb == "glob"
+        let g2 = u3_route(["*.ts"], "/repo")
+        assert g2.matched
+        assert g2.verb == "glob"
+        let g3 = u3_route(["src/{a,b}.ts"], "/repo")
+        assert g3.matched
+        assert g3.verb == "glob"
+
+        let l1 = u3_route(["MAX_WEBHOOK_RETRIES"], "/repo")
+        assert l1.matched
+        assert l1.verb == "grep"
+        assert l1.args.contains("-F")
+        let l2 = u3_route(["foo.bar"], "/repo")
+        assert l2.verb == "grep"
+        assert l2.args.contains("-F")
+        let l3 = u3_route(["Foo::bar"], "/repo")
+        assert l3.verb == "grep"
+        assert l3.args.contains("-F")
+
+        let e1 = u3_route(["foo.*bar"], "/repo")
+        assert e1.matched
+        assert e1.verb == "grep"
+        assert e1.args.contains("-E")
+        let e2 = u3_route(["get_.*_handler"], "/repo")
+        assert e2.verb == "grep"
+        assert e2.args.contains("-E")
+        let e3 = u3_route(["colou?r"], "/repo")
+        assert e3.verb == "grep"
+        assert e3.args.contains("-E")
+
+        let f1 = u3_route(["where", "is", "auth"], "/repo")
+        assert f1.matched
+        assert f1.verb == "find"
+
+        let no1 = u3_route(["grep", "foo"], "/repo")
+        assert !no1.matched
+        let no2 = u3_route(["foo", "--no-infer"], "/repo")
+        assert !no2.matched
+
+        let p1 = u3_route(["src/a.ts:1", "--explain-route"], "/repo")
+        assert p1.matched
+        assert p1.verb == "read"
+    }
+}
+
+test "display-only flags strip and unsafe flags fail" {
+    let o = parse_args(["grep", "--color=never", "--no-heading", "--heading", "--line-number", "--with-filename", "-H", "foo"])?
+    assert o.command == "grep"
+    assert o.args.len() == 1
+    assert o.args[0] == "foo"
+    let o2 = parse_args(["grep", "--color", "foo"])?
+    assert o2.command == "grep"
+    let e1 = try { let _ = parse_args(["grep", "-P", "foo"])?; err("NONE", "") } catch { e => e }
+    assert e1.code == "INVALID_ARGS"
+    assert e1.hint.contains("try:")
+    let e2 = try { let _ = parse_args(["grep", "-r", "foo"])?; err("NONE", "") } catch { e => e }
+    assert e2.code == "INVALID_ARGS"
+    let e3 = try { let _ = parse_args(["grep", "-R", "foo"])?; err("NONE", "") } catch { e => e }
+    assert e3.code == "INVALID_ARGS"
+}
+
+test "familiar flags map to options" {
+    let o = parse_args(["grep", "-C", "5", "-g", "*.ts", "-l", "-c", "-t", "rust", "foo"])?
+    assert o.command == "grep"
+    assert o.snippet_lines == 2
+    assert o.level_name == "location"
+    assert o.path_filter.len() == 1
+    assert o.path_filter[0] == "*.ts"
+    assert o.per_file == 1
+    assert o.counts
+    assert o.type_filter.len() == 1
+    assert o.type_filter[0] == "rust"
+    let oa = parse_args(["grep", "-A", "1", "foo"])?
+    assert oa.snippet_lines == 1
+    assert oa.level_name == "snippet"
+    let ob = parse_args(["grep", "-B", "9", "foo"])?
+    assert ob.snippet_lines == 2
+    let og = parse_args(["glob", "-e", "ts", "-e", "tsx", "-g", "src/**"])?
+    assert og.command == "glob"
+    assert og.ext_filter.len() == 2
+    assert og.ext_filter[0] == "ts"
+    assert og.path_filter[0] == "src/**"
+    let orr = parse_args(["read", "src/a.ts", "--lines", "10-20"])?
+    assert orr.command == "read"
+    assert orr.args[0] == "src/a.ts:10-20"
+    let oi = parse_args(["foo", "--no-infer", "--explain-route"])?
+    assert oi.no_infer
+    assert oi.explain_route
+}
+
+test "help concise and help all" {
+    let h = help_text()
+    assert h.contains("grep")
+    assert h.contains("glob")
+    assert h.contains("read")
+    assert h.contains("--render grammar")
+    assert !h.contains("--compat-rg")
+    let all = help_all_text()
+    assert all.contains("find")
+    assert all.contains("graph")
+    assert all.contains("cache")
+    assert all.contains("mcp")
+    assert all.contains("--compat-rg")
+    assert all.contains("--compat-fd")
+    assert all.contains("--explain-route")
+    assert all.contains("--symbol-only")
+    assert all.contains("--reachable-from")
+    assert all.len() > h.len()
+}

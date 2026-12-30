@@ -616,6 +616,42 @@ fn g_compile_matcher(pattern: str, o: Options) -> regex.Matcher fails { Error } 
     m
 }
 
+struct GCompiled {
+    pub matcher: regex.Matcher
+    pub fallback: bool = false
+    pub orig_code: str = ""
+    pub orig_message: str = ""
+    pub orig_hint: str = ""
+}
+
+fn g_compile_single(pattern: str, o: Options) -> GCompiled fails { Error } {
+    let dummy = try { regex.Matcher.compile("a", regex.CompileOptions { word: false })? } catch {
+        _ => fail err_hint("INVALID_REGEX", "Failed to initialize regex engine", "")
+    }
+    let res = GCompiled { matcher: dummy }
+    let m_opt: Option<regex.Matcher> = try {
+        Option.Some(g_compile_matcher(pattern.clone(), o.clone())?)
+    } catch {
+        e => {
+            if o.fixed {
+                fail e
+            }
+            res.fallback = true
+            res.orig_code = e.code.clone()
+            res.orig_message = e.message.clone()
+            res.orig_hint = e.hint.clone()
+            let lo = o.clone()
+            lo.fixed = true
+            let m = g_compile_matcher(pattern.clone(), lo)?
+            Option.Some(m)
+        }
+    }
+    if m_opt is .Some(m) {
+        res.matcher = m
+    }
+    res
+}
+
 fn g_scalar_count_before(s: str, byte_off: u64) -> u64 {
     let n: u64 = 0
     let i: u64 = 0
@@ -1691,8 +1727,14 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         fail err_hint("INVALID_PATTERN", "Empty pattern rejected", "Pass a non-empty pattern or --allow-empty-pattern.")
     }
     let single_src = if multi_mode { "a".clone() } else { pattern.clone() }
-    let matcher = g_compile_matcher(single_src, o.clone())?
-    let literal_cs = !multi_mode && o.fixed && !o.ignore_case && !empty_pat && !(o.smart_case && !g_pattern_has_upper(pattern))
+    let compiled = g_compile_single(single_src, o.clone())?
+    let matcher = compiled.matcher
+    let literal_fallback = compiled.fallback
+    let fallback_code = compiled.orig_code.clone()
+    let fallback_message = compiled.orig_message.clone()
+    let fallback_hint = compiled.orig_hint.clone()
+    let effective_fixed = o.fixed || literal_fallback
+    let literal_cs = !multi_mode && effective_fixed && !o.ignore_case && !empty_pat && !(o.smart_case && !g_pattern_has_upper(pattern))
     let patterns = Vec.new<str>()
     let matchers = Vec.new<regex.Matcher>()
     if multi_mode {
@@ -1855,7 +1897,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         } else if !empty_pat {
             if literal_cs {
                 file_hit = src.text.contains(pattern)
-            } else if o.fixed || g_regex_prefilter_safe(pattern) {
+            } else if effective_fixed || g_regex_prefilter_safe(pattern) {
                 file_hit = regex.is_match(matcher, src.text)
             }
         }
@@ -2276,12 +2318,42 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             meta.warnings = sort_dedup_warnings(warnings)
         }
     }
+    if literal_fallback && shown == 0 && completed {
+        fail err_hint(fallback_code, fallback_message, fallback_hint)
+    }
     g_emit_result(o, meta, selected_rows, selected_counts)?
     g_emit_stats(o, started)?
+    if literal_fallback && shown > 0 {
+        if !o.no_hints && !o.quiet {
+            let lh = format_hint_line("literal".clone(), "reason=bad_regex mode=fixed".clone(), "exact=false try: -F".clone())
+            g_write_stderr(lh)?
+            g_write_stderr("\n".clone())?
+        }
+        return 0
+    }
     if shown > 0 {
         return 0
     }
     if completed {
+        if !o.no_hints && !o.quiet {
+            let filter_n: u64 = 0
+            if o.path_filter.len() > 0 { filter_n = filter_n + 1 }
+            if o.exclude.len() > 0 { filter_n = filter_n + 1 }
+            if o.ext_filter.len() > 0 { filter_n = filter_n + 1 }
+            if o.type_filter.len() > 0 { filter_n = filter_n + 1 }
+            if o.filter_kind.len() > 0 { filter_n = filter_n + 1 }
+            if o.word { filter_n = filter_n + 1 }
+            let case_active = o.ignore_case || o.smart_case
+            if filter_n > 0 || case_active {
+                let ci: u64 = if o.ignore_case { 1 } else { 0 }
+                let si: u64 = if o.smart_case { 1 } else { 0 }
+                let detail = "hits=0 filters=$filter_n ignore_case=$ci smart_case=$si"
+                let try_cmd = if o.ignore_case { "try: drop -i" } else if o.smart_case { "try: -i" } else { "try: check filters" }
+                let eh = format_hint_line("empty".clone(), detail, try_cmd)
+                g_write_stderr(eh)?
+                g_write_stderr("\n".clone())?
+            }
+        }
         return 1
     }
     2

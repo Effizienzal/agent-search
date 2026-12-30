@@ -1,0 +1,39 @@
+namespace agent_search
+
+pub fn compat_program(args: Vec<str>) -> Option<str> {
+    if args.len() == 0 {
+        return .None
+    }
+    if args[0] == "--compat-rg" {
+        return .Some("rg".clone())
+    }
+    if args[0] == "--compat-fd" {
+        return .Some("fd".clone())
+    }
+    .None
+}
+
+pub fn run_compat(program: str, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => Option.Some(output)
+        _ => .None
+    }
+    let .Some(out) = out_opt else {
+        let line = "try: install ${program} or drop --compat-${program}\n"
+        let _ = try { std.sys.Stdio.write_err_bytes(line)? } catch { _ => () }
+        return 127
+    }
+    let _ = try { std.sys.Stdio.write_out(out.stdout.clone())? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_err_bytes(out.stderr.clone())? } catch { _ => () }
+    match out.status {
+        .Code { code } => code
+        .Signal { number } => if number < 128 { 128 + number } else { 255 }
+        .Unknown => 1
+    }
+}

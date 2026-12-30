@@ -1,0 +1,176 @@
+namespace agent_search
+
+pub struct RouteDecision {
+    pub matched: bool
+    pub verb: str
+    pub args: Vec<str>
+    pub token: str
+}
+
+fn router_explicit_verb(v: str) -> bool {
+    v == "grep" || v == "read" || v == "glob" || v == "find" || v == "cache" || v == "graph" || v == "mcp" || v == "help"
+}
+
+fn router_flag_base(a: str) -> str {
+    if a.starts_with("--") || a.starts_with("-e=") {
+        let eq = a.find("=") catch { std.NotFound { .. } => a.len() }
+        if eq < a.len() {
+            return a[0..eq].clone()
+        }
+    }
+    a.clone()
+}
+
+fn router_has_inline(a: str) -> bool {
+    if !a.starts_with("--") {
+        return false
+    }
+    let eq = a.find("=") catch { std.NotFound { .. } => a.len() }
+    eq < a.len()
+}
+
+fn router_flag_takes_value(base: str) -> bool {
+    base == "--root" || base == "--format" || base == "--render" || base == "--level" || base == "--limit" || base == "--budget" || base == "--snippet-lines" || base == "--sort" || base == "--cache" || base == "--cache-dir" || base == "--timeout-ms" || base == "--max-age-days" || base == "--depth" || base == "--exclude" || base == "--type" || base == "--ext" || base == "--path" || base == "--g" || base == "--timeout-ms" || base == "-g" || base == "-t" || base == "-e" || base == "--lines" || base == "-C" || base == "-A" || base == "-B" || base == "--color"
+}
+
+fn router_is_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    try {
+        let _ = std.text.parse_u64(s)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn router_line_selector(rest: str) -> bool {
+    let dash = rest.find("-") catch { std.NotFound { .. } => rest.len() }
+    if dash == rest.len() {
+        return router_is_digits(rest)
+    }
+    router_is_digits(rest[0..dash].clone()) && router_is_digits(rest[dash + 1..rest.len()].clone())
+}
+
+fn router_read_path(q: str) -> Option<str> {
+    let hash = q.find("#") catch { std.NotFound { .. } => q.len() }
+    if hash > 0 && hash < q.len() - 1 {
+        return .Some(q[0..hash].clone())
+    }
+    let colon = q.find(":") catch { std.NotFound { .. } => q.len() }
+    if colon > 0 && colon < q.len() - 1 {
+        let rest = q[colon + 1..q.len()].clone()
+        if router_line_selector(rest) {
+            return .Some(q[0..colon].clone())
+        }
+    }
+    .None
+}
+
+fn router_path_exists(path: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let full = if path.starts_with("/") { path.clone() } else { "${cwd}/${path}" }
+    try { std.sys.Fs.exists(full)? } catch { _ => false }
+}
+
+fn router_is_code_regex(q: str) -> bool {
+    q.contains(".*") || q.contains("?") || q.contains("+") || q.contains("(") || q.contains("[") || q.contains("|") || q.contains("^") || q.contains("$") || q.contains("\\")
+}
+
+fn router_is_path_glob(q: str) -> bool {
+    if q.contains("/") || q.contains("**") {
+        return true
+    }
+    if q.starts_with("*.") && q.len() > 2 {
+        return true
+    }
+    q.contains("{") && q.contains("}") && q.contains(",")
+}
+
+fn router_has_regex_meta(q: str) -> bool {
+    q.contains("[") || q.contains("]") || q.contains("(") || q.contains(")") || q.contains("{") || q.contains("}") || q.contains("+") || q.contains("*") || q.contains("?") || q.contains("|") || q.contains("^") || q.contains("$") || q.contains("\\")
+}
+
+fn router_prepend(verb: str, mode: str, args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(verb.clone())
+    if !mode.is_empty() {
+        out.push(mode.clone())
+    }
+    for i in 0..args.len() {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+pub fn route_bare_query(args: Vec<str>, cwd: str) -> RouteDecision needs { std.sys.Fs } {
+    let original = args.clone()
+    let none = RouteDecision { matched: false, verb: "".clone(), args: original.clone(), token: "".clone() }
+    for i in 0..args.len() {
+        if args[i] == "--no-infer" {
+            return none
+        }
+    }
+    let query = ""
+    let operand_count: u64 = 0
+    let i: u64 = 0
+    let after_dashdash = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if after_dashdash {
+            if operand_count == 0 {
+                query = a.clone()
+            }
+            operand_count = operand_count + 1
+            i = i + 1
+            continue
+        }
+        if a == "--" {
+            after_dashdash = true
+            i = i + 1
+            continue
+        }
+        if !a.starts_with("-") || a == "-" {
+            if operand_count == 0 {
+                query = a.clone()
+            }
+            operand_count = operand_count + 1
+            i = i + 1
+            continue
+        }
+        let base = router_flag_base(a.clone())
+        let has_inline = router_has_inline(a.clone())
+        if router_flag_takes_value(base) && !has_inline {
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    if query.is_empty() || router_explicit_verb(query.clone()) {
+        return none
+    }
+    let multi = operand_count > 1 || query.contains(" ")
+    if operand_count == 1 && !multi {
+        let rp = router_read_path(query.clone())
+        if rp is .Some(path) {
+            if router_path_exists(path, cwd) {
+                let out = router_prepend("read".clone(), "".clone(), original.clone())
+                return RouteDecision { matched: true, verb: "read".clone(), args: out, token: query.clone() }
+            }
+        }
+    }
+    if multi {
+        let out = router_prepend("find".clone(), "".clone(), original.clone())
+        return RouteDecision { matched: true, verb: "find".clone(), args: out, token: query.clone() }
+    }
+    if router_is_path_glob(query.clone()) && !router_is_code_regex(query.clone()) {
+        let out = router_prepend("glob".clone(), "".clone(), original.clone())
+        return RouteDecision { matched: true, verb: "glob".clone(), args: out, token: query.clone() }
+    }
+    if router_has_regex_meta(query.clone()) {
+        let out = router_prepend("grep".clone(), "-E".clone(), original.clone())
+        return RouteDecision { matched: true, verb: "grep".clone(), args: out, token: query.clone() }
+    }
+    let out = router_prepend("grep".clone(), "-F".clone(), original.clone())
+    RouteDecision { matched: true, verb: "grep".clone(), args: out, token: query.clone() }
+}

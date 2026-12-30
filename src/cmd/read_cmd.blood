@@ -8,6 +8,43 @@ pub struct TargetSpec {
     pub open_end: bool = false
 }
 
+pub struct ReadSpan {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+pub fn merge_read_spans(spans: Vec<ReadSpan>) -> Vec<ReadSpan> {
+    let sorted = Vec.new<ReadSpan>()
+    for i in 0..spans.len() {
+        sorted.push(spans[i].clone())
+    }
+    sorted.sort_by { (a, b) -> Ordering =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.new<ReadSpan>()
+    for i in 0..sorted.len() {
+        let s = sorted[i]
+        if out.len() == 0 {
+            out.push(ReadSpan { start: s.start, end: s.end })
+        } else {
+            let cur = out[out.len() - 1]
+            if s.start <= cur.end + 1 {
+                if s.end > cur.end {
+                    cur.end = s.end
+                    out[out.len() - 1] = cur
+                }
+            } else {
+                out.push(ReadSpan { start: s.start, end: s.end })
+            }
+        }
+    }
+    out
+}
+
 fn selector_path_hint(token: str) -> str {
     let colon = token.rfind(":") catch { std.NotFound { .. } => token.len() }
     if colon > 0 && colon < token.len() {
@@ -21,6 +58,46 @@ fn parse_range_part(right: str) -> TargetSpec fails { Error } {
     let spec = TargetSpec {}
     if right.is_empty() {
         fail err_hint("INVALID_RANGE", "Empty range selector", "use path:N, path:A-B, or path:A-")
+    }
+    let comma = right.find(",") catch { std.NotFound { .. } => right.len() }
+    let plus = right.find("+") catch { std.NotFound { .. } => right.len() }
+    if comma < right.len() || plus < right.len() {
+        if comma < right.len() && plus < right.len() {
+            fail err_hint("INVALID_RANGE", "Invalid range selector: $right", "use path:A-B, path:A,B, or path:A+B")
+        }
+        let sep = if comma < right.len() { comma } else { plus }
+        let left = right[0..sep]
+        let rpart = right[sep + 1..right.len()]
+        let a = parse_range_u64(left) ?? {
+            fail err_hint("INVALID_RANGE", "Invalid range selector: $right", "use numeric line selectors")
+        }
+        if a < 1 {
+            fail err_hint("INVALID_RANGE", "Line number must be >= 1: $right", "line numbers are 1-based")
+        }
+        let b = parse_range_u64(rpart) ?? {
+            fail err_hint("INVALID_RANGE", "Invalid range selector: $right", "use numeric line selectors")
+        }
+        if comma < right.len() {
+            if b < 1 {
+                fail err_hint("INVALID_RANGE", "Line number must be >= 1: $right", "line numbers are 1-based")
+            }
+            if b < a {
+                fail err_hint("INVALID_RANGE", "Reversed range selector: $right", "use A-B, A,B, or A+B with A <= B")
+            }
+            spec.kind = "range".clone()
+            spec.start = a
+            spec.end = b
+            spec.open_end = false
+        } else {
+            if b < 1 {
+                fail err_hint("INVALID_RANGE", "Range count must be >= 1: $right", "use path:A+B with B >= 1")
+            }
+            spec.kind = "range".clone()
+            spec.start = a
+            spec.end = a + b
+            spec.open_end = false
+        }
+        return spec
     }
     let dash = right.find("-") catch { std.NotFound { .. } => right.len() }
     if dash == right.len() {
@@ -338,6 +415,17 @@ fn cmp_sugg(a: Sugg, b: Sugg) -> Ordering {
 
 fn suggest_paths(root: str, target_rel: str, o: Options) -> Vec<str> needs { std.sys.Fs } {
     let out = Vec.new<str>()
+    let target_parts = split_path_parts(target_rel)
+    if target_parts.len() == 0 {
+        return out
+    }
+    let target_base = target_parts[target_parts.len() - 1].clone()
+    let target_base_low = std.text.lower(target_base)
+    let target_parent = ""
+    for pi in 0..target_parts.len() - 1 {
+        target_parent = join_rel(target_parent, target_parts[pi])
+    }
+    let target_low = std.text.lower(target_rel)
     let st = WalkState { exclude_sensitive: false }
     walk_tree(root, o, mut st)
     let cands = Vec.new<Sugg>()
@@ -346,19 +434,47 @@ fn suggest_paths(root: str, target_rel: str, o: Options) -> Vec<str> needs { std
         if e.is_dir {
             continue
         }
-        let d_opt = std.text.damerau_levenshtein(target_rel, e.rel, 3)
-        if d_opt is .Some(d) {
-            if d <= 2 {
-                cands.push(Sugg { dist: d, path: e.rel.clone() })
-            }
+        let eparts = split_path_parts(e.rel)
+        if eparts.len() == 0 {
+            continue
+        }
+        let ebase = eparts[eparts.len() - 1].clone()
+        let ebase_low = std.text.lower(ebase)
+        let eparent = ""
+        for pi in 0..eparts.len() - 1 {
+            eparent = join_rel(eparent, eparts[pi])
+        }
+        let near_dir = eparent == target_parent || eparts.len() == 1
+        let full_case = std.text.lower(e.rel) == target_low
+        let d_opt = std.text.damerau_levenshtein(target_base_low.clone(), ebase_low.clone(), 2)
+        let good = full_case || (near_dir && (ebase_low == target_base_low || (d_opt is .Some(d) && d <= 1)))
+        if good {
+            let dist = if d_opt is .Some(d) { d } else { 0 }
+            cands.push(Sugg { dist: dist, path: e.rel.clone() })
         }
     }
     cands.sort_by { (a, b) -> Ordering => cmp_sugg(a, b) }
-    let n = if cands.len() < 5 { cands.len() } else { 5 }
+    let n = if cands.len() < 3 { cands.len() } else { 3 }
     for i in 0..n {
         out.push(cands[i].path.clone())
     }
     out
+}
+
+fn path_not_found_err(shown_path: str, sugg: Vec<str>) -> Error {
+    let hint = "check the path and --root"
+    if sugg.len() > 0 {
+        let h = ""
+        for i in 0..sugg.len() {
+            if i > 0 {
+                h.push(", ")
+            }
+            h.push("try=")
+            h.push(sugg[i])
+        }
+        hint = h
+    }
+    err_candidates("PATH_NOT_FOUND", "Path not found: $shown_path", hint, sugg)
 }
 
 fn normalize_hash(h: str) -> str {
@@ -444,12 +560,10 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
         return finalize_error_outcome(out, move e, "error")
     }
     if rt.not_found {
-        let e = err_hint("PATH_NOT_FOUND", "Path not found: ${spec.path}", "check the path and --root")
+        let sugg = suggest_paths(root, rt.rel.clone(), o)
+        out.row.did_you_mean = sugg.clone()
+        let e = path_not_found_err(spec.path.clone(), sugg)
         out.row.requested = .None
-        if batch {
-            let rel_for_sugg = rt.rel.clone()
-            out.row.did_you_mean = suggest_paths(root, rel_for_sugg, o)
-        }
         return finalize_error_outcome(out, move e, "auto")
     }
     out.row.path = rt.rel.clone()
@@ -461,11 +575,10 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
             out.row.requested = range_str_for_spec(spec)
             return finalize_error_outcome(out, move e, "error")
         }
-        let e = err_hint("PATH_NOT_FOUND", "Path not found: ${spec.path}", "check the path and --root")
+        let sugg = suggest_paths(root, rt.rel.clone(), o)
+        out.row.did_you_mean = sugg.clone()
+        let e = path_not_found_err(spec.path.clone(), sugg)
         out.row.requested = .None
-        if batch {
-            out.row.did_you_mean = suggest_paths(root, rt.rel, o)
-        }
         return finalize_error_outcome(out, move e, "auto")
     }
     let ranged = spec.kind != "whole"
@@ -495,11 +608,10 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
             return finalize_error_outcome(out, move e, "error")
         }
         if sp.not_found {
-            let e = err_hint("PATH_NOT_FOUND", "Path not found: ${spec.path}", "check the path and --root")
+            let sugg = suggest_paths(root, rt.rel.clone(), o)
+            out.row.did_you_mean = sugg.clone()
+            let e = path_not_found_err(spec.path.clone(), sugg)
             out.row.requested = .None
-            if batch {
-                out.row.did_you_mean = suggest_paths(root, rt.rel, o)
-            }
             return finalize_error_outcome(out, move e, "auto")
         }
         let e = err_hint("INTERNAL_ERROR", "Failed to read ${spec.path}", "check file permissions")
@@ -1522,6 +1634,56 @@ fn emit_stats_read(o: Options, start_ns: u64) needs { std.sys.Stdio } fails { Er
     }
 }
 
+fn merge_batch_items(items: Vec<StdinItem>) -> Vec<StdinItem> {
+    let out = Vec.new<StdinItem>()
+    let used = Vec.new<bool>()
+    for i in 0..items.len() {
+        used.push(false)
+    }
+    for i in 0..items.len() {
+        if used[i] {
+            continue
+        }
+        let it = items[i]
+        let mergeable = it.error is .None && it.spec.kind == "range" && !it.spec.open_end && !it.spec.path.is_empty()
+        if !mergeable {
+            used[i] = true
+            out.push(it.clone())
+            continue
+        }
+        let path = it.spec.path.clone()
+        let spans = Vec.new<ReadSpan>()
+        let group_items = Vec.new<StdinItem>()
+        for j in i..items.len() {
+            if used[j] {
+                continue
+            }
+            let oj = items[j]
+            if oj.error is .None && oj.spec.kind == "range" && !oj.spec.open_end && oj.spec.path == path {
+                used[j] = true
+                spans.push(ReadSpan { start: oj.spec.start, end: oj.spec.end })
+                group_items.push(oj.clone())
+            }
+        }
+        let merged = merge_read_spans(spans)
+        if merged.len() == group_items.len() {
+            for gi in 0..group_items.len() {
+                out.push(group_items[gi].clone())
+            }
+            continue
+        }
+        let first_idx = it.index
+        for mi in 0..merged.len() {
+            let m = merged[mi]
+            let ni = StdinItem {}
+            ni.index = if mi == 0 { first_idx } else { first_idx + mi }
+            ni.spec = TargetSpec { path: path.clone(), kind: "range".clone(), start: m.start, end: m.end, open_end: false }
+            out.push(ni)
+        }
+    }
+    out
+}
+
 pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
     let started = std.perf.now_ns()
     let cd = ""
@@ -1561,6 +1723,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 items.push(it)
             }
         }
+        let work_items = if o.trace { items } else { merge_batch_items(items) }
         let rows = Vec.new<ReadRow>()
         let remaining = o.max_total_bytes
         let budget_exhausted = false
@@ -1573,8 +1736,8 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         if o.trace {
             read_opts.complete_unit = true
         }
-        for i in 0..items.len() {
-            let it = items[i]
+        for i in 0..work_items.len() {
+            let it = work_items[i]
             if it.error is .Some(e) {
                 let status = if e.code == "INVALID_RANGE" { "error".clone() } else { "error".clone() }
                 let row = make_error_row(it.index, it.spec.path.clone(), range_str_for_spec(it.spec), status, error_code_for_batch(e), o.delta_from.clone(), Vec.new<str>())
@@ -1633,7 +1796,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             }
         }
         let shown = rows.len()
-        let total = items.len()
+        let total = work_items.len()
         let meta = OutputMeta {
             command: "read".clone(),
             mode: "entries".clone(),

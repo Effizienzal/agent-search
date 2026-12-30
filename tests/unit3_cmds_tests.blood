@@ -1,0 +1,172 @@
+namespace agent_search
+
+fn u3_run_read(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_read(move o, root)?
+}
+
+fn u3_run_grep(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_grep(move o, root)?
+}
+
+fn u3_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn u3_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn u3_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+fn u3_parse(token: str) -> TargetSpec {
+    let r = parse_selector(token) catch { _ => TargetSpec {} }
+    r
+}
+
+fn u3_grep_err_code(args: Vec<str>, root: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let code = "NONE".clone()
+    try {
+        let _ = u3_run_grep(args, root)?
+    } catch {
+        e => {
+            code = e.code.clone()
+        }
+    }
+    code
+}
+
+fn u3_read_err(args: Vec<str>, root: str) -> Error needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let out = err("NONE", "")
+    try {
+        let _ = u3_run_read(args, root)?
+    } catch {
+        e => {
+            out = e
+        }
+    }
+    out
+}
+
+test "u3 read span merge and comma plus range syntax" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = ""
+        for i in 1..=60 {
+            body.push("L${i}\n")
+        }
+        std.sys.Fs.write("/repo/src/lines.txt", std.bytes.of_str(body))?
+
+        let spans = Vec.new<ReadSpan>()
+        spans.push(ReadSpan { start: 1, end: 40 })
+        spans.push(ReadSpan { start: 25, end: 60 })
+        let merged = merge_read_spans(spans)
+        assert merged.len() == 1
+        assert merged[0].start == 1
+        assert merged[0].end == 60
+
+        let s_comma = u3_parse("src/lines.txt:10,50")
+        assert s_comma.start == 10
+        assert s_comma.end == 50
+        let s_plus = u3_parse("src/lines.txt:10+40")
+        assert s_plus.start == 10
+        assert s_plus.end == 50
+
+        let rc1 = u3_run_read(["read", "src/lines.txt:10,50", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc1 == 0
+        let out1 = u3_out()?
+        assert out1.contains("\"requested\":\"10-50\"")
+        assert out1.contains("\"returned\":\"10-50\"")
+        assert out1.contains("L10\\nL11")
+        assert out1.contains("L50\"")
+        u3_clear()
+
+        let rc2 = u3_run_read(["read", "src/lines.txt:10+40", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc2 == 0
+        let out2 = u3_out()?
+        assert out2.contains("\"requested\":\"10-50\"")
+        assert out2.contains("\"returned\":\"10-50\"")
+        u3_clear()
+
+        let rc3 = u3_run_read(["read", "src/lines.txt:1-40", "src/lines.txt:25-60", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc3 == 0
+        let out3 = u3_out()?
+        assert out3.contains("\"requested\":\"1-60\"")
+        assert !out3.contains("\"requested\":\"1-40\"")
+        assert !out3.contains("\"requested\":\"25-60\"")
+        assert out3.contains("L1\\nL2")
+        assert out3.contains("L60")
+        u3_clear()
+    }
+}
+
+test "u3 grep pattern complexity literal fallback" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("(a)\\1 here\nplain\n"))?
+
+        let rc = u3_run_grep(["grep", "(a)\\1", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = u3_out()?
+        assert out.contains("\"path\":\"src/a.txt\",\"line\":1")
+        assert out.contains("\"total\":1")
+        let err = u3_err()?
+        assert err.contains("ags:literal")
+        assert err.contains("reason=bad_regex mode=fixed")
+        assert err.contains("exact=false")
+        u3_clear()
+
+        let miss_code = u3_grep_err_code(["grep", "(?=zzz)", "--root", "/repo", "--format", "jsonl"], "/repo")
+        assert miss_code == "PATTERN_COMPLEXITY"
+        u3_clear()
+    }
+}
+
+test "u3 read path not found suggests try" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/alpha.txt", std.bytes.of_str("alpha\n"))?
+
+        let e = u3_read_err(["read", "src/alpa.txt", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")
+        assert e.code == "PATH_NOT_FOUND"
+        assert e.hint.contains("try=")
+        assert e.hint.contains("src/alpha.txt")
+        u3_clear()
+
+        let e2 = u3_read_err(["read", "SRC/ALPHA.TXT", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")
+        assert e2.code == "PATH_NOT_FOUND"
+        assert e2.hint.contains("try=")
+        assert e2.hint.contains("src/alpha.txt")
+        u3_clear()
+    }
+}
+
+test "u3 grep -e repetition preserved and empty hint" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("foo\nbar\nbaz\n"))?
+
+        let rc = u3_run_grep(["grep", "-e", "foo", "-e", "bar", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = u3_out()?
+        assert out.contains("\"path\":\"src/a.txt\",\"line\":1")
+        assert out.contains("\"path\":\"src/a.txt\",\"line\":2")
+        assert out.contains("\"total\":2")
+        u3_clear()
+
+        let rc2 = u3_run_grep(["grep", "-i", "ZZZ", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 1
+        let err = u3_err()?
+        assert err.contains("ags:empty")
+        assert err.contains("try:")
+        u3_clear()
+    }
+}
