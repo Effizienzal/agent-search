@@ -17,7 +17,10 @@ import subprocess
 import time
 
 LOG_PATH = os.path.expanduser("~/.local/share/agent-search/usage.jsonl")
-REAL_AGS = "/Users/effizienzal/.t3/projects/agent-search/agent-search"
+REAL_AGS = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+    "agent-search",
+)
 
 
 def load_events():
