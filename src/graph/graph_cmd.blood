@@ -71,6 +71,12 @@ pub struct CliffAccum {
     pub stale_files: u64 = 0
 }
 
+pub struct SkippedInfo {
+    pub too_large: u64 = 0
+    pub minified: u64 = 0
+    pub parse_timeout: u64 = 0
+}
+
 pub struct OperandResult {
     pub found: bool = false
     pub ambiguous: bool = false
@@ -96,6 +102,113 @@ fn gc_write_stdout(s: str) needs { std.sys.Stdio } fails { Error } {
 
 fn gc_write_stderr(s: str) needs { std.sys.Stdio } fails { Error } {
     try { std.sys.Stdio.write_err_bytes(s)? } catch { e => fail map_io(e) }
+}
+
+const GC_DEFAULT_MAX_INDEX_BYTES: u64 = 262144
+const GC_MINIFIED_LINE_LIMIT: u64 = 4096
+const GC_MINIFIED_PROBE_BYTES: u64 = 8192
+const GC_LAZY_MAX_SEED_FILES: u64 = 64
+const GC_LAZY_MAX_EDGES: u64 = 500
+
+fn gc_index_max_bytes(o: Options) -> u64 {
+    if o.max_file_bytes_set { o.max_file_bytes } else { GC_DEFAULT_MAX_INDEX_BYTES }
+}
+
+fn gc_probe_minified(abs: str) -> bool needs { std.sys.Fs } {
+    let fd_res: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(abs, .Read)?) } catch { _ => return false }
+    let fd = fd_res ?? return false
+    let chunk = std.bytes.Bytes.with_capacity(GC_MINIFIED_PROBE_BYTES)
+    let line_len: u64 = 0
+    let total_read: u64 = 0
+    let hit = false
+    loop {
+        if total_read >= GC_MINIFIED_PROBE_BYTES { break }
+        chunk.clear()
+        let n: Option<u64> = try { Option.Some(std.sys.Fs.read_some(fd, mut chunk)?) } catch { _ => .None }
+        if n is .None { break }
+        let k = n ?? 0
+        if k == 0 { break }
+        let view = chunk.view_of()
+        let remain = GC_MINIFIED_PROBE_BYTES - total_read
+        let take = if view.len() < remain { view.len() } else { remain }
+        let bad = false
+        for i in 0..take {
+            let b = view[i]
+            if b == 0x0a {
+                line_len = 0
+            } else {
+                line_len = line_len + 1
+                if line_len > GC_MINIFIED_LINE_LIMIT {
+                    bad = true
+                    break
+                }
+            }
+        }
+        total_read = total_read + take
+        if bad {
+            hit = true
+            break
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    hit
+}
+
+fn gc_lazy_add_terms(mut out: Vec<str>, operand: str) {
+    if operand.is_empty() { return }
+    if !out.contains(operand.clone()) { out.push(operand.clone()) }
+    let name = operand.clone()
+    if name.contains("#") {
+        let parts = name.split("#")
+        name = parts[parts.len() - 1].clone()
+    }
+    if name.contains("@") {
+        let parts = name.split("@")
+        name = parts[0].clone()
+    }
+    if name.contains(".") {
+        let parts = name.split(".")
+        name = parts[parts.len() - 1].clone()
+    }
+    if !name.is_empty() && !out.contains(name.clone()) { out.push(name) }
+}
+
+fn gc_lazy_content_matches(text: str, terms: Vec<str>) -> bool {
+    for i in 0..terms.len() {
+        if text.contains(terms[i].clone()) { return true }
+    }
+    false
+}
+
+fn gc_skipped_info(g: Graph, wid: str) -> SkippedInfo {
+    let info = SkippedInfo {}
+    for i in 0..g.files.len() {
+        let f = g.files[i]
+        if f.worktree_id != wid { continue }
+        if f.content_hash == "too_large" {
+            info.too_large = info.too_large + 1
+        } else if f.content_hash == "minified" {
+            info.minified = info.minified + 1
+        } else if f.content_hash == "parse_timeout" {
+            info.parse_timeout = info.parse_timeout + 1
+        }
+    }
+    info
+}
+
+fn gc_skipped_total(s: SkippedInfo) -> u64 {
+    s.too_large + s.minified + s.parse_timeout
+}
+
+fn gc_skipped_cliff_json(s: SkippedInfo) -> Option<str> {
+    if gc_skipped_total(s) == 0 { return .None }
+    let out = "{\"verified_edges\":0,\"frontier_total\":0,\"capped\":false,\"counts\":[],\"unparsed_files_by_lang\":[],\"stale_files\":0,\"completeness_flags\":[],\"unresolved_name_matches\":0,\"skipped_files\":{\"too_large\":${s.too_large},\"minified\":${s.minified},\"parse_timeout\":${s.parse_timeout}}}"
+    .Some(out)
+}
+
+fn gc_skipped_cliff_text(s: SkippedInfo) -> Option<str> {
+    if gc_skipped_total(s) == 0 { return .None }
+    .Some("# cliffs: skipped_files=[too_large:${s.too_large}, minified:${s.minified}, parse_timeout:${s.parse_timeout}]")
 }
 
 fn gc_walk_files(root: str, o: Options) -> Vec<FileSpec> needs { std.sys.Fs } {
@@ -168,7 +281,7 @@ fn gc_scan_files(root: str, o: Options, g: Graph) -> ScanResult needs { std.sys.
             continue
         }
         let gf = g.files[idx.to_u64()]
-        if gf.content_hash == "too_large" {
+        if gf.content_hash == "too_large" || gf.content_hash == "minified" || gf.content_hash == "parse_timeout" {
             if gf.size_bytes != w.size || gf.mtime_ns != w.mtime_ns {
                 res.stale = res.stale + 1
             }
@@ -181,7 +294,7 @@ fn gc_scan_files(root: str, o: Options, g: Graph) -> ScanResult needs { std.sys.
         // Racy window check: re-hash files whose mtime is close to the scan time.
         let racy = gf.mtime_ns + g.granularity_ns.to_i64() >= g.last_scan_ts
         if racy {
-            let (ok, overflow, hash) = gc_hash_file(w.abs.clone(), 16777216)
+            let (ok, overflow, hash) = gc_hash_file(w.abs.clone(), gc_index_max_bytes(o.clone()))
             if ok && !overflow && hash != gf.content_hash {
                 res.stale = res.stale + 1
             }
@@ -266,6 +379,7 @@ pub struct IndexOutcome {
     pub row: IndexRow = IndexRow {}
     pub warnings: Vec<str> = Vec.new<str>()
     pub files_scanned: u64 = 0
+    pub skipped: SkippedInfo = SkippedInfo {}
 }
 
 fn gc_index_locked(cache_dir: str, root: str, o: Options, rebuild: bool, full: bool) -> IndexOutcome needs { std.sys.Fs } fails { Error } {
@@ -306,7 +420,7 @@ fn gc_index_locked(cache_dir: str, root: str, o: Options, rebuild: bool, full: b
     let db = db_res ?? {
         fail err_hint("INDEX_UNAVAILABLE", "Could not open graph build database", "check cache directory permissions")
     }
-    let (edges_n, unresolved_n, new_gen, files_indexed) = {
+    let (edges_n, unresolved_n, new_gen, files_indexed, skipped_files) = {
         defer bsqlite.Database.close(move db)
         db.set_busy_timeout(std.time.millis(5000))
         let _ = g_db_exec(mut db, "PRAGMA foreign_keys=ON")?
@@ -344,13 +458,24 @@ fn gc_index_locked(cache_dir: str, root: str, o: Options, rebuild: bool, full: b
                 ex_id = existing_files[eidx.to_u64()].id
                 ex_hash = existing_files[eidx.to_u64()].content_hash.clone()
             }
-            if ex_id >= 0 && ex_hash == "too_large" {
+            if ex_id >= 0 && (ex_hash == "too_large" || ex_hash == "minified" || ex_hash == "parse_timeout") {
                 let ef = existing_files[eidx.to_u64()]
                 if ef.size_bytes == w.size && ef.mtime_ns == w.mtime_ns {
                     continue
                 }
             }
-            let sp = spool_file(w.abs.clone(), 16777216)
+            let max_bytes = gc_index_max_bytes(o.clone())
+            let skip_reason = if w.size > max_bytes { "too_large".clone() } else if gc_probe_minified(w.abs.clone()) { "minified".clone() } else { "".clone() }
+            if !skip_reason.is_empty() {
+                if ex_id >= 0 {
+                    graph_delete_file(mut db, wid.clone(), ex_id)?
+                }
+                let _ = gc_insert_file_row(mut db, wid.clone(), w.clone(), rel.clone(), slug.clone(), lang.clone(), is_test, skip_reason.clone(), "".clone(), true)?
+                changed = true
+                files_indexed = files_indexed + 1
+                continue
+            }
+            let sp = spool_file(w.abs.clone(), max_bytes)
             if !sp.ok {
                 continue
             }
@@ -395,8 +520,17 @@ fn gc_index_locked(cache_dir: str, root: str, o: Options, rebuild: bool, full: b
         let _ = g_db_exec_params(mut db, "INSERT OR IGNORE INTO fs_granularity(worktree_id, mount_id, granularity_ns) VALUES (?, 'default', 2000000000)", [bsqlite.OwnedVal.text(wid.clone())])?
         let edges_n = gc_query_i64(mut db, "SELECT count(*) FROM edges")?
         let unresolved_n = gc_unresolved_total(mut db)?
+        let skipped_files = SkippedInfo {}
+        let srs = g_db_query_params(mut db, "SELECT content_hash, count(*) FROM files WHERE worktree_id=? AND content_hash IN ('too_large','minified','parse_timeout') GROUP BY content_hash", [bsqlite.OwnedVal.text(wid.clone())])?
+        for r in 0..srs.len() {
+            let h = g_cell_str(srs, r, 0)
+            let c = g_cell_u64(srs, r, 1)
+            if h == "too_large" { skipped_files.too_large = c }
+            else if h == "minified" { skipped_files.minified = c }
+            else if h == "parse_timeout" { skipped_files.parse_timeout = c }
+        }
         graph_seal_db(mut db)
-        (edges_n, unresolved_n, new_gen, files_indexed)
+        (edges_n, unresolved_n, new_gen, files_indexed, skipped_files)
     }
     graph_publish(cache_dir.clone(), pub_id.clone(), build_id.clone(), new_gen, tmp_db)?
     let _ = try { std.sys.Fs.remove_tree(tmp_dir.clone())? } catch { _ => () }
@@ -418,11 +552,70 @@ fn gc_index_locked(cache_dir: str, root: str, o: Options, rebuild: bool, full: b
         row: IndexRow { op: op, mode: mode, files_indexed: files_indexed, edges: edges_n.to_u64(), unresolved: unresolved_n.to_u64(), generation: new_gen },
         warnings: warnings,
         files_scanned: files_indexed,
+        skipped: skipped_files,
     }
 }
 
 fn load_dummy_files_for_warnings() -> Vec<GraphFile> {
     Vec.new<GraphFile>()
+}
+
+fn gc_lazy_build_graph(o: Options, root: str, terms: Vec<str>) -> Graph needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let wid = graph_worktree_id(root.clone())
+    let cache_dir = graph_cache_dir(o.clone(), root.clone())?
+    try { std.sys.Fs.make_dir_all(cache_dir.clone())? } catch { e => fail map_io(e) }
+    let parent = dirname(cache_dir.clone())
+    let nonce = std.perf.now_ns()
+    let tmp_dir = g_path_join(parent, ".graph-lazy-${nonce}")
+    try { std.sys.Fs.make_dir_all(tmp_dir.clone())? } catch { e => fail map_io(e) }
+    let tmp_db = g_path_join(tmp_dir.clone(), "graph.sqlite")
+    let db_res: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(tmp_db.clone())?) } catch { e => fail g_db_error(e) }
+    let db = db_res ?? fail err_hint("INDEX_UNAVAILABLE", "Could not open lazy graph database", "check cache directory permissions")
+    let walked = gc_walk_files(root.clone(), o.clone())
+    let cap = gc_index_max_bytes(o.clone())
+    let seed_count: u64 = 0
+    {
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(5000))
+        let _ = g_db_exec(mut db, "PRAGMA foreign_keys=ON")?
+        graph_init_schema(mut db, "lazy".clone(), false)?
+        for wi in 0..walked.len() {
+            let w = walked[wi]
+            let rel = w.rel.clone()
+            let slug = graph_lang_slug(rel.clone())
+            let lang = graph_tier_lang(slug.clone())
+            let is_test = graph_is_test_path(rel.clone())
+            if w.size > cap {
+                let _ = gc_insert_file_row(mut db, wid.clone(), w.clone(), rel.clone(), slug.clone(), lang.clone(), is_test, "too_large".clone(), "".clone(), true)?
+                continue
+            }
+            if gc_probe_minified(w.abs.clone()) {
+                let _ = gc_insert_file_row(mut db, wid.clone(), w.clone(), rel.clone(), slug.clone(), lang.clone(), is_test, "minified".clone(), "".clone(), true)?
+                continue
+            }
+            if seed_count >= GC_LAZY_MAX_SEED_FILES { continue }
+            let sp = spool_file(w.abs.clone(), cap)
+            if !sp.ok { continue }
+            if sp.overflow {
+                let _ = gc_insert_file_row(mut db, wid.clone(), w.clone(), rel.clone(), slug.clone(), lang.clone(), is_test, "too_large".clone(), "".clone(), true)?
+                continue
+            }
+            let raw = sp.data.view_of()
+            let src = decode_source(raw)
+            if src.binary { continue }
+            if !gc_lazy_content_matches(src.text.clone(), terms.clone()) { continue }
+            let _ = gc_insert_file_row(mut db, wid.clone(), w.clone(), rel.clone(), slug.clone(), lang.clone(), is_test, sp.hash.clone(), src.text.clone(), false)?
+            seed_count = seed_count + 1
+        }
+        graph_rebuild_resolution(mut db, wid.clone(), false)?
+    }
+    let g = graph_load_from_path(tmp_db.clone(), wid.clone())?
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir.clone())? } catch { _ => () }
+    let kept_edges = Vec.new<GraphEdge>()
+    let edge_n = if g.edges.len() > GC_LAZY_MAX_EDGES { GC_LAZY_MAX_EDGES } else { g.edges.len() }
+    for i in 0..edge_n { kept_edges.push(g.edges[i].clone()) }
+    g.edges = kept_edges
+    g
 }
 
 pub fn graph_do_index(o: Options, root: str, rebuild: bool, full: bool) -> IndexOutcome needs { std.sys.Fs, std.sys.Env } fails { Error } {
@@ -1082,8 +1275,9 @@ pub fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capp
 pub fn gc_cliff_json_for(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool, sym_name: str) -> Option<str> {
     let unparsed = gc_unparsed_langs(g.clone(), wid)
     let comp = gc_completeness_info(g.clone(), wid.clone(), stale_files, sym_name)
+    let skipped = gc_skipped_info(g.clone(), wid.clone())
     let has_sites = acc.sites.len() > 0
-    if !has_sites && !capped && stale_files == 0 && unparsed.len() == 0 && comp.flags.len() == 0 && comp.unresolved_name_matches == 0 {
+    if !has_sites && !capped && stale_files == 0 && unparsed.len() == 0 && comp.flags.len() == 0 && comp.unresolved_name_matches == 0 && gc_skipped_total(skipped) == 0 {
         return .None
     }
     let out = "{\"verified_edges\":${acc.verified_edges},\"frontier_total\":${acc.sites.len()},\"capped\":"
@@ -1139,7 +1333,7 @@ pub fn gc_cliff_json_for(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, 
         if i > 0 { out.push(",") }
         out.push(json_str(comp.flags[i].clone()))
     }
-    out.push("],\"unresolved_name_matches\":${comp.unresolved_name_matches}}")
+    out.push("],\"unresolved_name_matches\":${comp.unresolved_name_matches},\"skipped_files\":{\"too_large\":${skipped.too_large},\"minified\":${skipped.minified},\"parse_timeout\":${skipped.parse_timeout}}}")
     .Some(out)
 }
 
@@ -1150,7 +1344,8 @@ pub fn gc_cliff_text(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capp
 pub fn gc_cliff_text_for(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool, sym_name: str) -> Option<str> {
     let unparsed = gc_unparsed_langs(g.clone(), wid)
     let comp = gc_completeness_info(g.clone(), wid.clone(), stale_files, sym_name)
-    if acc.sites.len() == 0 && !capped && stale_files == 0 && unparsed.len() == 0 && comp.flags.len() == 0 && comp.unresolved_name_matches == 0 {
+    let skipped = gc_skipped_info(g.clone(), wid.clone())
+    if acc.sites.len() == 0 && !capped && stale_files == 0 && unparsed.len() == 0 && comp.flags.len() == 0 && comp.unresolved_name_matches == 0 && gc_skipped_total(skipped) == 0 {
         return .None
     }
     let out = "# cliffs: verified_edges=${acc.verified_edges} frontier_total=${acc.sites.len()}"
@@ -1196,6 +1391,7 @@ pub fn gc_cliff_text_for(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, 
     } else if comp.unresolved_name_matches > 0 {
         out.push(" unresolved_name_matches=${comp.unresolved_name_matches}")
     }
+    out.push(" skipped_files=[too_large:${skipped.too_large}, minified:${skipped.minified}, parse_timeout:${skipped.parse_timeout}]")
     .Some(out)
 }
 
@@ -2281,8 +2477,13 @@ fn gc_emit_admin_row(o: Options, fmt: str, style: str, kind: str, status: Status
             gc_write_stdout(row)?
         }
         let err = "# meta: "
-        err.push(meta_json(meta))
+        err.push(meta_json(meta.clone()))
         err.push("\n")
+        if meta.cliffs is .Some(c) {
+            err.push("# cliffs: ")
+            err.push(c)
+            err.push("\n")
+        }
         gc_write_stderr(err)?
     } else {
         let out = ""
@@ -2293,10 +2494,15 @@ fn gc_emit_admin_row(o: Options, fmt: str, style: str, kind: str, status: Status
         out.push(footer_text(meta.clone(), style))
         out.push("\n")
         if !o.no_hints && !o.quiet {
-            if hint_for(meta) is .Some(hs) {
+            if hint_for(meta.clone()) is .Some(hs) {
                 out.push(hs)
                 out.push("\n")
             }
+        }
+        if meta.cliffs is .Some(c) {
+            out.push("# cliffs: ")
+            out.push(c)
+            out.push("\n")
         }
         gc_write_stdout(out)?
     }
@@ -2455,6 +2661,7 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
         let warnings = o.config_warnings.clone()
         for i in 0..outcome.warnings.len() { warnings.push(outcome.warnings[i].clone()) }
         let meta = gc_base_meta(o.clone(), "admin", true, .Some(1), 1, outcome.files_scanned, 0, warnings, Vec.new<str>())
+        meta.cliffs = gc_skipped_cliff_json(outcome.skipped.clone())
         let rc = gc_emit_admin_row(o.clone(), fmt, style, "index", StatusRow {}, outcome.row.clone(), SymbolRow {}, meta)?
         gc_stats_line(o.clone(), started, "\"op\":\"${outcome.row.op}\",\"generation\":${outcome.row.generation}")?
         return rc
@@ -2462,7 +2669,20 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
     // All other subcommands need an existing index.
     let cache_dir = graph_cache_dir(o.clone(), root.clone())?
     let wid = graph_worktree_id(root.clone())
-    let g = graph_load_current(cache_dir.clone(), wid.clone())?
+    let lazy_sub = sub == "symbol" || sub == "callers" || sub == "callees" || sub == "impact" || sub == "path"
+    let lazy_mode = lazy_sub && !graph_current_exists(cache_dir.clone())
+    let g = if lazy_mode {
+        let terms = Vec.new<str>()
+        if sub == "path" {
+            gc_lazy_add_terms(mut terms, o.args[1].clone())
+            gc_lazy_add_terms(mut terms, o.args[2].clone())
+        } else {
+            gc_lazy_add_terms(mut terms, o.args[1].clone())
+        }
+        gc_lazy_build_graph(o.clone(), root.clone(), terms)?
+    } else {
+        graph_load_current(cache_dir.clone(), wid.clone())?
+    }
     // Status reports stale without syncing.
     if sub == "status" {
         let scan = gc_scan_files(root.clone(), o.clone(), g.clone())
@@ -2491,7 +2711,10 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
         return rc
     }
     // Query commands: sync stale files per --graph-sync.
-    let scan0 = gc_scan_files(root.clone(), o.clone(), g.clone())
+    let scan0 = ScanResult {}
+    if !lazy_mode {
+        scan0 = gc_scan_files(root.clone(), o.clone(), g.clone())
+    }
     let stale = scan0.stale
     if stale > 0 {
         if o.graph_sync == "strict" {
@@ -2554,9 +2777,10 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
         let completed = !stale_off
         let total: Option<u64> = if completed { .Some(rows.len()) } else { .None }
         let meta = gc_base_meta(o.clone(), "entries", completed, total, rows.len(), fscan, stale, base_warnings, Vec.new<str>())
-        if stale_off {
-            let acc = CliffAccum { stale_files: stale }
-            meta.cliffs = gc_cliff_json(g.clone(), wid.clone(), acc, stale, false)
+        let stale_for_cliff = if stale_off { stale } else { 0 }
+        if stale_off || gc_skipped_total(gc_skipped_info(g.clone(), wid.clone())) > 0 {
+            let acc = CliffAccum { stale_files: stale_for_cliff }
+            meta.cliffs = gc_cliff_json_for(g.clone(), wid.clone(), acc, stale_for_cliff, false, o.args[1].clone())
         }
         let rc = gc_emit_symbol_rows(o.clone(), fmt, style, rows, meta)?
         gc_stats_line(o.clone(), started, "\"op\":\"symbol\",\"stale\":${stale}")?
@@ -2906,7 +3130,7 @@ pub fn graph_orphan_files(g: Graph, wid: str, min_conf: f64) -> Vec<str> {
     for i in 0..g.files.len() {
         let f = g.files[i]
         if f.worktree_id != wid { continue }
-        if f.content_hash == "too_large" { continue }
+        if f.content_hash == "too_large" || f.content_hash == "minified" || f.content_hash == "parse_timeout" { continue }
         if !has_importer.contains(f.id) {
             out.push(f.rel_path.clone())
         }

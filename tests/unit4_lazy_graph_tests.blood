@@ -1,0 +1,74 @@
+namespace agent_search
+
+fn u4_run(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_graph(move o, root)?
+}
+
+fn u4_cap_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn u4_cap_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn u4_setup_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/lazy/src")?
+    std.sys.Fs.write("/lazy/src/target.ts", std.bytes.of_str(
+        "export function target(): number {\n  return 1;\n}\n"
+    ))?
+    std.sys.Fs.write("/lazy/src/caller.ts", std.bytes.of_str(
+        "import { target } from \"./target\";\nexport function caller(): number {\n  return target();\n}\n"
+    ))?
+    let huge = "export function bigCaller(): number {\n  return target();\n}\n"
+    while huge.len() < 310000 {
+        huge.push("// padding line 0123456789012345678901234567890123456789\n")
+    }
+    std.sys.Fs.write("/lazy/src/huge.ts", std.bytes.of_str(huge))?
+    let mini = "function minifiedCaller(){return target();}"
+    while mini.len() < 6000 {
+        mini.push("x")
+    }
+    std.sys.Fs.write("/lazy/src/minified.ts", std.bytes.of_str(mini))?
+}
+
+test "unit4 lazy graph callers and index guards" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        u4_setup_repo()?
+        // Lazy callers without a prior graph index.
+        let t0 = std.perf.now_ns()
+        let rc = u4_run(["graph", "callers", "target", "--root", "/lazy", "--format", "jsonl"], "/lazy")?
+        let lazy_ms = (std.perf.now_ns() - t0) / 1000000
+        assert rc == 0
+        let out = u4_cap_out()?
+        assert out.contains("caller")
+        assert out.contains("too_large")
+        assert out.contains("minified")
+        assert lazy_ms < 500
+        u4_cap_clear()
+
+        // Explicit index also skips oversized/minified files and reports cliffs.
+        let t1 = std.perf.now_ns()
+        let rc2 = u4_run(["graph", "index", "--root", "/lazy", "--format", "jsonl"], "/lazy")?
+        let idx_ms = (std.perf.now_ns() - t1) / 1000000
+        assert rc2 == 0
+        let iout = u4_cap_out()?
+        assert iout.contains("too_large")
+        assert iout.contains("minified")
+        assert idx_ms < 500
+        u4_cap_clear()
+
+        // TSV index surfaces cliffs on stderr.
+        let rc3 = u4_run(["graph", "index", "--root", "/lazy", "--format", "tsv"], "/lazy")?
+        assert rc3 == 0
+        let ierr = std.sys.Stdio.Capture.stderr_text()?
+        assert ierr.contains("# cliffs:")
+        assert ierr.contains("too_large")
+        assert ierr.contains("minified")
+        u4_cap_clear()
+    }
+}
