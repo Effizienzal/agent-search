@@ -556,7 +556,7 @@ def _prepare_runtime(args: argparse.Namespace) -> dict | None:
             print("ERROR: codex CLI not found on PATH", file=sys.stderr)
             return None
         def cmd(prompt: str) -> list[str]:
-            return [bin_path, "exec", "--json", "--model", args.model, prompt]
+            return [bin_path, "exec", "--json", "--skip-git-repo-check", "--model", args.model, prompt]
     else:
         bin_path = shutil.which("opencode")
         if not bin_path:
