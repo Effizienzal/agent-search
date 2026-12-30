@@ -6,17 +6,19 @@ Repo-local compatibility reference for wiring `ags` into agent harnesses.
 
 ## 7-Harness Compatibility Matrix
 
-| # | Harness | Skill / integration path | Primary integration | Notes |
+| # | Harness | Instruction files | Skill / integration paths | Primary integration |
 | --- | --- | --- | --- | --- |
-| 1 | Antigravity | `.agents/skills/ags/SKILL.md` | Native CLI via shell | Copy [.agents/skills/ags/SKILL.md](../.agents/skills/ags/SKILL.md). |
-| 2 | OpenCode | `.agents/skills/ags/SKILL.md` or `.opencode/skills/ags/SKILL.md` | Native CLI via shell | Either skill directory works; shell or Code Mode runs `ags` directly. |
-| 3 | Claude Code | `.claude/skills/ags/SKILL.md` | Native CLI via shell | Copy the skill into `.claude/skills/ags/`. |
-| 4 | Codex CLI | `.agents/skills/ags/SKILL.md` | Native CLI via shell | Shell access runs `ags` directly. |
-| 5 | Cursor | Optional `ags mcp` | Native CLI via shell; optional `ags mcp` | Prefer the native CLI when shell or Code Mode is available. |
-| 6 | Gemini CLI | Optional `ags mcp` | Native CLI via shell; optional `ags mcp` | Prefer the native CLI when shell or Code Mode is available. |
-| 7 | Generic MCP-only harnesses | `[optional]` `ags mcp` (Part II.8) | Stdio MCP server | Use only when shell access is unavailable. |
+| 1 | Antigravity (Google) | `AGENTS.md`, `GEMINI.md` | `.agents/skills/`, `~/.agents/skills/`, `~/.gemini/skills/` | Native CLI (`--format tsv` / `jsonl`) |
+| 2 | OpenCode | `AGENTS.md` (fallback `CLAUDE.md`) | `.agents/skills/`, `.opencode/skills/`, `~/.config/opencode/skills/` | Native CLI |
+| 3 | Claude Code | `CLAUDE.md` | `.claude/skills/`, `~/.claude/skills/` | Native CLI |
+| 4 | Codex CLI (OpenAI) | `AGENTS.md` / `AGENTS.override.md` | `.agents/skills/`, `~/.agents/skills/` | Native CLI |
+| 5 | Pi (`earendil-works/pi`) | `AGENTS.md` / `CLAUDE.md` | `.agents/skills/`, `~/.agents/skills/` | Native CLI |
+| 6 | Hermes (`NousResearch/hermes-agent`) | `AGENTS.md` | `~/.hermes/skills/` | Native CLI |
+| 7 | Cursor | `AGENTS.md` + `.cursor/rules/` | `.agents/skills/`, `.cursor/skills/`, `~/.agents/skills/` | Native CLI (or optional `ags mcp` if shell is restricted) |
 
-For `ags mcp`: prefer the native CLI when shell or Code Mode is available.
+Key insight: **5 of 7** harnesses read `.agents/skills/` natively and **6 of 7** read `AGENTS.md`. Copying `SKILL.md` as **real directories (no symlinks)** into `.claude/skills/ags/` and `~/.hermes/skills/ags/` when those harnesses are detected covers all 7.
+
+For `[optional]` `ags mcp`: prefer the native CLI when shell or Code Mode is available.
 
 ## Opt-in `--strict` native-tool blocking caveats
 

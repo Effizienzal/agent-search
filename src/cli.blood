@@ -735,7 +735,17 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             o.max_total_bytes = parse_u64_arg(v, name)?
             o.max_total_bytes_set = true
         } else {
-            fail err_hint("INVALID_ARGS", "Unknown flag: $name", "run agent-search --help for usage")
+            let hint = "run agent-search --help for usage"
+            if name.starts_with("-") && !name.starts_with("--") {
+                if o.command == "grep" && name == "-n" {
+                    hint = "ags always prints line numbers; drop -n"
+                } else if o.command == "grep" && (name == "-r" || name == "-R") {
+                    hint = "ags grep is recursive by default; drop -r"
+                } else if o.command == "grep" && name.len() > 2 {
+                    hint = "short flags cannot be combined; pass separate flags (e.g. -E -i) and note line numbers are always printed"
+                }
+            }
+            fail err_hint("INVALID_ARGS", "Unknown flag: $name", hint)
         }
         if consumed_next {
             i = i + 2

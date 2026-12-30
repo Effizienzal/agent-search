@@ -311,31 +311,77 @@ fn has_control_in_rows(rows: Vec<GlobRow>) -> bool {
     false
 }
 
+fn glob_has_meta(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0x2a || c == 0x3f || c == 0x5b || c == 0x7b || c == 0x21 || c == 0x5c {
+            return true
+        }
+    }
+    false
+}
+
+fn glob_dir_scope(arg: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    if glob_has_meta(arg) {
+        return .None
+    }
+    let rel_opt = clean_rel(arg)
+    if rel_opt is .None {
+        return .None
+    }
+    let rel = rel_opt ?? ""
+    let abs = if rel.is_empty() { root.clone() } else { abs_join(root, rel) }
+    let st = try { std.sys.Fs.stat(abs)? } catch { _ => return .None }
+    if st.kind is .Dir {
+        .Some(rel)
+    } else {
+        .None
+    }
+}
+
+fn in_dir_scopes(rel: str, scopes: Vec<str>) -> bool {
+    if scopes.len() == 0 {
+        return true
+    }
+    for i in 0..scopes.len() {
+        if rel_under(scopes[i], rel) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
     let started = std.perf.now_ns()
     let pos = Vec.new<GlobPattern>()
     let neg = Vec.new<GlobPattern>()
+    let dir_scopes = Vec.new<str>()
     for ai in 0..o.args.len() {
         if o.args[ai].is_empty() {
             fail err_hint("INVALID_ARGS", "Empty glob pattern", "pass a non-empty pattern")
         }
-        let pats = compile_glob(o.args[ai], false)
-        if pats.len() == 0 {
-            fail err_hint("INVALID_ARGS", "Invalid glob pattern: ${o.args[ai]}", "check braces and escapes")
-        }
-        for p in move pats {
-            if p.negate {
-                if p.dir_only {
-                    let q = p
-                    q.negate = true
-                    neg.push(q)
+        let scope_opt = glob_dir_scope(o.args[ai], root)
+        if scope_opt is .Some(scope) {
+            dir_scopes.push(scope)
+        } else {
+            let pats = compile_glob(o.args[ai], false)
+            if pats.len() == 0 {
+                fail err_hint("INVALID_ARGS", "Invalid glob pattern: ${o.args[ai]}", "check braces and escapes")
+            }
+            for p in move pats {
+                if p.negate {
+                    if p.dir_only {
+                        let q = p
+                        q.negate = true
+                        neg.push(q)
+                    } else {
+                        let q = p
+                        q.negate = true
+                        neg.push(q)
+                    }
                 } else {
-                    let q = p
-                    q.negate = true
-                    neg.push(q)
+                    pos.push(p)
                 }
-            } else {
-                pos.push(p)
             }
         }
     }
@@ -469,6 +515,9 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         for i in 0..st.entries.len() {
             let e = st.entries[i]
             if e.is_dir {
+                continue
+            }
+            if !in_dir_scopes(e.rel, dir_scopes) {
                 continue
             }
             if !depth_ok(e.rel, opts) {
@@ -640,6 +689,9 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     let cand = Vec.new<u64>()
     for i in 0..st.entries.len() {
         let e = st.entries[i]
+        if !in_dir_scopes(e.rel, dir_scopes) {
+            continue
+        }
         if !depth_ok(e.rel, opts) {
             continue
         }

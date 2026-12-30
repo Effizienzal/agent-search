@@ -90,13 +90,21 @@ pub fn delta_store_write(cd: str, o: Options, token: str, path_rel: str, returne
     if o.cache != "auto" || cd.is_empty() || !delta_token_valid(token) || is_sensitive_path(path_rel) {
         return
     }
+    let file = delta_file(cd, token)
+    if try { std.sys.Fs.exists(file.clone())? } catch { _ => false } {
+        return
+    }
     cache_ensure_private_dir(cd)
     let dir = cd.clone()
     dir.push("/delta")
     cache_ensure_private_dir(dir)
-    let file = delta_file(cd, token)
     delta_put_file(file, path_rel, returned, content)
-    cache_enforce_cap(cd)
+    // Cheap guard: only walk the cache when a large entry or a sampled write suggests the cap may be near.
+    let b: [u8] = token
+    let sampled = token.len() >= 2 && b[token.len() - 2] == 0x30 && b[token.len() - 1] == 0x30
+    if sampled || content.len() >= 1048576 {
+        cache_enforce_cap(cd)
+    }
 }
 
 fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {

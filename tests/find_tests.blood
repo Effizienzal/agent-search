@@ -281,3 +281,22 @@ test "find time size validation and budget" {
         find_cap_clear()
     }
 }
+
+test "find ranks production paths ahead of test paths on score ties" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("const needle = 1;\n"))?
+        std.sys.Fs.write("/repo/src/a_tests.ts", std.bytes.of_str("const needle = 2;\n"))?
+        std.sys.Fs.write("/repo/src/b.tests.ts", std.bytes.of_str("const needle = 3;\n"))?
+        let rc = run_find_args(["find", "needle", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = find_cap_out()?
+        let ia = out.find("\"path\":\"src/a.ts\"") catch { std.NotFound { .. } => 99999 }
+        let ib = out.find("\"path\":\"src/a_tests.ts\"") catch { std.NotFound { .. } => 99999 }
+        let ic = out.find("\"path\":\"src/b.tests.ts\"") catch { std.NotFound { .. } => 99999 }
+        assert ia < ib
+        assert ib < ic
+        assert out.contains("\"score\":1.0")
+        find_cap_clear()
+    }
+}

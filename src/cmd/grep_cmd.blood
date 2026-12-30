@@ -486,6 +486,16 @@ fn g_has_upper_scalar(c: u32) -> bool {
     false
 }
 
+fn g_regex_prefilter_safe(pattern: str) -> bool {
+    if pattern.contains("^") || pattern.contains("$") {
+        return false
+    }
+    if pattern.contains("\\A") || pattern.contains("\\Z") || pattern.contains("\\z") {
+        return false
+    }
+    true
+}
+
 fn g_pattern_has_upper(pattern: str) -> bool {
     let i: u64 = 0
     while i < pattern.len() {
@@ -728,7 +738,7 @@ fn g_is_import_line(line: str) -> bool {
 
 fn g_is_test_path(rel: str) -> bool {
     let base = std.text.lower(basename(rel))
-    if base.contains(".test.") || base.contains(".spec.") || base.contains("_test.") || base.starts_with("test_") || base.ends_with("_test.py") || base.ends_with("_test.go") || base.ends_with("_test.rs") {
+    if base.contains(".test.") || base.contains(".spec.") || base.contains("_test.") || base.contains("_tests.") || base.contains(".tests.") || base.starts_with("test_") || base.ends_with("_test.py") || base.ends_with("_test.go") || base.ends_with("_test.rs") {
         return true
     }
     let parts = split_path_parts(rel)
@@ -1330,6 +1340,14 @@ fn g_emit_result(o: Options, m: OutputMeta, rows: Vec<GrepRow>, counts: Vec<Grep
 }
 
 fn g_cmp_row_path(a: GrepRow, b: GrepRow) -> Ordering {
+    let a_test = g_is_test_path(a.path)
+    let b_test = g_is_test_path(b.path)
+    if !a_test && b_test {
+        return .Less
+    }
+    if a_test && !b_test {
+        return .Greater
+    }
     let c = std.text.cmp(a.path, b.path)
     if c is .Equal {
         if a.line < b.line {
@@ -1555,7 +1573,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 let f = gc_node_file(g.clone(), n)
                 if f.worktree_id != wid { continue }
                 let abs = abs_join(root, f.rel_path)
-                let sp = spool_file(abs, 1048576)
+                let sp = spool_file_fast(abs, 1048576, o.metadata, false)
                 let lines = Vec.new<str>()
                 let meta_row: Option<FileMeta> = .None
                 if sp.ok && !sp.overflow {
@@ -1632,6 +1650,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         fail err_hint("INVALID_PATTERN", "Empty pattern rejected", "Pass a non-empty pattern or --allow-empty-pattern.")
     }
     let matcher = g_compile_matcher(pattern, o)?
+    let literal_cs = o.fixed && !o.ignore_case && !empty_pat && !(o.smart_case && !g_pattern_has_upper(pattern))
     // Compile path/exclude glob patterns.
     let include_pats = Vec.new<GlobPattern>()
     let exclude_pats = Vec.new<GlobPattern>()
@@ -1709,7 +1728,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             skip_add(mut counts, 6)
             continue
         }
-        let sp = spool_file(f.abs, 1048576)
+        let sp = spool_file_fast(f.abs, 1048576, o.metadata, false)
         if !sp.ok {
             if sp.permission_denied || sp.denied {
                 skip_add(mut counts, 7)
@@ -1733,15 +1752,29 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             skip_add(mut counts, 5)
             continue
         }
-        let lines = split_raw_lines(src.text)
-        // Content-based minified detection (avg line length > 110 chars).
-        if lines.len() > 0 {
-            let avg = scalar_count(src.text) / lines.len()
-            if avg > 110 && (lines.len() >= 2 || src.text.len() > 2048) {
+        // Content-based minified detection (avg line length > 110 chars) before splitting.
+        let nlines = line_count(src.text)
+        if nlines > 0 {
+            let avg = scalar_count(src.text) / nlines
+            if avg > 110 && (nlines >= 2 || src.text.len() > 2048) {
                 skip_add(mut counts, 4)
                 continue
             }
         }
+        // Whole-file prefilter: skip splitting and per-line regex work when nothing can match.
+        if !empty_pat {
+            let file_hit = if literal_cs {
+                src.text.contains(pattern)
+            } else if o.fixed || g_regex_prefilter_safe(pattern) {
+                regex.is_match(matcher, src.text)
+            } else {
+                true
+            }
+            if !file_hit {
+                continue
+            }
+        }
+        let lines = split_raw_lines(src.text)
         let meta_tpl: Option<FileMeta> = if o.metadata {
             .Some(g_meta_for(f.rel, sp.clone(), src, f.sensitive))
         } else {
@@ -1769,10 +1802,17 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     pidx = pidx + 1
                 }
             } else {
-                let spans = regex.find_all(matcher, line)
-                for si in 0..spans.len() {
-                    let spn = spans.get(si)
-                    offs.push(spn.lo)
+                let line_hit = if literal_cs {
+                    line.contains(pattern)
+                } else {
+                    regex.is_match(matcher, line)
+                }
+                if line_hit {
+                    let spans = regex.find_all(matcher, line)
+                    for si in 0..spans.len() {
+                        let spn = spans.get(si)
+                        offs.push(spn.lo)
+                    }
                 }
             }
             if offs.len() > 0 {
