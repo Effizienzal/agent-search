@@ -298,6 +298,36 @@ pub fn glob_tree_json(r: GlobTreeRow) -> str {
     out
 }
 
+/// Clamp a line to a scalar and UTF-8 byte cap unless raw output is requested.
+pub fn clamp_line_chars_bytes(line: str, max_scalars: u64, max_bytes: u64, raw: bool) -> (str, bool) {
+    let s = strip_cr(line)
+    if raw {
+        return (s, false)
+    }
+    let n = scalar_count(s)
+    if n <= max_scalars && s.len() <= max_bytes {
+        return (s, false)
+    }
+    if max_scalars == 0 || max_bytes < 3 {
+        return ("".clone(), true)
+    }
+    let limit_scalars = max_scalars
+    let limit_bytes = max_bytes - 3
+    let i: u64 = 0
+    let nc: u64 = 0
+    while i < s.len() && nc < limit_scalars {
+        let d = std.text.decode_char(s, i)
+        if i + d.len > limit_bytes {
+            break
+        }
+        i = i + d.len
+        nc = nc + 1
+    }
+    let out = s[0..i].clone()
+    out.push("…")
+    (out, true)
+}
+
 pub fn glob_tree_tsv(r: GlobTreeRow) -> str {
     let out = ctl_escape(r.path)
     out.push("\t${r.files}\t${r.bytes}\tfalse\t-\t-\t-\t-\t-\t-\t-\t-")

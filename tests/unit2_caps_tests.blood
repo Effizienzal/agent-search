@@ -1,0 +1,171 @@
+namespace agent_search
+
+fn caps_run_grep(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_grep(move o, root)?
+}
+
+fn caps_run_read(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_read(move o, root)?
+}
+
+fn caps_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn caps_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "caps defaults and flags" {
+    let o = parse_args(["grep", "needle"])?
+    finalize_options(mut o, false)?
+    if o.budget is .Some(b) { assert b == 1200 } else { assert false }
+    assert o.max_bytes == 16384
+    assert o.max_lines == 250
+    assert o.max_line_chars == 160
+    let g = parse_args(["glob", "*"])?
+    finalize_options(mut g, false)?
+    if g.budget is .Some(b) { assert b == 1200 } else { assert false }
+    let g0 = parse_args(["glob", "*", "--budget", "0"])?
+    finalize_options(mut g0, false)?
+    if g0.budget is .Some(b) { assert b == 0 } else { assert false }
+    let z = parse_args(["grep", "x", "--zoom", "L3", "--shape", "ast"])?
+    assert z.zoom == "L3"
+    assert z.shape == "ast"
+    let r = parse_args(["read", "a.txt"])?
+    finalize_options(mut r, false)?
+    assert r.max_bytes == 16384
+    assert r.max_lines == 250
+}
+
+test "caps zoom level selection and clamp" {
+    assert select_zoom_level(300, "auto") == "L0"
+    assert select_zoom_level(201, "auto") == "L0"
+    assert select_zoom_level(200, "auto") == "L1"
+    assert select_zoom_level(26, "auto") == "L1"
+    assert select_zoom_level(25, "auto") == "L2"
+    assert select_zoom_level(6, "auto") == "L2"
+    assert select_zoom_level(5, "auto") == "L2"
+    assert select_zoom_level(3, "L3") == "L3"
+
+    let long = ""
+    for _i in 0..400 {
+        long.push("a")
+    }
+    let c = clamp_line_chars_bytes(long, 160, 320, false)
+    assert c.1
+    assert scalar_count(c.0) <= 161
+    assert c.0.len() <= 320
+    assert c.0.ends_with("…")
+    let multi = ""
+    for _i in 0..200 {
+        multi.push("é")
+    }
+    let cm = clamp_line_chars_bytes(multi, 160, 320, false)
+    assert cm.1
+    assert scalar_count(cm.0) <= 160
+    assert cm.0.len() <= 320
+    let cr = clamp_line_chars_bytes(long, 160, 320, true)
+    assert !cr.1
+    assert cr.0.len() == 400
+}
+
+test "caps zoom rendering and auto demotion" {
+    let rows = Vec.new<GrepRow>()
+    let body = ""
+    for _i in 0..400 {
+        body.push("x")
+    }
+    for i in 0..30 {
+        let p = if i % 2 == 0 { "src/a.txt" } else { "src/b.txt" }
+        rows.push(GrepRow { path: p.clone(), line: i + 1, col: 1, text: .Some(body.clone()) })
+    }
+    let z = render_zoom_text(rows.clone(), 300, 0, "L2", false)
+    assert z.level == "L2"
+    assert z.files == 2
+    assert z.text.contains("# zoom=L2 hits=300 files=2")
+    assert z.text.contains("tr:true")
+    assert z.truncated
+    assert !z.text.contains(body)
+    let z0 = render_zoom_text(rows.clone(), 300, 0, "auto", false)
+    assert z0.level == "L0"
+    assert z0.text.contains("heatmap files=2 hits=300")
+    assert z0.text.contains("# zoom=L0")
+    let z1 = render_zoom_text(rows.clone(), 30, 0, "auto", false)
+    assert z1.level == "L1"
+    assert z1.text.contains("grouped files=2 hits=30")
+    assert z1.text.contains("anchor=1:1")
+    let zd = render_zoom_text(rows.clone(), 30, 100, "L2", false)
+    assert zd.level == "L1" || zd.level == "L0"
+    assert zd.text.contains("# zoom=")
+    let zt = render_zoom_text(rows.clone(), 30, 10, "L2", false)
+    assert zt.level == "L0"
+    assert zt.truncated
+    assert zt.text.contains("tr:true")
+}
+
+test "caps grep noisy fixture exact hits clamps and escape hatches" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let long = "needle "
+        for _i in 0..400 {
+            long.push("z")
+        }
+        let text = ""
+        for _i in 0..300 {
+            text.push(long.clone())
+            text.push("\n")
+        }
+        std.sys.Fs.write("/repo/src/noisy.txt", std.bytes.of_str(text))?
+        let big = ""
+        let bline = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        for i in 0..300 {
+            big.push("${i} ")
+            big.push(bline.clone())
+            big.push("\n")
+        }
+        std.sys.Fs.write("/repo/big.txt", std.bytes.of_str(big))?
+        caps_clear()
+
+        let rc = caps_run_grep(["grep", "needle", "--root", "/repo", "--format", "text", "--zoom", "L2", "--budget", "0"], "/repo")?
+        assert rc == 0
+        let out = caps_out()?
+        assert out.contains("# zoom=L2 hits=300 files=1 tokens=")
+        assert out.contains("tr:true")
+        assert !out.contains(long)
+        assert out.contains("…")
+        caps_clear()
+
+        let rc2 = caps_run_grep(["grep", "needle", "--root", "/repo", "--format", "text", "--snippet", "--shape", "none", "--budget", "0"], "/repo")?
+        assert rc2 == 0
+        let out2 = caps_out()?
+        assert !out2.contains("# zoom=")
+        assert out2.contains("#done c:true t:300")
+        assert out2.contains("…")
+        assert !out2.contains(long)
+        caps_clear()
+
+        let rc3 = caps_run_grep(["grep", "needle", "--root", "/repo", "--format", "text", "--snippet", "--raw", "--budget", "0"], "/repo")?
+        assert rc3 == 0
+        let out3 = caps_out()?
+        assert !out3.contains("# zoom=")
+        assert out3.contains(long)
+        assert !out3.contains("…")
+        caps_clear()
+
+        let rc4 = caps_run_grep(["grep", "needle", "--root", "/repo", "--format", "text", "--snippet"], "/repo")?
+        assert rc4 == 0
+        let out4 = caps_out()?
+        assert out4.contains("# zoom=L0 hits=300")
+        assert out4.contains("tr:true")
+        caps_clear()
+
+    }
+}

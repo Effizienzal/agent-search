@@ -913,15 +913,8 @@ fn g_scope_for_line(lines: Vec<str>, line_no: u64) -> Option<str> {
     .Some("${si + 1}-${end_i + 1}")
 }
 
-fn g_clamp_line(line: str, max_len: u64) -> (str, bool) {
-    let s = strip_cr(line)
-    let n = scalar_count(s)
-    if n <= max_len {
-        return (s, false)
-    }
-    let out = take_scalars(s, max_len)
-    out.push("…")
-    (out, true)
+fn g_clamp_line(line: str, o: Options) -> (str, bool) {
+    clamp_line_chars_bytes(line, o.max_line_len, 320, o.raw)
 }
 
 fn g_decode_utf16_g(raw: [u8], big: bool) -> str {
@@ -1383,22 +1376,38 @@ fn g_emit_result(o: Options, m: OutputMeta, rows: Vec<GrepRow>, counts: Vec<Grep
         err.push("\n")
         g_write_stderr(err)?
     } else {
-        let out = ""
+        let normal = ""
         for i in 0..rows.len() {
-            out.push(g_render_row(rows[i].clone(), o))
+            normal.push(g_render_row(rows[i].clone(), o))
         }
         for i in 0..counts.len() {
-            out.push(g_render_count_row(counts[i].clone(), o))
+            normal.push(g_render_count_row(counts[i].clone(), o))
         }
-        out.push(footer_text(m, o.render))
-        out.push("\n")
+        normal.push(footer_text(m, o.render))
+        normal.push("\n")
         if !o.no_hints && !o.quiet {
             if hint_for(m) is .Some(hs) {
-                out.push(hs)
-                out.push("\n")
+                normal.push(hs)
+                normal.push("\n")
             }
         }
-        g_write_stdout(out)?
+        let total_hits: u64 = if m.total is .Some(t) { t } else { rows.len() }
+        let budget_val: u64 = o.budget ?? 0
+        let exceeds = budget_val > 0 && (normal.len() + 3) / 4 > budget_val
+        let zoom_req = if !o.zoom.is_empty() {
+            o.zoom.clone()
+        } else if o.shape == "ast" {
+            "L3".clone()
+        } else {
+            "auto".clone()
+        }
+        let use_zoom = !o.counts && o.shape != "none" && !o.raw && (total_hits > 25 || !o.zoom.is_empty() || o.shape == "ast" || exceeds)
+        if use_zoom {
+            let zr = render_zoom_text(rows, total_hits, budget_val, zoom_req, o.raw)
+            g_write_stdout(zr.text)?
+        } else {
+            g_write_stdout(normal)?
+        }
     }
 }
 
@@ -1455,7 +1464,7 @@ fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kin
         let any_trunc = false
         let i = start
         while i <= end && i < lines.len() {
-            let cl = g_clamp_line(lines[i], o.max_line_len)
+            let cl = g_clamp_line(lines[i], o)
             let s = cl.0
             if cl.1 {
                 any_trunc = true
@@ -1504,7 +1513,7 @@ fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kin
             let any_trunc = false
             let k = unit_start - 1
             while k < unit_end && k < lines.len() {
-                let cl = g_clamp_line(lines[k], o.max_line_len)
+                let cl = g_clamp_line(lines[k], o)
                 if cl.1 {
                     any_trunc = true
                 }
@@ -1529,7 +1538,7 @@ fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kin
                 warnings.push("control_chars".clone())
             }
         } else {
-            let cl = g_clamp_line(lines[li], o.max_line_len)
+            let cl = g_clamp_line(lines[li], o)
             let one = Vec.new<str>()
             one.push(cl.0.clone())
             row.text = .Some(cl.0.clone())
@@ -1557,6 +1566,14 @@ fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kin
         row.reason = .None
         row.truncated = false
         row.payload_kind = "none".clone()
+        if (o.format ?? "") == "text" && o.shape != "none" {
+            let cl = g_clamp_line(lines[li], o)
+            row.text = .Some(cl.0.clone())
+            if cl.1 {
+                row.truncated = true
+                warnings.push("cap_reached:max_line_len".clone())
+            }
+        }
         if has_control(rel) || (li < lines.len() && has_control_content(strip_cr(lines[li]))) {
             warnings.push("control_chars".clone())
         }

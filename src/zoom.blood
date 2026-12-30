@@ -1,0 +1,255 @@
+namespace agent_search
+
+pub struct ZoomOutput {
+    pub text: str = ""
+    pub level: str = "L2"
+    pub shown: u64 = 0
+    pub total_hits: u64 = 0
+    pub files: u64 = 0
+    pub tokens: u64 = 0
+    pub budget: u64 = 0
+    pub truncated: bool = false
+}
+
+pub fn select_zoom_level(hit_count: u64, requested: str) -> str {
+    if requested == "L0" || requested == "L1" || requested == "L2" || requested == "L3" {
+        return requested.clone()
+    }
+    if hit_count > 200 {
+        return "L0".clone()
+    }
+    if hit_count >= 26 {
+        return "L1".clone()
+    }
+    "L2".clone()
+}
+
+fn zoom_file_index(files: Vec<str>, p: str) -> u64 {
+    for i in 0..files.len() {
+        if files[i] == p {
+            return i
+        }
+    }
+    files.len()
+}
+
+fn zoom_count_files(rows: Vec<GrepRow>) -> u64 {
+    let files = Vec.new<str>()
+    for i in 0..rows.len() {
+        let p = rows[i].path
+        if zoom_file_index(files, p.clone()) == files.len() {
+            files.push(p.clone())
+        }
+    }
+    files.len()
+}
+
+fn zoom_l2_records(rows: Vec<GrepRow>, raw: bool) -> (Vec<str>, bool) {
+    let recs = Vec.new<str>()
+    let any = false
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let raw_text = if r.text is .Some(t) { t.clone() } else { "".clone() }
+        let cl = clamp_line_chars_bytes(raw_text, 160, 320, raw)
+        let rec = "${r.path}:${r.line}: "
+        rec.push(cl.0)
+        recs.push(rec)
+        if cl.1 || r.truncated {
+            any = true
+        }
+    }
+    (recs, any)
+}
+
+fn zoom_l3_records(rows: Vec<GrepRow>, raw: bool) -> (Vec<str>, bool) {
+    let recs = Vec.new<str>()
+    let any = false
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if r.render_lines.len() > 0 {
+            for j in 0..r.render_lines.len() {
+                let cl = clamp_line_chars_bytes(r.render_lines[j], 160, 320, raw)
+                let rec = "${r.path}:${r.render_start + j}: "
+                rec.push(cl.0)
+                recs.push(rec)
+                if cl.1 {
+                    any = true
+                }
+            }
+        } else {
+            let raw_text = if r.text is .Some(t) { t.clone() } else { "".clone() }
+            let cl = clamp_line_chars_bytes(raw_text, 160, 320, raw)
+            let rec = "${r.path}:${r.line}: "
+            rec.push(cl.0)
+            recs.push(rec)
+            if cl.1 {
+                any = true
+            }
+        }
+        if r.truncated {
+            any = true
+        }
+    }
+    (recs, any)
+}
+
+fn zoom_l1_records(rows: Vec<GrepRow>, total_hits: u64) -> (Vec<str>, bool) {
+    let files = Vec.new<str>()
+    let counts = Vec.new<u64>()
+    let anchors = Vec.new<str>()
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let idx = zoom_file_index(files, r.path.clone())
+        if idx == files.len() {
+            files.push(r.path.clone())
+            counts.push(1)
+            anchors.push("${r.line}:${r.col}".clone())
+        } else {
+            counts[idx] = counts[idx] + 1
+        }
+    }
+    let recs = Vec.new<str>()
+    recs.push("grouped files=${files.len()} hits=${total_hits}")
+    for i in 0..files.len() {
+        recs.push("file ${files[i]} hits=${counts[i]} anchor=${anchors[i]}")
+    }
+    (recs, total_hits > rows.len())
+}
+
+fn zoom_l0_records(rows: Vec<GrepRow>, total_hits: u64) -> (Vec<str>, bool) {
+    let files = Vec.new<str>()
+    let fcounts = Vec.new<u64>()
+    let dirs = Vec.new<str>()
+    let dcounts = Vec.new<u64>()
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let idx = zoom_file_index(files, r.path.clone())
+        if idx == files.len() {
+            files.push(r.path.clone())
+            fcounts.push(1)
+        } else {
+            fcounts[idx] = fcounts[idx] + 1
+        }
+        let d = dirname(r.path)
+        let di = zoom_file_index(dirs, d.clone())
+        if di == dirs.len() {
+            dirs.push(d.clone())
+            dcounts.push(1)
+        } else {
+            dcounts[di] = dcounts[di] + 1
+        }
+    }
+    let recs = Vec.new<str>()
+    recs.push("heatmap files=${files.len()} hits=${total_hits}")
+    for i in 0..dirs.len() {
+        recs.push("dir ${dirs[i]}/ hits=${dcounts[i]}")
+    }
+    for i in 0..files.len() {
+        recs.push("file ${files[i]} hits=${fcounts[i]}")
+    }
+    (recs, total_hits > rows.len())
+}
+
+fn zoom_build_records(level: str, rows: Vec<GrepRow>, total_hits: u64, raw: bool) -> (Vec<str>, bool) {
+    if level == "L0" {
+        return zoom_l0_records(rows, total_hits)
+    }
+    if level == "L1" {
+        return zoom_l1_records(rows, total_hits)
+    }
+    if level == "L3" {
+        return zoom_l3_records(rows, raw)
+    }
+    zoom_l2_records(rows, raw)
+}
+
+fn zoom_footer(level: str, total_hits: u64, files: u64, tokens: u64, budget: u64, tr: bool, rows: Vec<GrepRow>) -> str {
+    let scope = ".".clone()
+    if rows.len() > 0 {
+        let d = dirname(rows[0].path)
+        if !d.is_empty() && d != "." {
+            scope = d.clone()
+        }
+    }
+    let next = if level == "L0" { "L1".clone() } else if level == "L1" { "L2".clone() } else { "L3".clone() }
+    "# zoom=${level} hits=${total_hits} files=${files} tokens=${tokens}/${budget} tr:${json_bool(tr)} next: --scope ${scope}/ | --zoom ${next}"
+}
+
+fn zoom_assemble(recs: Vec<str>, n: u64, level: str, total_hits: u64, files: u64, budget: u64, tr: bool, rows: Vec<GrepRow>) -> (str, u64) {
+    let body = ""
+    let body_bytes: u64 = 0
+    for i in 0..n {
+        if i > 0 {
+            body.push("\n")
+            body_bytes = body_bytes + 1
+        }
+        body.push(recs[i].clone())
+        body_bytes = body_bytes + recs[i].len()
+    }
+    let tokens: u64 = (body_bytes + 140 + 3) / 4
+    let out = body.clone()
+    if out.len() > 0 {
+        out.push("\n")
+    }
+    out.push(zoom_footer(level, total_hits, files, tokens, budget, tr, rows))
+    out.push("\n")
+    (out, tokens)
+}
+
+pub fn render_zoom_text(rows: Vec<GrepRow>, total_hits: u64, budget: u64, zoom_req: str, raw: bool) -> ZoomOutput {
+    let level = select_zoom_level(total_hits, zoom_req)
+    let files = zoom_count_files(rows.clone())
+    let mut_final = ZoomOutput {
+        level: level.clone(),
+        total_hits: total_hits,
+        files: files,
+        budget: budget,
+    }
+    let built = zoom_build_records(level.clone(), rows.clone(), total_hits, raw)
+    let recs = built.0
+    let base_tr = built.1
+    let running = true
+    while running {
+        let assembled = zoom_assemble(recs.clone(), recs.len(), level.clone(), total_hits, files, budget, base_tr, rows.clone())
+        if budget > 0 && assembled.1 > budget && level != "L0" {
+            if level == "L3" {
+                level = "L2".clone()
+            } else if level == "L2" {
+                level = "L1".clone()
+            } else if level == "L1" {
+                level = "L0".clone()
+            }
+            let nb = zoom_build_records(level.clone(), rows.clone(), total_hits, raw)
+            recs = nb.0
+            base_tr = base_tr || nb.1
+            continue
+        }
+        break
+    }
+    let final_b = zoom_build_records(level.clone(), rows.clone(), total_hits, raw)
+    let final_recs = final_b.0
+    let tr = base_tr || final_b.1
+    let n = final_recs.len()
+    let truncated = tr
+    let final_text = ""
+    let final_tokens: u64 = 0
+    let done = false
+    while !done {
+        let a = zoom_assemble(final_recs.clone(), n, level.clone(), total_hits, files, budget, truncated, rows.clone())
+        let over = budget > 0 && a.1 > budget
+        if over && n > 0 {
+            n = n - 1
+            truncated = true
+            continue
+        }
+        final_text = a.0
+        final_tokens = a.1
+        break
+    }
+    mut_final.text = final_text
+    mut_final.level = level
+    mut_final.shown = n
+    mut_final.tokens = final_tokens
+    mut_final.truncated = truncated
+    mut_final
+}

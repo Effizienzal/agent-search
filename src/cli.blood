@@ -92,15 +92,17 @@ pub struct Options {
     pub delta_from: Option<str> = .None
     pub force: bool = false
     pub max_file_bytes: u64 = 1048576
-    pub max_bytes: u64 = 131072
-    pub max_lines: u64 = 2000
-    pub max_line_chars: u64 = 2000
+    pub max_bytes: u64 = 16384
+    pub max_lines: u64 = 250
+    pub max_line_chars: u64 = 160
     pub max_total_bytes: u64 = 131072
     pub max_file_bytes_set: bool = false
     pub max_bytes_set: bool = false
     pub max_lines_set: bool = false
     pub max_line_chars_set: bool = false
     pub max_total_bytes_set: bool = false
+    pub zoom: str = ""
+    pub shape: str = "auto"
 
     // Find-specific options.
     pub find_name: Vec<str> = Vec.new<str>()
@@ -762,6 +764,20 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             o.around = .Some(parse_u64_arg(v, name)?)
         } else if name == "--complete-unit" {
             o.complete_unit = true
+        } else if name == "--zoom" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v != "auto" && v != "L0" && v != "L1" && v != "L2" && v != "L3" {
+                fail err_hint("INVALID_ARGS", "Invalid --zoom: $v", "use auto, L0, L1, L2, or L3")
+            }
+            o.zoom = v
+        } else if name == "--shape" {
+            let v = need_value(args, i, inline, name)?
+            consumed_next = inline is .None
+            if v != "auto" && v != "none" && v != "ast" {
+                fail err_hint("INVALID_ARGS", "Invalid --shape: $v", "use auto, none, or ast")
+            }
+            o.shape = v
         } else if name == "--raw" {
             o.raw = true
         } else if name == "--trace" {
@@ -980,7 +996,7 @@ pub fn validate_command(o: Options) -> () fails { Error } {
                 fail err_hint("INVALID_ARGS", "Invalid --sort for grep: $v", "use path or none")
             }
         }
-        if o.tree_summary || o.exhaustive || o.depth_set || o.around is .Some(_) || o.complete_unit || o.raw || o.stdin_mode || o.expect_hash is .Some(_) || o.delta_from is .Some(_) || o.force || o.max_file_bytes_set || o.max_bytes_set || o.max_lines_set || o.max_line_chars_set || o.max_total_bytes_set {
+        if o.tree_summary || o.exhaustive || o.depth_set || o.around is .Some(_) || o.complete_unit || o.stdin_mode || o.expect_hash is .Some(_) || o.delta_from is .Some(_) || o.force || o.max_file_bytes_set || o.max_bytes_set || o.max_lines_set || o.max_line_chars_set || o.max_total_bytes_set {
             fail err_hint("INVALID_ARGS", "Flag does not apply to grep", "remove the glob/read-specific flag")
         }
         if o.patterns.len() > 64 {
@@ -1132,7 +1148,7 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
             o.sort = .Some("path".clone())
         }
         if o.budget is .None {
-            o.budget = .Some(0)
+            o.budget = .Some(if fmt == "jsonl" { 0 } else { 1200 })
         }
     } else if o.command == "grep" {
         if o.limit is .None {
@@ -1142,7 +1158,7 @@ pub fn finalize_options(mut o: Options, is_tty: bool) fails { Error } {
             o.sort = .Some("path".clone())
         }
         if o.budget is .None {
-            o.budget = .Some(0)
+            o.budget = .Some(if fmt == "jsonl" { 0 } else { 1200 })
         }
     } else if o.command == "read" {
         if o.budget is .None {
