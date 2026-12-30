@@ -26,6 +26,8 @@ irm https://raw.githubusercontent.com/Effizienzal/agent-search/main/install.ps1 
 
 Ensure `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\Programs\agent-search\bin` (Windows) is on your `PATH`. Intel macOS is cross-compile only in Blood `0.0.25`, and Windows arm64 is not published yet.
 
+Harness setup and `[optional]` `ags mcp` details: [docs/harnesses.md](docs/harnesses.md).
+
 ## Quick start
 
 ```sh

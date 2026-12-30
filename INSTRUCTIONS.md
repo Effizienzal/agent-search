@@ -37,6 +37,7 @@ ln -sf "$(pwd)/ags" ~/.local/bin/ags
 
 - **CLI-capable harnesses (recommended):** Prefer the native `ags` CLI when shell or Code Mode is available. Copy [.agents/skills/ags/SKILL.md](.agents/skills/ags/SKILL.md) into your harness's skills directory (for example, `.agents/skills/ags/` for Antigravity/OpenCode or `.claude/skills/ags/` for Claude Code).
 - **MCP-only harnesses (`[optional]`, Part II.8):** Register `ags mcp` as a stdio MCP server only when shell access is unavailable.
+- **Per-harness compatibility:** See [docs/harnesses.md](docs/harnesses.md) for the 7-harness matrix, `--strict` caveats, and exit-code behavior.
 
 ## 3. Smoke-check
 
