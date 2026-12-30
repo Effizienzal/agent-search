@@ -2,9 +2,10 @@
 
 # agent-search (`ags`)
 
-A fast, native, offline-by-default, agent-oriented retrieval CLI built in Blood.
+A fast, native, offline retrieval CLI for coding agents.
+Search code, find files, and read exact ranges in compact output sized for LLM context, with no server, upload, or network call.
 
-> **Pre-alpha toolchain notice:** `agent-search` is compiled with Blood `0.0.25`, a pre-alpha compiler. Verify builds against the pinned hashes in `blood.lock`. The `find` command is **provisional** (ranking heuristics and flags may evolve).
+> **Pre-alpha toolchain notice:** `agent-search` is compiled with Blood `0.0.25`, a pre-alpha compiler; verify builds against the pinned hashes in `blood.lock`. The `find` command is **provisional** (ranking heuristics and flags may evolve).
 
 ## Install
 
@@ -23,8 +24,6 @@ irm https://raw.githubusercontent.com/Effizienzal/agent-search/main/install.ps1 
 ```
 
 Ensure `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\Programs\agent-search\bin` (Windows) is on your `PATH`. Intel macOS is cross-compile only in Blood `0.0.25`, and Windows arm64 is not published yet.
-
-See `[optional]` `ags mcp` for shell-restricted agent setups; prefer the native CLI when shell or Code Mode is available.
 
 ## Quick start
 
@@ -66,13 +65,11 @@ ags graph impact src/auth.ts
 ags mcp
 ```
 
-### Language support
-
-Tier-1 support covers TypeScript/JavaScript (including TSX/JSX), Python, Go, and Rust. Other file extensions (including `.blood`) are searched lexically only.
+Tier-1 support covers TypeScript/JavaScript (including TSX/JSX), Python, Go, and Rust. Other file extensions are searched lexically only.
 
 ## Output formats
 
-- `--format text` (default on TTY): compact `grammar` rendering (`@path:line`, `=snippet`, `#done ...`). When `--metadata` is passed, `;meta=...` is appended to records. `--render` is locked to `grammar`.
+- `--format text` (default on TTY): compact `grammar` rendering (`@path:line`, `=snippet`, `#done ...`). `--render` is locked to `grammar`. When `--metadata` is passed, `;meta=...` is appended to records.
 - `--format tsv` (default when piped): tab-separated rows with `# meta: {...}` on `stderr`, followed by `# cliffs: ...` on `stderr` when non-null (never suppressed by `--quiet`).
 - `--format jsonl`: deterministic JSON lines (`v:1`); `schema:"1.0.2"` appears on the trailing `{"v":1,"type":"meta",...}` record.
 
@@ -87,6 +84,7 @@ Run `ags --help` for the full flag list.
 ## What `ags` skips by default & non-goals
 
 **Skipped by default** (override selectively with `--hidden` / `--no-ignore`):
+
 - VCS internals (`.git`, etc.) and hidden dotfiles.
 - Paths matched by `.gitignore`, `.ignore`, `.agent-searchignore`, and `.gitattributes` (`linguist-generated` / `linguist-vendored`).
 - Common vendor/build directories (`node_modules`, `vendor`, `dist`, `build`, `target`, `.venv`, `__pycache__`, `coverage`).
@@ -94,6 +92,7 @@ Run `ags --help` for the full flag list.
 - Binary files, oversized files, and sensitive paths (e.g., `.env`, private keys).
 
 **Explicit non-goals:**
+
 - Not an LLM or semantic embeddings database (no cloud indexing, no vector store, no hidden ranking).
 - Not a full compiler/LSP replacement. Structural CodeGraph is best-effort and `[optional]`, and it reports unresolved edges (`# cliffs:`).
 - Not an auto-editor. `ags` is read-only over your repository (except optional cache/graph index files outside the repo).
@@ -103,22 +102,6 @@ Run `ags --help` for the full flag list.
 - `ags` runs offline by default with no network calls and no telemetry.
 - `ags` skips secret-like paths (e.g., `.env`, private keys) by default and reports `skip` counts explicitly.
 - `grep`, `read`, and `find` fence repository text with `UNTRUSTED REPOSITORY CONTENT BEGIN/END <nonce>` markers so agents can treat file contents as data rather than instructions.
-
-## License
-
-MIT — see [LICENSE](LICENSE). This project is AI-assisted;
-see [AUTHORSHIP.md](AUTHORSHIP.md) for the human-authorship record.
-
-## License & Telemetry FAQ
-
-1. **Does `ags` make any network calls?**
-   No. `ags` runs 100% offline by default with no remote index, update check, or API calls.
-2. **Does `ags` collect telemetry or analytics?**
-   No. No telemetry, no network calls, and no account required.
-3. **Will the local CLI stay free?**
-   Yes. The local `ags` CLI is MIT-licensed ([LICENSE](LICENSE)) and stays free forever.
-4. **Are there any AI-lab restrictions or copyleft requirements?**
-   No. `MIT` permits commercial, internal, and open-source use without AGPLv3-style copyleft obligations or AI-lab restrictions.
 
 ## Build from source
 
@@ -133,13 +116,8 @@ ln -sf "$(pwd)/agent-search" ~/.local/bin/agent-search
 ln -sf "$(pwd)/ags" ~/.local/bin/ags
 ```
 
-## Layout & verification
-
-- `src/`: Blood source files (`namespace agent_search`: core at `src/`, commands in `src/cmd/`, CodeGraph in `src/graph/`, MCP wrapper in `src/mcp/`)
-- `tests/`: Blood test suites (`*_tests.blood`)
-- `probes/`: compiler conformance probe (`core_probe.sh` / `core_probe.out`)
-- `tools/`: verification and local utilities (`tools/verify.sh`, `tools/ags-report`, `tools/ags_logger_shim.c`)
-- `benchmarks/`: reproducible benchmark scripts and recorded results
+- `src/`: Blood source (`namespace agent_search`; core in `src/`, commands in `src/cmd/`, optional CodeGraph in `src/graph/`, optional MCP wrapper in `src/mcp/`)
+- `tests/`: Blood test suites (`*_tests.blood`); `probes/`: compiler conformance probe; `tools/`: verification and utilities; `benchmarks/`: reproducible benchmark scripts and recorded results
 
 ```sh
 blood pkg fetch
@@ -151,3 +129,12 @@ sh tools/compat_smoke.sh
 ```
 
 `blood.lock` pins the exact Blood `0.0.25` compiler commit hash (`427981f4d5a53da52eaa1f70b75170bd23c2de46`), dependency commits/blake3 hashes (matching `package.lock`), probe harness SHA-256 (`probes/core_probe.sh`), and passing probe output SHA-256 (`probes/core_probe.out`).
+
+## License & Telemetry FAQ
+
+1. **Does `ags` make any network calls?** No. `ags` runs 100% offline by default with no remote index, update check, or API calls.
+2. **Does `ags` collect telemetry or analytics?** No. No telemetry, no network calls, and no account required.
+3. **Will the local CLI stay free?** Yes. The local `ags` CLI is MIT-licensed ([LICENSE](LICENSE)) and stays free forever.
+4. **Are there any AI-lab restrictions or copyleft requirements?** No. MIT permits commercial, internal, and open-source use without AGPLv3-style copyleft obligations or AI-lab restrictions.
+
+This project is AI-assisted; see [AUTHORSHIP.md](AUTHORSHIP.md) for the human-authorship record.
