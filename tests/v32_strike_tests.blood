@@ -1,0 +1,178 @@
+namespace agent_search
+
+test "v32 rg shim compact output on small clean lookup without auto l3" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let code = "export function computeWidget(x: number): number {\n"
+        for i in 0..20 {
+            if i == 5 {
+                code.push("  const first = needleSym(x);\n")
+            } else if i == 12 {
+                code.push("  const second = needleSym(x + 1);\n")
+            } else {
+                code.push("  const step${i} = x + ${i};\n")
+            }
+        }
+        code.push("  return first + second;\n}\n")
+        std.sys.Fs.write("/repo/src/widget.ts", std.bytes.of_str(code))?
+
+        // With AGS_RG_SHIM=1: compact path:line: text, no Auto-L3 function dump.
+        std.sys.Env.Test.set("AGS_AGENT_CALL", "1")
+        std.sys.Env.Test.set("AGS_RG_SHIM", "1")
+        v3_clear()
+        let rc_shim = v3_run_grep(["grep", "needleSym", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_shim == 0
+        let out_shim = v3_out()?
+        assert !out_shim.contains("# zoom=L3")
+        assert !out_shim.contains("export function computeWidget")
+        assert !out_shim.contains("<<<untrusted")
+        assert !out_shim.contains("UNTRUSTED REPOSITORY CONTENT")
+        assert out_shim.contains("src/widget.ts:7:   const first = needleSym(x);")
+        assert out_shim.contains("src/widget.ts:14:   const second = needleSym(x + 1);")
+        assert out_shim.contains("#done c:true t:2 tr:false s:2 sk:none")
+
+        // With AGS_RG_SHIM unset: Auto-L3 remains active.
+        std.sys.Env.Test.set("AGS_RG_SHIM", "0")
+        v3_clear()
+        let rc_std = v3_run_grep(["grep", "needleSym", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_std == 0
+        let out_std = v3_out()?
+        assert out_std.contains("# zoom=L3")
+        assert out_std.contains("export function computeWidget")
+        assert out_std.contains(">>> 7:")
+        v3_clear()
+    }
+}
+
+test "v32 rg shim keeps zoom L1 clustering on high match count" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = ""
+        for i in 0..30 {
+            body.push("import item${i} from \"pkg/noisyNeedle_${i}\";\n")
+        }
+        std.sys.Fs.write("/repo/src/noisy.ts", std.bytes.of_str(body))?
+
+        std.sys.Env.Test.set("AGS_AGENT_CALL", "1")
+        std.sys.Env.Test.set("AGS_RG_SHIM", "1")
+        v3_clear()
+        let rc = v3_run_grep(["grep", "noisyNeedle", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc == 0
+        let out = v3_out()?
+        assert out.contains("# zoom=L1 hits=30")
+        assert out.contains("grouped files=1 hits=30")
+        v3_clear()
+    }
+}
+
+test "v32 agent zero hit auto fallback generated and large skips minified and sensitive" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/gen")?
+        std.sys.Fs.make_dir_all("/repo/big")?
+        std.sys.Fs.write("/repo/.gitattributes", std.bytes.of_str("gen/** linguist-generated\n"))?
+        std.sys.Fs.write("/repo/src/app.ts", std.bytes.of_str("export function main() { return 1; }\n"))?
+        std.sys.Fs.write("/repo/gen/generated_tables.ts", std.bytes.of_str("export function generatedLookupToken(): number { return 42; }\n"))?
+
+        // > 1 MiB (<= 5 MiB) plain text table file.
+        let big = ""
+        let chunk = "  row_000000: 1234567890,\n"
+        for _i in 0..42000 {
+            big.push(chunk.clone())
+        }
+        big.push("export function hugeFileMarker(): number { return 7; }\n")
+        assert big.len() > 1048576
+        assert big.len() <= 5242880
+        std.sys.Fs.write("/repo/big/table.ts", std.bytes.of_str(big))?
+
+        // Minified 1-line blob (> 4096 bytes single line) marked generated.
+        let min_blob = ""
+        for _i in 0..600 {
+            min_blob.push("function m(){return 0;}")
+        }
+        min_blob.push("function minifiedSecretDecoy(){return -1;}")
+        assert min_blob.len() > 8192
+        std.sys.Fs.write("/repo/gen/bundle.min.js", std.bytes.of_str(min_blob))?
+
+        // Sensitive .env file that must never be leaked.
+        std.sys.Fs.write("/repo/.env", std.bytes.of_str("ENV_SECRET_TOKEN=supersecret\n"))?
+        std.sys.Fs.write("/repo/gen/.env", std.bytes.of_str("GEN_ENV_SECRET_TOKEN=supersecret2\n"))?
+
+        // 1) With AGS_AGENT_CALL=1: finds symbol inside generated file in same call.
+        std.sys.Env.Test.set("AGS_AGENT_CALL", "1")
+        std.sys.Env.Test.set("AGS_RG_SHIM", "0")
+        v3_clear()
+        let rc_gen = v3_run_grep(["grep", "generatedLookupToken", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_gen == 0
+        let out_gen = v3_out()?
+        assert out_gen.contains("gen/generated_tables.ts")
+        assert out_gen.contains("# fallback: included generated/large")
+        assert out_gen.contains("fallback:generated_or_large")
+        assert out_gen.contains("#done c:true")
+
+        // 2) With AGS_AGENT_CALL=1: finds symbol inside > 1 MiB text file in same call.
+        v3_clear()
+        let rc_big = v3_run_grep(["grep", "hugeFileMarker", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_big == 0
+        let out_big = v3_out()?
+        assert out_big.contains("big/table.ts")
+        assert out_big.contains("# fallback: included generated/large")
+        assert out_big.contains("fallback:generated_or_large")
+        assert out_big.contains("#done c:true")
+
+        // 3) Still skips minified single-line blob (> 4096 B line).
+        v3_clear()
+        let rc_min = v3_run_grep(["grep", "minifiedSecretDecoy", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_min == 1
+        let out_min = v3_out()?
+        assert !out_min.contains("minifiedSecretDecoy")
+
+        // 4) Never scans or leaks sensitive .env files (root or inside generated dir).
+        v3_clear()
+        let rc_env1 = v3_run_grep(["grep", "ENV_SECRET_TOKEN", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_env1 == 1
+        assert !(v3_out()?).contains("supersecret")
+
+        v3_clear()
+        let rc_env2 = v3_run_grep(["grep", "GEN_ENV_SECRET_TOKEN", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_env2 == 1
+        assert !(v3_out()?).contains("supersecret2")
+        v3_clear()
+    }
+}
+
+test "v32 non agent preserves skip on generated and too large" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/gen")?
+        std.sys.Fs.write("/repo/.gitattributes", std.bytes.of_str("gen/** linguist-generated\n"))?
+        std.sys.Fs.write("/repo/src/app.ts", std.bytes.of_str("export const ok = 1;\n"))?
+        std.sys.Fs.write("/repo/gen/generated_tables.ts", std.bytes.of_str("export const legacyGenSym = 2;\n"))?
+
+        let big = ""
+        let chunk = "  row_000000: 1234567890,\n"
+        for _i in 0..42000 {
+            big.push(chunk.clone())
+        }
+        big.push("export const legacyBigSym = 3;\n")
+        std.sys.Fs.write("/repo/src/huge.ts", std.bytes.of_str(big))?
+
+        std.sys.Env.Test.set("AGS_AGENT_CALL", "0")
+        std.sys.Env.Test.set("AGS_RG_SHIM", "0")
+
+        v3_clear()
+        let rc_gen = v3_run_grep(["grep", "legacyGenSym", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_gen == 1
+        let out_gen = v3_out()?
+        assert !out_gen.contains("legacyGenSym")
+        assert !out_gen.contains("# fallback:")
+
+        v3_clear()
+        let rc_big = v3_run_grep(["grep", "legacyBigSym", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_big == 1
+        let out_big = v3_out()?
+        assert !out_big.contains("legacyBigSym")
+        assert !out_big.contains("# fallback:")
+        v3_clear()
+    }
+}

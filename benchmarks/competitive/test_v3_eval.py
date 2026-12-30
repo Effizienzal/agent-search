@@ -298,6 +298,34 @@ class TestDropinShims(unittest.TestCase):
         env.update(extra)
         return env
 
+    def test_rg_shim_compact_output_without_auto_l3(self):
+        ags_bin = os.environ.get("AGS_BIN")
+        if not ags_bin or not Path(ags_bin).is_file():
+            self.skipTest("AGS_BIN not set")
+        ts_file = self.fix / "sample.ts"
+        ts_file.write_text(
+            "export function alpha() {\n"
+            "  const first = needle;\n"
+            "  const second = needle;\n"
+            "  return first + second;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r = subprocess.run(
+            [str(self.shims_dir / "rg"), "needle", "sample.ts"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self._shim_env(AGS_AGENT_CALL="1", AGS_BIN=ags_bin),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("# zoom=L3", r.stdout)
+        self.assertNotIn("export function alpha()", r.stdout)
+        self.assertIn("sample.ts:2:   const first = needle;", r.stdout)
+        self.assertIn("sample.ts:3:   const second = needle;", r.stdout)
+        self.assertIn("#done c:true", r.stdout)
+
     def test_rg_agent_call_routes_non_tty_and_extra_args(self):
         r = subprocess.run(
             [str(self.shims_dir / "rg"), "needle", "a.txt"],

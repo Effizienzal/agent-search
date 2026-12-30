@@ -701,6 +701,19 @@ fn zoom_assemble(recs: Vec<str>, n: u64, level: str, total_hits: u64, files: u64
     (out, tokens)
 }
 
+pub fn render_rg_shim_compact(rows: Vec<GrepRow>, raw: bool) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let cl = clamp_line_chars_bytes(zoom_row_text(r.clone()), 160, 320, raw)
+        out.push(ctl_escape(r.path))
+        out.push(":${r.line}: ")
+        out.push(ctl_escape(cl.0))
+        out.push("\n")
+    }
+    out
+}
+
 pub fn render_zoom_text(rows: Vec<GrepRow>, total_hits: u64, budget: u64, zoom_req: str, raw: bool) -> ZoomOutput {
     let level = select_zoom_level(total_hits, zoom_req)
     let files = zoom_count_files(rows.clone())

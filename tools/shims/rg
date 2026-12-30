@@ -163,4 +163,4 @@ if [ -n "${AGS_SHIM_EXTRA_ARGS:-}" ]; then
 fi
 
 log_line ags "args=$*"
-eval "exec \"\$AGS\"$EXTRA_Q grep $MAPPED"
+eval "AGS_RG_SHIM=1 exec \"\$AGS\"$EXTRA_Q grep $MAPPED"

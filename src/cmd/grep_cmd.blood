@@ -40,6 +40,9 @@ pub struct GrepFile {
     pub sensitive: bool = false
 }
 
+const FALLBACK_MAX_BYTES: u64 = 5242880
+const FALLBACK_MAX_CANDS: u64 = 256
+
 pub struct GrepWalkState {
     pub files: Vec<GrepFile> = Vec.new<GrepFile>()
     pub seen: Vec<str> = Vec.new<str>()
@@ -50,6 +53,8 @@ pub struct GrepWalkState {
     pub timed: bool = false
     pub visited_dirs: Vec<str> = Vec.new<str>()
     pub skipped_paths: Vec<str> = Vec.new<str>()
+    pub fallback_cands: Vec<GrepFile> = Vec.new<GrepFile>()
+    pub fallback_seen: Vec<str> = Vec.new<str>()
 }
 
 pub struct GrepOperand {
@@ -138,6 +143,114 @@ fn g_note_skip_path(mut paths: Vec<str>, rel: str) {
     }
 }
 
+fn g_is_vendor_dir(name: str) -> bool {
+    name == "node_modules"
+        || name == "vendor"
+        || name == "dist"
+        || name == "build"
+        || name == "target"
+        || name == ".venv"
+        || name == "__pycache__"
+        || name == "coverage"
+}
+
+fn g_add_fallback_vec(mut cands: Vec<GrepFile>, mut seen: Vec<str>, rel: str, abs: str, size: u64, mtime_ns: i64) {
+    if cands.len() >= FALLBACK_MAX_CANDS {
+        return
+    }
+    if size > FALLBACK_MAX_BYTES {
+        return
+    }
+    if is_sensitive_path(rel) || is_sensitive_path(abs) {
+        return
+    }
+    if seen.contains(rel.clone()) {
+        return
+    }
+    seen.push(rel.clone())
+    cands.push(GrepFile {
+        rel: rel.clone(),
+        abs: abs.clone(),
+        size: size,
+        mtime_ns: mtime_ns,
+        sensitive: false,
+    })
+}
+
+fn g_has_long_line_head(text: str, head_bytes: u64, max_line_bytes: u64) -> bool {
+    let b: [u8] = text
+    let limit: u64 = if text.len() < head_bytes { text.len() } else { head_bytes }
+    let cur: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        if b[i] == 0x0a {
+            if cur > max_line_bytes {
+                return true
+            }
+            cur = 0
+        } else {
+            cur = cur + 1
+        }
+        i = i + 1
+    }
+    cur > max_line_bytes
+}
+
+fn g_collect_generated_dir(dir_rel: str, dir_abs: str, o: Options, mut st: GrepWalkState) needs { std.sys.Fs } {
+    if g_deadline_hit(st) {
+        st.timed_out = true
+        return
+    }
+    if st.fallback_cands.len() >= FALLBACK_MAX_CANDS {
+        return
+    }
+    let lo = g_list_safe(dir_abs)
+    if !lo.ok {
+        return
+    }
+    let es = lo.entries
+    for k in 0..es.len() {
+        if g_deadline_hit(st) {
+            st.timed_out = true
+            return
+        }
+        if st.fallback_cands.len() >= FALLBACK_MAX_CANDS {
+            return
+        }
+        let name = es[k].name
+        let entry_kind = es[k].kind
+        if !(entry_kind is .Dir) && !(entry_kind is .File) {
+            continue
+        }
+        let is_dir = entry_kind is .Dir
+        let rel = join_rel(dir_rel, name)
+        let abs = dir_abs.clone()
+        abs.push("/")
+        abs.push(name)
+        let code = classify_path(rel, is_dir, o, st.ignore, true)
+        if code == 1 || code == 2 || code == 3 {
+            continue
+        }
+        if is_sensitive_path(rel) {
+            continue
+        }
+        let so = g_stat_safe(abs)
+        if !so.ok {
+            continue
+        }
+        let sstat = so.stat
+        if is_dir {
+            if g_is_vendor_dir(name) || st.visited_dirs.contains(abs) {
+                continue
+            }
+            st.visited_dirs.push(abs.clone())
+            g_collect_generated_dir(rel, abs, o, mut st)
+        } else {
+            g_add_fallback_vec(mut st.fallback_cands, mut st.fallback_seen, rel, abs, sstat.len, sstat.modified.ns)
+        }
+    }
+}
+
 fn g_walk_dir(root: str, dir_rel: str, dir_abs: str, o: Options, walk_o: Options, mut st: GrepWalkState, explicit_dir: bool) needs { std.sys.Fs } {
     if g_deadline_hit(st) {
         st.timed_out = true
@@ -216,6 +329,9 @@ fn g_walk_dir(root: str, dir_rel: str, dir_abs: str, o: Options, walk_o: Options
                 if code == 4 || code == 6 {
                     g_note_walk_skip(mut st, rel.clone())
                 }
+                if code == 4 && o.agent_call && !o.no_ignore && !target_is_dir && !is_sensitive_path(rel) && !is_sensitive_path(target) {
+                    g_add_fallback_vec(mut st.fallback_cands, mut st.fallback_seen, rel, target, sstat.len, sstat.modified.ns)
+                }
                 continue
             }
             let sens = is_sensitive_path(rel) || is_sensitive_path(target)
@@ -251,6 +367,24 @@ fn g_walk_dir(root: str, dir_rel: str, dir_abs: str, o: Options, walk_o: Options
         }
         if code != 0 {
             skip_add(mut st.counts, code)
+            if code == 4 {
+                if !is_dir {
+                    g_note_walk_skip(mut st, rel.clone())
+                    if o.agent_call && !o.no_ignore && !is_sensitive_path(rel) {
+                        let so_fb = g_stat_safe(abs)
+                        if so_fb.ok && so_fb.stat.kind is .File {
+                            g_add_fallback_vec(mut st.fallback_cands, mut st.fallback_seen, rel, abs, so_fb.stat.len, so_fb.stat.modified.ns)
+                        }
+                    }
+                } else if o.agent_call && !o.no_ignore && !g_is_vendor_dir(name) {
+                    g_note_walk_skip(mut st, rel.clone())
+                    let so_fb = g_stat_safe(abs)
+                    if so_fb.ok && so_fb.stat.kind is .Dir && !st.visited_dirs.contains(abs) {
+                        st.visited_dirs.push(abs.clone())
+                        g_collect_generated_dir(rel, abs, o, mut st)
+                    }
+                }
+            }
             continue
         }
         let so = g_stat_safe(abs)
@@ -1407,6 +1541,7 @@ fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, count
         err.push("\n")
         g_write_stderr(err)?
     } else {
+        let fallback_used = m.warnings.contains("fallback:generated_or_large".clone())
         let normal = ""
         for i in 0..rows.len() {
             normal.push(g_render_row(rows[i].clone(), o))
@@ -1418,6 +1553,9 @@ fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, count
             let total_matched: u64 = if m.total is .Some(t) { t } else { 0 }
             normal.push("# counts total_matches=${total_matched} matched_files=${matched_files}\n")
         }
+        if fallback_used {
+            normal.push("# fallback: included generated/large\n")
+        }
         normal.push(footer_text(m, o.render))
         normal.push("\n")
         if !o.no_hints && !o.quiet {
@@ -1428,10 +1566,25 @@ fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, count
         }
         let total_hits: u64 = if m.total is .Some(t) { t } else { rows.len() }
         let budget_val: u64 = o.budget ?? 0
+        let rg_shim = std.sys.Env.var("AGS_RG_SHIM") == .Some("1")
+        let rg_shim_compact = rg_shim && !o.counts && !o.metadata && !o.raw && o.level_bits == 0 && o.zoom.is_empty() && o.shape != "ast" && o.shape != "none" && !o.complete_unit && rows.len() > 0 && total_hits <= 25
+        if rg_shim_compact {
+            let out = render_rg_shim_compact(rows, o.raw)
+            if fallback_used {
+                out.push("# fallback: included generated/large\n")
+            }
+            out.push(footer_text(m, o.render))
+            out.push("\n")
+            g_write_stdout(out)?
+            return
+        }
         let auto_l3 = m.completed && !o.metadata && !o.counts && !o.raw && o.level_bits == 0 && o.zoom.is_empty() && o.shape != "none" && !o.render_set && rows.len() > 0 && total_hits >= 1 && total_hits <= 5
         if auto_l3 {
             let al = render_auto_l3_text(root.clone(), rows.clone(), total_hits, budget_val)
             let full = al.text
+            if fallback_used {
+                full.push("# fallback: included generated/large\n")
+            }
             full.push(footer_text(m, o.render))
             full.push("\n")
             g_write_stdout(full)?
@@ -1448,7 +1601,11 @@ fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, count
         let use_zoom = !o.counts && o.shape != "none" && !o.raw && (total_hits > 25 || !o.zoom.is_empty() || o.shape == "ast" || exceeds)
         if use_zoom {
             let zr = render_zoom_text(rows, total_hits, budget_val, zoom_req, o.raw)
-            g_write_stdout(zr.text)?
+            let zout = zr.text
+            if fallback_used {
+                zout.push("# fallback: included generated/large\n")
+            }
+            g_write_stdout(zout)?
         } else {
             g_write_stdout(normal)?
         }
@@ -1652,6 +1809,9 @@ fn g_load_patterns_file(root: str, raw: str) -> str needs { std.sys.Fs, std.sys.
 pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
     if std.sys.Env.var("AGS_AGENT_CALL") == .Some("1") {
         o.agent_call = true
+    }
+    if std.sys.Env.var("AGS_RG_SHIM") == .Some("1") && (o.format ?? "") != "jsonl" {
+        o.format = .Some("text".clone())
     }
     let started = std.perf.now_ns()
     // Part II.6: Load graph index if any II.6 flag is active.
@@ -1891,6 +2051,8 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     let mut_st = g_collect_files(root, o, path_args)?
     let counts = mut_st.counts
     let skipped_paths = mut_st.skipped_paths.clone()
+    let fallback_cands = mut_st.fallback_cands
+    let fallback_seen = mut_st.fallback_seen
     let timed_out = mut_st.timed_out
     let files = mut_st.files
     let sort_mode = o.sort ?? "path"
@@ -1914,56 +2076,88 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     let files_scanned: u64 = 0
     let early_stop = false
 
-    for fi in 0..files.len() {
-        if timed_hit {
-            break
-        }
-        if o.timeout_ms > 0 && std.perf.now_ns() >= deadline {
-            timed_hit = true
-            break
-        }
-        let f = files[fi]
-        if !g_file_passes_filters(f.rel, o, include_pats, exclude_pats) {
-            continue
-        }
-        if f.size > o.max_file_bytes {
-            skip_add(mut counts, 6)
-            g_note_skip_path(mut skipped_paths, f.rel.clone())
-            continue
-        }
-        let sp = spool_file_fast(f.abs, o.max_file_bytes, o.metadata, false)
-        if !sp.ok {
-            if sp.permission_denied || sp.denied {
-                skip_add(mut counts, 7)
-            } else if sp.special {
-                skip_add(mut counts, 1)
-            } else {
-                skip_add(mut counts, 1)
+    for scan_pass in 0..2 {
+        let is_fb = scan_pass == 1
+        if is_fb {
+            if total_matches > 0 || timed_hit || early_stop || !o.agent_call || o.no_ignore || fallback_cands.len() == 0 {
+                break
             }
-            continue
+            fallback_cands.sort_by { (a, b) -> Ordering => g_cmp_file(a, b) }
         }
-        if sp.overflow {
-            skip_add(mut counts, 6)
-            g_note_skip_path(mut skipped_paths, f.rel.clone())
-            continue
-        }
-        files_scanned = files_scanned + 1
-        let src = g_decode_source(sp.data.view_of(), o.encoding)
-        if src.fallback {
-            warnings.push("fallback:encoding".clone())
-            if src.encoding == "fallback" {
-                skip_add(mut counts, 9)
+        let cur_len: u64 = if is_fb { fallback_cands.len() } else { files.len() }
+        let cap_bytes: u64 = if is_fb { FALLBACK_MAX_BYTES } else { o.max_file_bytes }
+
+        for fi in 0..cur_len {
+            if timed_hit {
+                break
             }
-        }
-        if src.binary {
-            skip_add(mut counts, 5)
-            continue
-        }
-        if !o.no_ignore && looks_minified(f.rel, src.text) {
-            skip_add(mut counts, 8)
-            g_note_skip_path(mut skipped_paths, f.rel.clone())
-            continue
-        }
+            if o.timeout_ms > 0 && std.perf.now_ns() >= deadline {
+                timed_hit = true
+                break
+            }
+            let f = if is_fb { fallback_cands[fi].clone() } else { files[fi].clone() }
+            if !g_file_passes_filters(f.rel, o, include_pats, exclude_pats) {
+                continue
+            }
+            if is_fb && (f.sensitive || is_sensitive_path(f.rel) || is_sensitive_path(f.abs)) {
+                continue
+            }
+            if f.size > cap_bytes {
+                if !is_fb {
+                    skip_add(mut counts, 6)
+                    g_note_skip_path(mut skipped_paths, f.rel.clone())
+                    if o.agent_call && !o.no_ignore && !f.sensitive && f.size <= FALLBACK_MAX_BYTES {
+                        g_add_fallback_vec(mut fallback_cands, mut fallback_seen, f.rel, f.abs, f.size, f.mtime_ns)
+                    }
+                }
+                continue
+            }
+            let sp = spool_file_fast(f.abs, cap_bytes, o.metadata, false)
+            if !sp.ok {
+                if !is_fb {
+                    if sp.permission_denied || sp.denied {
+                        skip_add(mut counts, 7)
+                    } else if sp.special {
+                        skip_add(mut counts, 1)
+                    } else {
+                        skip_add(mut counts, 1)
+                    }
+                }
+                continue
+            }
+            if sp.overflow {
+                if !is_fb {
+                    skip_add(mut counts, 6)
+                    g_note_skip_path(mut skipped_paths, f.rel.clone())
+                    if o.agent_call && !o.no_ignore && !f.sensitive && f.size <= FALLBACK_MAX_BYTES {
+                        g_add_fallback_vec(mut fallback_cands, mut fallback_seen, f.rel, f.abs, f.size, f.mtime_ns)
+                    }
+                }
+                continue
+            }
+            files_scanned = files_scanned + 1
+            let src = g_decode_source(sp.data.view_of(), o.encoding)
+            if src.fallback && !is_fb {
+                warnings.push("fallback:encoding".clone())
+                if src.encoding == "fallback" {
+                    skip_add(mut counts, 9)
+                }
+            }
+            if src.binary {
+                if !is_fb {
+                    skip_add(mut counts, 5)
+                }
+                continue
+            }
+            if is_fb {
+                if g_has_long_line_head(src.text, 8192, 4096) || looks_minified(f.rel, src.text) {
+                    continue
+                }
+            } else if !o.no_ignore && looks_minified(f.rel, src.text) {
+                skip_add(mut counts, 8)
+                g_note_skip_path(mut skipped_paths, f.rel.clone())
+                continue
+            }
         // Whole-file prefilter: skip splitting and per-line regex work when nothing can match.
         let file_hit = true
         if multi_mode {
@@ -2168,6 +2362,10 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         }
         if early_stop {
             break
+        }
+    }
+        if is_fb && total_matches > 0 {
+            warnings.push("fallback:generated_or_large".clone())
         }
     }
 
