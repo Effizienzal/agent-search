@@ -114,11 +114,11 @@ jobs:
           TAG="${GITHUB_REF_NAME:-dev}"
           mkdir -p dist
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            tar -czf "dist/agent-search-${TAG}-${{ matrix.target }}.tar.gz" agent-search LICENSE README.md
-            tar -czf "dist/agent-search-${{ matrix.target }}.tar.gz" agent-search LICENSE README.md
+            tar -czf "dist/agent-search-${TAG}-${{ matrix.target }}.tar.gz" agent-search LICENSE README.md skills/ags/SKILL.md
+            tar -czf "dist/agent-search-${{ matrix.target }}.tar.gz" agent-search LICENSE README.md skills/ags/SKILL.md
           else
-            7z a "dist/agent-search-${TAG}-${{ matrix.target }}.zip" agent-search.exe LICENSE README.md
-            7z a "dist/agent-search-${{ matrix.target }}.zip" agent-search.exe LICENSE README.md
+            7z a "dist/agent-search-${TAG}-${{ matrix.target }}.zip" agent-search.exe LICENSE README.md skills/ags/SKILL.md
+            7z a "dist/agent-search-${{ matrix.target }}.zip" agent-search.exe LICENSE README.md skills/ags/SKILL.md
           fi
 
       - uses: actions/upload-artifact@v7

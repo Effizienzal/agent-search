@@ -1,4 +1,14 @@
+param(
+    [switch]$InstallSkill,
+    [switch]$NoInstallSkill,
+    [switch]$UpdateAgentsMd,
+    [switch]$NoAgentsMd
+)
+
 $ErrorActionPreference = "Stop"
+
+$ShouldInstallSkill = -not $NoInstallSkill
+$AgentsMdMode = if ($NoAgentsMd) { "no" } elseif ($UpdateAgentsMd) { "yes" } else { "ask" }
 
 $Repo = if ($env:AGS_REPO) { $env:AGS_REPO } else { "Effizienzal/agent-search" }
 $Version = if ($env:AGS_VERSION) { $env:AGS_VERSION } else { "latest" }
@@ -78,6 +88,78 @@ try {
 
     & $DestAgs --version
     Write-Host "Installed agent-search.exe and ags.exe to $InstallDir"
+
+    if ($ShouldInstallSkill) {
+        $SkillSrc = Join-Path $ExtractDir "skills\ags\SKILL.md"
+        if (-not (Test-Path $SkillSrc)) {
+            $AltSkill = Join-Path $ExtractDir "SKILL.md"
+            if (Test-Path $AltSkill) { $SkillSrc = $AltSkill }
+        }
+        if (Test-Path $SkillSrc) {
+            $Targets = @()
+            foreach ($Pair in @(
+                @(".agents", "skills\ags"),
+                @(".claude", "skills\ags"),
+                @(".opencode", "skills\ags"),
+                @(".cursor", "skills\ags"),
+                @((Join-Path $env:USERPROFILE ".agents"), "skills\ags"),
+                @((Join-Path $env:USERPROFILE ".claude"), "skills\ags"),
+                @((Join-Path $env:USERPROFILE ".hermes"), "skills\ags"),
+                @((Join-Path $env:USERPROFILE ".config\opencode"), "skills\ags"),
+                @((Join-Path $env:USERPROFILE ".cursor"), "skills\ags"),
+                @((Join-Path $env:USERPROFILE ".gemini"), "skills\ags")
+            )) {
+                if (Test-Path $Pair[0] -PathType Container) {
+                    $Targets += (Join-Path $Pair[0] $Pair[1])
+                }
+            }
+            if ($Targets.Count -eq 0) {
+                $Targets += (Join-Path $env:USERPROFILE ".agents\skills\ags")
+            }
+            foreach ($Dest in $Targets) {
+                New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+                Copy-Item -Force $SkillSrc (Join-Path $Dest "SKILL.md")
+                Write-Host "Installed SKILL.md to $(Join-Path $Dest 'SKILL.md')"
+            }
+        } else {
+            Write-Warning "SKILL.md not found in release archive; skipping skill install."
+        }
+    }
+
+    if ($AgentsMdMode -ne "no") {
+        $DoAgents = ($AgentsMdMode -eq "yes")
+        if (-not $DoAgents -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+            $Reply = Read-Host "Add recommended ags instructions to AGENTS.md? [Y/n]"
+            $DoAgents = ($Reply -eq "" -or $Reply -match "^(y|yes)$")
+        } elseif (-not $DoAgents) {
+            Write-Host "Skipped AGENTS.md (non-interactive shell; pass -UpdateAgentsMd to add recommended ags guidance)."
+        }
+        if ($DoAgents) {
+            $Block = @(
+                "<!-- ags:begin -->",
+                "## Code Search & Reading: Use ``ags`` (agent-search)",
+                "",
+                "Prefer ``ags`` over ``rg``/``grep``/``fd``/``find``/``ls``/``cat``/``head``/``tail``/``sed``:",
+                "- ``ags glob [PAT...] [--depth MIN..MAX] [--tree-summary] [--tokens] [--code-only|--docs-only] --format text``",
+                "- ``ags grep PAT [-e PAT ...] [--patterns-file PATH] [--loc|--counts|--scope --kind|--snippet] [--filter-kind K] [PATH...] --format text``",
+                "- ``ags read PATH:A-B [PATH2:C-D ...] [--raw] [--outline] [--history[=N]] --format text`` (or ``--stdin [--trace]``)",
+                "- ``ags find [WORDS...] [--name GLOB --path GLOB --content PAT --modified-since SPEC --changed] --format text``",
+                "- ``ags graph index|symbol|callers|callees|impact|path SYM`` (``[optional]``; run ``graph index`` first)",
+                "Load the ``ags`` skill (``SKILL.md``) for exit codes (``0``/``1``/``2``), ``--spill auto|off``, and traps.",
+                "<!-- ags:end -->"
+            ) -join "`n"
+            $AgentsPath = "AGENTS.md"
+            $Existing = ""
+            if (Test-Path $AgentsPath) {
+                $Raw = Get-Content -Raw $AgentsPath
+                $Raw = [regex]::Replace($Raw, "(?ms)^<!-- ags:begin -->.*?^<!-- ags:end -->\r?\n?", "")
+                $Existing = $Raw.TrimEnd()
+                if ($Existing.Length -gt 0) { $Existing += "`n`n" }
+            }
+            Set-Content -Path $AgentsPath -Value ($Existing + $Block + "`n") -Encoding utf8
+            Write-Host "Updated AGENTS.md with ags guidance"
+        }
+    }
 } finally {
     if (Test-Path $Tmp) {
         Remove-Item -Recurse -Force $Tmp

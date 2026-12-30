@@ -1,7 +1,7 @@
-# Build lock for agent-search v1.0.2 (see spec §1 / II.1).
+# Build lock for agent-search v1.0.3 (see spec §1 / II.1).
 # The compiler and first-party package commits are pinned to the same release.
 lock_version = 1
-schema = "1.0.2"
+schema = "1.0.3"
 toolchain = "0.0.25"
 compiler = { name = "blood", version = "0.0.25", tag = "v0.0.25", commit = "427981f4d5a53da52eaa1f70b75170bd23c2de46" }
 package_lock = "package.lock"

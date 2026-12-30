@@ -129,3 +129,60 @@ pub fn spool_file_fast(path: str, spool_cap: u64, need_hash: bool, need_eol: boo
         stat: st,
     }
 }
+
+pub struct SpillResult {
+    pub ok: bool = false
+    pub path: str = ""
+    pub bytes: u64 = 0
+    pub warning: Option<str> = .None
+}
+
+pub fn write_spill_file(cache_dir: str, cmd: str, fmt: str, content: str, nonce: str) -> SpillResult needs { std.sys.Fs, std.sys.Env } {
+    let base = if !cache_dir.is_empty() {
+        std.path.join(cache_dir.clone(), "spill")
+    } else {
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp".clone()
+        std.path.join(tmp_base, "ags-spill")
+    }
+    let dir_ok = true
+    try { std.sys.Fs.make_dir_all(base.clone())? } catch { _ => dir_ok = false }
+    if !dir_ok {
+        return SpillResult { ok: false, warning: .Some("spill_failed:write_error".clone()) }
+    }
+    let ext = if fmt == "jsonl" {
+        "jsonl".clone()
+    } else if fmt == "tsv" {
+        "tsv".clone()
+    } else {
+        "txt".clone()
+    }
+    let file_name = "${cmd}-${nonce}.${ext}"
+    let final_path = std.path.join(base, file_name)
+    let tmp_path = "${final_path}.tmp"
+    let body = ""
+    if fmt == "jsonl" {
+        body.push("{\"v\":1,\"type\":\"untrusted_boundary\",\"marker\":\"UNTRUSTED REPOSITORY CONTENT BEGIN ${nonce}\"}\n")
+        body.push(content)
+    } else {
+        body.push("# UNTRUSTED REPOSITORY CONTENT BEGIN ${nonce}\n")
+        body.push(content)
+        if !body.ends_with("\n") {
+            body.push("\n")
+        }
+        body.push("# UNTRUSTED REPOSITORY CONTENT END ${nonce}\n")
+    }
+    let bytes = std.bytes.of_str(body)
+    let write_ok = true
+    try { std.sys.Fs.write(tmp_path.clone(), bytes)? } catch { _ => write_ok = false }
+    if !write_ok {
+        let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+        return SpillResult { ok: false, warning: .Some("spill_failed:write_error".clone()) }
+    }
+    let rename_ok = true
+    try { std.sys.Fs.rename(tmp_path.clone(), final_path.clone())? } catch { _ => rename_ok = false }
+    if !rename_ok {
+        let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+        return SpillResult { ok: false, warning: .Some("spill_failed:write_error".clone()) }
+    }
+    SpillResult { ok: true, path: final_path, bytes: std.bytes.of_str(body).len(), warning: .None }
+}

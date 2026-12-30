@@ -1221,7 +1221,7 @@ test "e8 schemas structured errors and read edges" {
         assert outc.contains("\"mode\":\"cache\"")
         assert outc.contains("\"total\":1")
         assert outc.contains("\"shown\":1")
-        assert outc.contains("\"skipped_counts\":{\"ignored\":0,\"hidden\":0,\"binary\":0,\"generated\":0,\"too_large\":0,\"permission_denied\":0,\"sensitive\":0}")
+        assert outc.contains("\"skipped_counts\":{\"ignored\":0,\"hidden\":0,\"binary\":0,\"generated\":0,\"too_large\":0,\"permission_denied\":0,\"sensitive\":0,\"minified\":0,\"non_utf8\":0,\"parse_error\":0}")
         e8_clear()
         let ec2 = e8_run(["cache", "status", "--metadata", "--root", "/err", "--cache-dir", "/cacheA", "--format", "jsonl"])
         assert ec2 == 2
@@ -1237,7 +1237,7 @@ test "e8 schemas structured errors and read edges" {
         assert rc == 0
         let out = e8_out()?
         assert out.starts_with("{\"v\":1,\"type\":\"grep\",\"path\":\"src/a.ts\",\"line\":1,\"col\":1,\"scope\":null,\"scope_method\":\"none\",\"kind\":null,\"kind_method\":\"none\",\"text\":null,\"untrusted_repo_content\":false,\"expanded\":null,\"complete_unit\":null,\"reason\":null,\"truncated\":false,\"metadata\":null,\"edge_annotations\":[]}\n")
-        assert out.contains("{\"v\":1,\"type\":\"meta\",\"command\":\"grep\",\"mode\":\"entries\",\"schema\":\"1.0.2\",\"completed\":true,\"total\":1,\"shown\":1,\"files_scanned\":1,\"truncated\":false,\"omitted\":0,\"timed_out\":false,\"stale\":0,\"skipped_counts\":{\"ignored\":0,\"hidden\":0,\"binary\":0,\"generated\":0,\"too_large\":0,\"permission_denied\":0,\"sensitive\":0},\"warnings\":[],\"did_you_mean\":[],\"cliffs\":null}")
+        assert out.contains("{\"v\":1,\"type\":\"meta\",\"command\":\"grep\",\"mode\":\"entries\",\"schema\":\"1.0.3\",\"completed\":true,\"total\":1,\"shown\":1,\"files_scanned\":1,\"truncated\":false,\"omitted\":0,\"timed_out\":false,\"stale\":0,\"skipped_counts\":{\"ignored\":0,\"hidden\":0,\"binary\":0,\"generated\":0,\"too_large\":0,\"permission_denied\":0,\"sensitive\":0,\"minified\":0,\"non_utf8\":0,\"parse_error\":0},\"warnings\":[],\"did_you_mean\":[],\"cliffs\":null}")
 
         // TSV fixed column counts and metadata suffix.
         e8_clear()

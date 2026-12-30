@@ -7,11 +7,24 @@ fn run_glob_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     run_glob(move o, root)?
 }
 
-fn run_read_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+fn run_read_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
     let o = parse_args(args)?
     validate_command(o)?
     finalize_options(mut o, false)?
     run_read(move o, root)?
+}
+
+fn cmd_run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    dispatch_cli(args)
+}
+
+fn cmd_git_ok(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
 }
 
 fn cap_clear() needs { std.sys.Stdio.CaptureControl } {
@@ -248,7 +261,7 @@ test "cli unknown flag hints" {
 }
 
 test "read exact context limits and metadata" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("line1\nline2\nline3\nline4\nline5\n"))?
         std.sys.Fs.write("/repo/src/code.ts", std.bytes.of_str("fn foo() {\n  let x = 1;\n  let y = 2;\n  return x + y;\n}\n\nfn bar() {\n  return 0;\n}\n"))?
@@ -388,7 +401,7 @@ test "read exact context limits and metadata" {
 }
 
 test "read batch stdin errors and exit codes" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("line1\nline2\nline3\n"))?
         std.sys.Fs.write("/repo/src/b.txt", std.bytes.of_str("bbb\nccc\n"))?
@@ -453,7 +466,7 @@ test "read batch stdin errors and exit codes" {
 }
 
 test "read delta cache and config" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("line1\nline2\nline3\n"))?
         let rc = run_read_args(["read", "src/a.txt:1-2", "--root", "/repo", "--format", "jsonl", "--cache", "auto", "--cache-dir", "/cache"], "/repo")?
@@ -512,5 +525,249 @@ test "read delta cache and config" {
         apply_repo_state(mut o2, rstate2)
         assert o2.limit == .Some(4)
         assert o2.config_warnings.contains("config_ignored:limit")
+    }
+}
+
+test "read trace parses shapes merges units and errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("fn foo() {\n  let x = 1;\n  let y = 2;\n  return x + y;\n}\n\nfn bar() {\n  return 0;\n}\n"))?
+        std.sys.Fs.write("/repo/src/b.py", std.bytes.of_str("def foo():\n    x = 1\n    return x\n"))?
+
+        let esc = std.text.from_scalar(0x1b)
+        let trace = ""
+        trace.push("${esc}[31msrc/a.ts:2:5${esc}[0m\n")
+        trace.push("File \"src/b.py\", line 2\n")
+        trace.push("    at foo (src/a.ts:3:1)\n")
+        trace.push("src/b.py(2,4)\n")
+        trace.push("--> src/a.ts:2:1\n")
+        trace.push("src/missing.ts:1\n")
+        std.sys.Stdio.Capture.feed_text(trace)
+        let rc = run_read_args(["read", "--stdin", "--trace", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc == 0
+        let out = cap_out()?
+        assert out.contains("\"path\":\"src/a.ts\"")
+        assert out.contains("\"path\":\"src/b.py\"")
+        assert out.contains("\"error_code\":\"PATH_NOT_FOUND\"")
+        assert out.contains("\"complete_unit\":true")
+        assert count_occurrences(out, "\"status\":\"ok\"") == 2
+        cap_clear()
+
+        std.sys.Stdio.Capture.feed_text("src/missing.ts:1\n")
+        let rc2 = run_read_args(["read", "--stdin", "--trace", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc2 == 1
+        assert cap_out()?.contains("\"error_code\":\"PATH_NOT_FOUND\"")
+    }
+}
+
+test "read outline tiers budget unsupported and signature-only guard" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("export function alpha(x: number) {\n  return x + 1;\n}\n\nexport function beta() {\n  return 2;\n}\n"))?
+        std.sys.Fs.write("/repo/src/b.py", std.bytes.of_str("def py_fn(x):\n    return x + 1\n"))?
+        std.sys.Fs.write("/repo/src/c.go", std.bytes.of_str("func goFn() int {\n\treturn 1\n}\n"))?
+        std.sys.Fs.write("/repo/src/d.rs", std.bytes.of_str("pub fn rust_fn() -> i32 {\n    1\n}\n"))?
+        std.sys.Fs.write("/repo/src/e.blood", std.bytes.of_str("fn blood_fn() { 1 }\n"))?
+        std.sys.Fs.write("/repo/src/notes.md", std.bytes.of_str("# Title\n\nbody\n"))?
+
+        let rc = run_read_args(["read", "src/a.ts", "--outline", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc == 0
+        let out = cap_out()?
+        assert out.contains("\"reason\":\"outline\"")
+        assert out.contains("alpha")
+        assert out.contains("beta")
+        assert out.contains("\"unit_range\":\"1-3\"")
+        cap_clear()
+
+        let rc_g = run_read_args(["read", "src/a.ts", "--outline", "--root", "/repo", "--format", "text", "--render", "grammar", "--cache", "off"], "/repo")?
+        assert rc_g == 0
+        let outg = cap_out()?
+        assert outg.contains("@src/a.ts:1-3")
+        assert outg.contains("alpha")
+        cap_clear()
+
+        for path in ["src/b.py", "src/c.go", "src/d.rs"] {
+            let p_owned = path.clone()
+            let rct = run_read_args(["read", p_owned.clone(), "--outline", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+            assert rct == 0
+            let outt = cap_out()?
+            assert outt.contains("\"reason\":\"outline\"")
+            if p_owned == "src/b.py" { assert outt.contains("py_fn") }
+            if p_owned == "src/c.go" { assert outt.contains("goFn") }
+            if p_owned == "src/d.rs" { assert outt.contains("rust_fn") }
+            cap_clear()
+        }
+
+        let e = try { let _ = run_read_args(["read", "src/e.blood", "--outline", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e.code == "UNSUPPORTED_LANG"
+        assert e.hint == "use grep --scope or read by range"
+        let e2 = try { let _ = run_read_args(["read", "src/notes.md", "--outline", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e2.code == "UNSUPPORTED_LANG"
+        assert e2.hint == "use grep --scope or read by range"
+        cap_clear()
+
+        let rc_b = run_read_args(["read", "src/a.ts", "--outline", "--ast-budget-nodes", "1", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc_b == 0
+        let outb = cap_out()?
+        assert outb.contains("cap_reached:ast_budget")
+        assert count_occurrences(outb, "\"type\":\"read\"") == 1
+        cap_clear()
+
+        let e3 = try { let _ = run_read_args(["read", "src/a.ts", "--signature-only", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e3.code == "INVALID_ARGS"
+        assert e3.message == "--signature-only requires #SYM or --symbol (use --outline to list symbols)"
+    }
+}
+
+test "read non utf8 counts skipped non_utf8" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let bin = std.bytes.Bytes.new()
+        bin.push_byte(0x66)
+        bin.push_byte(0x80)
+        bin.push_byte(0x0a)
+        std.sys.Fs.write("/repo/src/latin.txt", bin.into_vec())?
+        let rc = run_read_args(["read", "src/latin.txt", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc == 0
+        let out = cap_out()?
+        assert out.contains("\"non_utf8\":1")
+        assert out.contains("fallback:encoding")
+    }
+}
+
+test "read symbol history git commits newest first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("agshist")?
+        defer t.close_quiet()
+        let base = t.path().clone()
+        let root = "${base}/repo"
+        let cache = "${base}/cache"
+        let home = "${base}/home"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.Fs.make_dir_all("${home}/.config/agent-search")?
+        let cfg = "allowed_roots = ["
+        cfg.push(json_str(base.clone()))
+        cfg.push("]\n")
+        std.sys.Fs.write("${home}/.config/agent-search/config.toml", std.bytes.of_str(cfg))?
+        let init_args = Vec.new<str>()
+        init_args.push("init".clone())
+        init_args.push("-q".clone())
+        cmd_git_ok(root.clone(), init_args)?
+
+        let write_args = Vec.new<str>()
+        write_args.push("-c".clone())
+        write_args.push("user.name=Test".clone())
+        write_args.push("-c".clone())
+        write_args.push("user.email=test@example.com".clone())
+        write_args.push("add".clone())
+        write_args.push("src/a.ts".clone())
+
+        let commit1 = Vec.new<str>()
+        commit1.push("-c".clone())
+        commit1.push("user.name=Test".clone())
+        commit1.push("-c".clone())
+        commit1.push("user.email=test@example.com".clone())
+        commit1.push("commit".clone())
+        commit1.push("-q".clone())
+        commit1.push("-m".clone())
+        commit1.push("first".clone())
+
+        std.sys.Fs.write("${root}/src/a.ts", std.bytes.of_str("export function alpha() {\n  return 1;\n}\n"))?
+        cmd_git_ok(root.clone(), write_args.clone())?
+        cmd_git_ok(root.clone(), commit1.clone())?
+
+        std.sys.Fs.write("${root}/src/a.ts", std.bytes.of_str("export function alpha() {\n  return 2;\n}\n"))?
+        cmd_git_ok(root.clone(), write_args.clone())?
+        let commit2 = Vec.new<str>()
+        for i in 0..commit1.len() - 1 { commit2.push(commit1[i].clone()) }
+        commit2.push("second".clone())
+        cmd_git_ok(root.clone(), commit2)?
+
+        std.sys.Fs.write("${root}/src/a.ts", std.bytes.of_str("export function alpha() {\n  return 3;\n}\n"))?
+        cmd_git_ok(root.clone(), write_args)?
+        let commit3 = Vec.new<str>()
+        for i in 0..commit1.len() - 1 { commit3.push(commit1[i].clone()) }
+        commit3.push("third".clone())
+        cmd_git_ok(root.clone(), commit3)?
+
+        let gc_args = Vec.new<str>()
+        gc_args.push("gc".clone())
+        gc_args.push("--quiet".clone())
+        cmd_git_ok(root.clone(), gc_args)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home.clone())
+            let idx_args = Vec.new<str>()
+            idx_args.push("graph".clone())
+            idx_args.push("index".clone())
+            idx_args.push("--root".clone())
+            idx_args.push(root.clone())
+            idx_args.push("--format".clone())
+            idx_args.push("jsonl".clone())
+            idx_args.push("--cache".clone())
+            idx_args.push("auto".clone())
+            idx_args.push("--cache-dir".clone())
+            idx_args.push(cache.clone())
+            let rci = cmd_run_cli(idx_args)
+            assert rci == 0
+            cap_clear()
+
+            let rargs = Vec.new<str>()
+            rargs.push("read".clone())
+            rargs.push("src/a.ts#alpha".clone())
+            rargs.push("--history=5".clone())
+            rargs.push("--root".clone())
+            rargs.push(root.clone())
+            rargs.push("--format".clone())
+            rargs.push("jsonl".clone())
+            rargs.push("--cache".clone())
+            rargs.push("auto".clone())
+            rargs.push("--cache-dir".clone())
+            rargs.push(cache.clone())
+            let rc = run_read_args(rargs, root.clone())?
+            assert rc == 0
+            let out = cap_out()?
+            assert out.contains("\"history\":[")
+            assert out.contains("\"hash\":\"")
+            assert out.contains("\"author\":\"Test\"")
+            assert out.contains("\"subject\":\"first\"")
+            assert out.contains("\"subject\":\"second\"")
+            assert out.contains("\"subject\":\"third\"")
+            let i1 = out.find("\"subject\":\"third\"") catch { std.NotFound { .. } => 99999 }
+            let i3 = out.find("\"subject\":\"first\"") catch { std.NotFound { .. } => 99999 }
+            assert i1 < i3
+
+            cap_clear()
+            let nonrepo = "${base}/nonrepo"
+            std.sys.Fs.make_dir_all("${nonrepo}/src")?
+            std.sys.Fs.write("${nonrepo}/src/a.ts", std.bytes.of_str("export function alpha() {\n  return 1;\n}\n"))?
+            let nr_idx = Vec.new<str>()
+            nr_idx.push("graph".clone())
+            nr_idx.push("index".clone())
+            nr_idx.push("--root".clone())
+            nr_idx.push(nonrepo.clone())
+            nr_idx.push("--format".clone())
+            nr_idx.push("jsonl".clone())
+            nr_idx.push("--cache".clone())
+            nr_idx.push("off".clone())
+            let rcn = cmd_run_cli(nr_idx)
+            assert rcn == 0
+            cap_clear()
+
+            let nr_read = Vec.new<str>()
+            nr_read.push("read".clone())
+            nr_read.push("src/a.ts#alpha".clone())
+            nr_read.push("--history=3".clone())
+            nr_read.push("--root".clone())
+            nr_read.push(nonrepo.clone())
+            nr_read.push("--format".clone())
+            nr_read.push("jsonl".clone())
+            nr_read.push("--cache".clone())
+            nr_read.push("off".clone())
+            let rcnr = run_read_args(nr_read, nonrepo.clone())?
+            assert rcnr == 0
+            let nrout = cap_out()?
+            assert nrout.contains("history_unavailable:not_a_git_repo")
+        }
     }
 }

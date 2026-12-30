@@ -205,7 +205,7 @@ pub fn cache_enforce_cap(cd: str) needs { std.sys.Fs } {
     }
 }
 
-fn cache_status_json(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -> str {
+fn cache_status_json(path: str, bytes: u64, entries: u64, oldest: Option<u64>, spill_entries: u64, spill_bytes: u64) -> str {
     let out = "{\"v\":1,\"type\":\"cache_status\",\"path\":"
     out.push(json_str(path))
     out.push(",\"bytes\":${bytes},\"entries\":${entries},\"oldest_ns\":")
@@ -214,11 +214,12 @@ fn cache_status_json(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -
     } else {
         out.push("null")
     }
+    out.push(",\"spill_entries\":${spill_entries},\"spill_bytes\":${spill_bytes}")
     out.push("}")
     out
 }
 
-fn cache_status_tsv(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -> str {
+fn cache_status_tsv(path: str, bytes: u64, entries: u64, oldest: Option<u64>, spill_entries: u64, spill_bytes: u64) -> str {
     let out = ctl_escape(path)
     out.push("\t${bytes}\t${entries}\t")
     if oldest is .Some(v) {
@@ -226,10 +227,11 @@ fn cache_status_tsv(path: str, bytes: u64, entries: u64, oldest: Option<u64>) ->
     } else {
         out.push("-")
     }
+    out.push("\t${spill_entries}\t${spill_bytes}")
     out
 }
 
-fn cache_status_text(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -> str {
+fn cache_status_text(path: str, bytes: u64, entries: u64, oldest: Option<u64>, spill_entries: u64, spill_bytes: u64) -> str {
     let out = ctl_escape(path)
     out.push(" bytes=${bytes} entries=${entries} oldest_ns=")
     if oldest is .Some(v) {
@@ -237,6 +239,7 @@ fn cache_status_text(path: str, bytes: u64, entries: u64, oldest: Option<u64>) -
     } else {
         out.push("-")
     }
+    out.push(" spill_entries=${spill_entries} spill_bytes=${spill_bytes}")
     out
 }
 
@@ -353,9 +356,18 @@ pub fn run_cache(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
 
     if sub == "status" {
         let scan = cache_scan(cd)
-        json_lines.push(cache_status_json(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns))
-        tsv_lines.push(cache_status_tsv(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns))
-        text_lines.push(cache_status_text(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns))
+        let spill_entries: u64 = 0
+        let spill_bytes: u64 = 0
+        for i in 0..scan.entries.len() {
+            let e = scan.entries[i]
+            if e.rel.starts_with("spill/") {
+                spill_entries = spill_entries + 1
+                spill_bytes = spill_bytes + e.bytes
+            }
+        }
+        json_lines.push(cache_status_json(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns, spill_entries, spill_bytes))
+        tsv_lines.push(cache_status_tsv(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns, spill_entries, spill_bytes))
+        text_lines.push(cache_status_text(cd, scan.total_bytes, scan.entries.len(), scan.oldest_ns, spill_entries, spill_bytes))
         let meta = OutputMeta {
             command: "cache".clone(),
             mode: "cache".clone(),
@@ -376,19 +388,25 @@ pub fn run_cache(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
     }
 
     if sub == "prune" {
-        let max_days = o.max_age_days ?? 30
         let scan = cache_scan(cd)
         let now = cache_now_ns()
-        let cutoff: u64 = if max_days > CACHE_MAX_AGE_DAYS_SAFE {
-            0
-        } else {
-            let age_ns = max_days * CACHE_DAY_NS
-            if age_ns > now { 0 } else { now - age_ns }
-        }
         let removed_count: u64 = 0
         let freed_total: u64 = 0
         for i in 0..scan.entries.len() {
             let e = scan.entries[i]
+            let max_days = if o.max_age_days_set {
+                o.max_age_days ?? 30
+            } else if e.rel.starts_with("spill/") {
+                7
+            } else {
+                30
+            }
+            let cutoff: u64 = if max_days > CACHE_MAX_AGE_DAYS_SAFE {
+                0
+            } else {
+                let age_ns = max_days * CACHE_DAY_NS
+                if age_ns > now { 0 } else { now - age_ns }
+            }
             if e.last_used_ns < cutoff {
                 if cache_try_remove(e.path) {
                     removed_count = removed_count + 1

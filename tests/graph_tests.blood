@@ -353,3 +353,61 @@ test "graph rebuild full tsv text sidecar mismatch" {
         assert sc_out.contains("sidecar_mismatch")
     }
 }
+
+test "graph completeness flags" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/c/src")?
+        std.sys.Fs.make_dir_all("/c/other")?
+        std.sys.Fs.write("/c/src/a.ts", std.bytes.of_str(
+            "export function helper() { return 1; }\nexport function target() { return helper(); }\nexport function loader(name: string) { return require(name); }\n"
+        ))?
+        std.sys.Fs.write("/c/other/use.ts", std.bytes.of_str(
+            "export function useTarget() { return target(); }\n"
+        ))?
+        std.sys.Fs.write("/c/src/notes.md", std.bytes.of_str("mentions target() dynamically\n"))?
+        let _ = g_run(["graph", "index", "--root", "/c", "--format", "jsonl"], "/c")?
+        g_cap_clear()
+        let rc_callers = g_run(["graph", "callers", "target", "--root", "/c", "--format", "jsonl"], "/c")?
+        assert rc_callers == 1
+        let co = g_cap_out()?
+        assert co.contains("\"completeness_flags\":[\"corpus_inadequate\",\"dynamic_import_boundary\",\"unresolved_callers_possible\"]")
+        assert co.contains("\"unresolved_name_matches\":1")
+        assert co.contains("\"stale_files\":0")
+        g_cap_clear()
+        let rc_callees = g_run(["graph", "callees", "target", "--root", "/c", "--format", "jsonl"], "/c")?
+        assert rc_callees == 0
+        let cal = g_cap_out()?
+        assert cal.contains("helper")
+        assert cal.contains("dynamic_import_boundary")
+        g_cap_clear()
+        let rc_impact = g_run(["graph", "impact", "helper", "--root", "/c", "--format", "jsonl"], "/c")?
+        assert rc_impact == 0
+        let imp = g_cap_out()?
+        assert imp.contains("target")
+        assert imp.contains("dynamic_import_boundary")
+        g_cap_clear()
+        let rc_text = g_run(["graph", "callers", "target", "--root", "/c", "--format", "text"], "/c")?
+        assert rc_text == 1
+        let txt = g_cap_out()?
+        assert txt.contains("completeness=[corpus_inadequate, dynamic_import_boundary, unresolved_callers_possible]")
+        assert txt.contains("unresolved_name_matches=1")
+        assert txt.contains("zero results are NOT proof of no usage")
+        g_cap_clear()
+        // Clean closed-world fixture has no completeness flags.
+        std.sys.Fs.make_dir_all("/clean/src")?
+        std.sys.Fs.write("/clean/src/x.ts", std.bytes.of_str(
+            "export function leaf() { return 1; }\nexport function root() { return leaf(); }\n"
+        ))?
+        let _ = g_run(["graph", "index", "--root", "/clean", "--format", "jsonl"], "/clean")?
+        g_cap_clear()
+        let rc_clean = g_run(["graph", "callers", "leaf", "--root", "/clean", "--format", "jsonl"], "/clean")?
+        assert rc_clean == 0
+        let clean = g_cap_out()?
+        assert clean.contains("root")
+        assert !clean.contains("completeness_flags")
+        assert !clean.contains("completeness=[")
+        assert !clean.contains("dynamic_import_boundary")
+        assert !clean.contains("corpus_inadequate")
+        assert !clean.contains("unresolved_callers_possible")
+    }
+}

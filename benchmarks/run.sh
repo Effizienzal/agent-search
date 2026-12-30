@@ -1,12 +1,12 @@
 #!/bin/sh
-# Reproducible v1.0.2 benchmark & gate runner for agent-search (ags).
-# Writes full provenance, latency, RSS, output-hash, and stats JSONs to benchmarks/results/v1.0.2/.
+# Reproducible v1.0.3 benchmark & gate runner for agent-search (ags).
+# Writes full provenance, latency, RSS, output-hash, and stats JSONs to benchmarks/results/v1.0.3/.
 # Stdout is strictly scoped to a 4-line GATE= summary (exit 0 on PASS, 1 on FAIL).
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 BIN="${AGS_BIN:-$ROOT/agent-search}"
-OUT_DIR="$ROOT/benchmarks/results/v1.0.2"
+OUT_DIR="$ROOT/benchmarks/results/v1.0.3"
 WARMUP="${AGS_BENCH_WARMUP:-5}"
 RUNS="${AGS_BENCH_RUNS:-50}"
 RSS_RUNS="${AGS_BENCH_RSS_RUNS:-5}"
@@ -212,7 +212,7 @@ for suite_name, fn in [("simple_T1_T5", "live_results.json"), ("hard_H1_H5", "ha
         }
 
 payload = {
-    "version": "1.0.2",
+    "version": "1.0.3",
     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "git_head": git_head(),
     "binary_path": bin_path,

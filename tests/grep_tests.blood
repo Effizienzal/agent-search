@@ -430,3 +430,144 @@ test "grep safety traversal encodings and explicit operands" {
         cap_clear_grep()
     }
 }
+
+
+test "grep minified detection keeps prose and skips minified content" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/docs")?
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let long = "needle "
+        for _i in 0..293 {
+            long.push("a")
+        }
+        let prose = ""
+        for _i in 0..5 {
+            prose.push(long.clone())
+            prose.push("\n")
+        }
+        std.sys.Fs.write("/repo/docs/prose.md", std.bytes.of_str(prose))?
+        let bundle = "needle"
+        for _i in 0..5000 {
+            bundle.push("x")
+        }
+        std.sys.Fs.write("/repo/src/bundle.js", std.bytes.of_str(bundle))?
+
+        let rc = run_grep_args(["grep", "needle", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        assert out.contains("\"path\":\"docs/prose.md\"")
+        assert !out.contains("src/bundle.js")
+        assert out.contains("\"minified\":1")
+        cap_clear_grep()
+
+        let rc2 = run_grep_args(["grep", "needle", "--no-ignore", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = cap_out_grep()?
+        assert out2.contains("src/bundle.js")
+        cap_clear_grep()
+    }
+}
+
+test "grep multi pattern flags patterns file and limits" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("foo\nbar\nfoo bar\nbaz\n"))?
+        std.sys.Fs.write("/repo/src/b.txt", std.bytes.of_str("#literal\n"))?
+        std.sys.Fs.write("/pats.txt", std.bytes.of_str("foo\r\n\r\n#literal\r\nbar\r\n"))?
+
+        let rc = run_grep_args(["grep", "-e", "foo", "-e", "bar", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        assert out.contains("\"total\":3")
+        assert out.contains("\"path\":\"src/a.txt\",\"line\":3,\"col\":1")
+        assert out.contains("\"patterns\":[\"foo\",\"bar\"]")
+        let chunks = out.split("\"line\":3")
+        assert chunks.len() == 2
+        cap_clear_grep()
+
+        let rc2 = run_grep_args(["grep", "--patterns-file", "/pats.txt", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = cap_out_grep()?
+        assert out2.contains("\"total\":4")
+        assert out2.contains("src/b.txt")
+        assert out2.contains("\"patterns\":[\"#literal\"]")
+        cap_clear_grep()
+
+        let e = try { let _ = run_grep_args(["grep", "-e", "foo", "-e", "(a)\\1", "--root", "/repo", "--format", "jsonl"], "/repo")?; err("NONE", "") } catch { e => e }
+        assert e.code == "PATTERN_COMPLEXITY"
+        cap_clear_grep()
+
+        let rc3 = run_grep_args(["grep", "-e", "foo", "-e", "bar", "--limit", "1", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = cap_out_grep()?
+        assert out3.contains("\"shown\":1")
+        assert out3.contains("\"omitted\":2")
+        assert out3.contains("\"truncated\":true")
+        cap_clear_grep()
+    }
+}
+
+test "grep spill auto writes full results and off does not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = ""
+        for i in 0..10 {
+            body.push("needle ${i}\n")
+        }
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str(body))?
+
+        let rc0 = run_grep_args(["grep", "needle", "--spill", "auto", "--cache-dir", "/cache_none", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc0 == 0
+        let out0 = cap_out_grep()?
+        assert out0.contains("\"truncated\":false")
+        assert !out0.contains("spill_path")
+        assert std.sys.Fs.exists("/cache_none/spill")? == false
+        cap_clear_grep()
+
+        let rc = run_grep_args(["grep", "needle", "--limit", "1", "--spill", "auto", "--cache-dir", "/cache", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        assert out.contains("\"truncated\":true")
+        let sp_key = "\"spill_path\":\""
+        let sp_pos = out.find(sp_key) catch { std.NotFound { .. } => 99999 }
+        assert sp_pos < 99999
+        let start_pos = sp_pos + sp_key.len()
+        let rest = out[start_pos..out.len()].clone()
+        let end_pos = rest.find("\"") catch { std.NotFound { .. } => 99999 }
+        assert end_pos < 99999
+        let sp_path = rest[0..end_pos].clone()
+        assert sp_path.starts_with("/cache/spill/grep-")
+        assert std.sys.Fs.exists(sp_path.clone())?
+        let sp_body = std.sys.Fs.read_text(sp_path)?
+        assert sp_body.contains("src/a.ts")
+        assert sp_body.contains("\"line\":10")
+        assert out.contains("\"spill_bytes\":")
+        cap_clear_grep()
+
+        let rc2 = run_grep_args(["grep", "needle", "--limit", "1", "--spill", "off", "--cache-dir", "/cache_off", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = cap_out_grep()?
+        assert out2.contains("\"truncated\":true")
+        assert !out2.contains("spill_path")
+        assert std.sys.Fs.exists("/cache_off/spill")? == false
+        cap_clear_grep()
+
+        let rc3 = run_grep_args(["grep", "needle", "--budget", "200", "--spill", "auto", "--cache-dir", "/cache_b", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = cap_out_grep()?
+        assert out3.contains("\"truncated\":true")
+        let sp_key3 = "\"spill_path\":\""
+        let sp_pos3 = out3.find(sp_key3) catch { std.NotFound { .. } => 99999 }
+        assert sp_pos3 < 99999
+        let start3 = sp_pos3 + sp_key3.len()
+        let rest3 = out3[start3..out3.len()].clone()
+        let end3 = rest3.find("\"") catch { std.NotFound { .. } => 99999 }
+        assert end3 < 99999
+        let sp_path3 = rest3[0..end3].clone()
+        assert sp_path3.starts_with("/cache_b/spill/grep-")
+        let sp_body3 = std.sys.Fs.read_text(sp_path3)?
+        assert sp_body3.contains("src/a.ts")
+        assert sp_body3.contains("\"line\":10")
+        cap_clear_grep()
+    }
+}

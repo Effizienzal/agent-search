@@ -56,7 +56,7 @@ fn dispatch_parsed(args: Vec<str>, move opts_in: Options) -> u8 needs { std.sys.
         return 0
     }
     if opts.version {
-        let _ = try { write_out("agent-search 1.0.2\n")? } catch { _ => () }
+        let _ = try { write_out("agent-search ${VERSION}\n")? } catch { _ => () }
         return 0
     }
     try {
@@ -176,7 +176,7 @@ pub fn main() -> u8 {
                 return 0
             }
             if opts.version {
-                let _ = try { write_out("agent-search 1.0.2\n")? } catch { _ => () }
+                let _ = try { write_out("agent-search ${VERSION}\n")? } catch { _ => () }
                 return 0
             }
             return run_mcp(opts.root)

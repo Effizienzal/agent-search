@@ -388,6 +388,7 @@ pub struct ReadOutcome {
     pub warnings: Vec<str> = Vec.new<str>()
     pub error: Option<Error> = .None
     pub consumed_bytes: u64 = 0
+    pub skipped: SkipCounts = SkipCounts {}
 }
 
 fn finalize_error_outcome(out: ReadOutcome, move e: Error, style_status: str) -> ReadOutcome {
@@ -509,6 +510,11 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
     let src = decode_source(raw)
     if src.fallback {
         out.warnings.push("fallback:encoding".clone())
+        if src.encoding == "fallback" {
+            let sk = out.skipped
+            skip_add(mut sk, 9)
+            out.skipped = sk
+        }
     }
     let row_hash = sp.hash.clone()
     if src.binary {
@@ -1048,6 +1054,419 @@ fn parse_json_item(line: str, index: u64) -> StdinItem {
     item
 }
 
+fn strip_ansi(s: str) -> str {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x1b && i + 1 < s.len() && s.byte(i + 1) == 0x5b {
+            i = i + 2
+            while i < s.len() {
+                let c = s.byte(i)
+                i = i + 1
+                if c >= 0x40 && c <= 0x7e {
+                    break
+                }
+            }
+        } else {
+            out.push(b)
+            i = i + 1
+        }
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn trace_has_ext(path: str) -> bool {
+    let p = path.trim()
+    if p.is_empty() {
+        return false
+    }
+    let has_slash = false
+    let slash_idx: u64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 0x2f {
+            has_slash = true
+            slash_idx = i
+        }
+        i = i + 1
+    }
+    let dot = p.rfind(".") catch { std.NotFound { .. } => p.len() }
+    if dot == p.len() || dot == 0 {
+        return false
+    }
+    if has_slash && dot <= slash_idx {
+        return false
+    }
+    dot + 1 < p.len()
+}
+
+fn trace_trim_path(s: str) -> str {
+    let t = s.trim()
+    let a: u64 = 0
+    let b = t.len()
+    while a < b {
+        let c = t.byte(a)
+        if c == 0x28 || c == 0x5b || c == 0x7b || c == 0x22 || c == 0x27 || c == 0x3c {
+            a = a + 1
+        } else {
+            break
+        }
+    }
+    while b > a {
+        let c = t.byte(b - 1)
+        if c == 0x29 || c == 0x5d || c == 0x7d || c == 0x22 || c == 0x27 || c == 0x3e || c == 0x2c || c == 0x3b || c == 0x3a {
+            b = b - 1
+        } else {
+            break
+        }
+    }
+    t[a..b].clone()
+}
+
+fn trace_spec_from(path: str, line: u64) -> Option<TargetSpec> {
+    let p = trace_trim_path(path.trim())
+    if line < 1 || !trace_has_ext(p.clone()) {
+        return .None
+    }
+    let spec = TargetSpec {}
+    spec.path = p
+    spec.kind = "line".clone()
+    spec.start = line
+    spec.end = line
+    .Some(spec)
+}
+
+fn trace_parse_colon_spec(tok: str) -> Option<TargetSpec> {
+    let t = trace_trim_path(tok)
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == 0x3a {
+            let left = t[0..i].clone()
+            if trace_has_ext(left.clone()) {
+                let rest = t[i + 1..t.len()]
+                let j: u64 = 0
+                while j < rest.len() && rest.byte(j) >= 0x30 && rest.byte(j) <= 0x39 {
+                    j = j + 1
+                }
+                if j > 0 {
+                    let n_opt = parse_range_u64(rest[0..j].clone())
+                    if n_opt is .Some(n) {
+                        return trace_spec_from(left, n)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn trace_parse_colon_line(line: str) -> Option<TargetSpec> {
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && std.text.is_ascii_space(line.byte(i)) {
+            i = i + 1
+        }
+        let start = i
+        while i < line.len() && !std.text.is_ascii_space(line.byte(i)) {
+            i = i + 1
+        }
+        if i > start {
+            let tok = line[start..i].clone()
+            let r = trace_parse_colon_spec(tok)
+            if r is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+fn trace_parse_file_line(line: str) -> Option<TargetSpec> {
+    let p = line.find("File \"") catch { std.NotFound { .. } => return .None }
+    let start = p + 6
+    let end = line.find_from("\"", start) catch { std.NotFound { .. } => return .None }
+    let path = line[start..end].clone()
+    let rest = line[end + 1..line.len()]
+    let lp = rest.find(", line ") catch { std.NotFound { .. } => return .None }
+    let num_start = lp + 7
+    let after = rest[num_start..rest.len()]
+    let j: u64 = 0
+    while j < after.len() && after.byte(j) >= 0x30 && after.byte(j) <= 0x39 {
+        j = j + 1
+    }
+    if j == 0 {
+        return .None
+    }
+    let n_opt = parse_range_u64(after[0..j].clone())
+    let n = n_opt ?? 0
+    trace_spec_from(path, n)
+}
+
+fn trace_parse_paren_spec(line: str) -> Option<TargetSpec> {
+    let open = line.find("(") catch { std.NotFound { .. } => return .None }
+    let close = line.find_from(")", open + 1) catch { std.NotFound { .. } => return .None }
+    let inner = line[open + 1..close]
+    let comma = inner.find(",") catch { std.NotFound { .. } => return .None }
+    let line_s = inner[0..comma].trim()
+    let col_s = inner[comma + 1..inner.len()].trim()
+    let j: u64 = 0
+    while j < col_s.len() && col_s.byte(j) >= 0x30 && col_s.byte(j) <= 0x39 {
+        j = j + 1
+    }
+    if j == 0 {
+        return .None
+    }
+    let n_opt = parse_range_u64(line_s.clone())
+    if n_opt is .None {
+        return .None
+    }
+    let n = n_opt ?? 0
+    if n < 1 {
+        return .None
+    }
+    let before = line[0..open].trim()
+    let last_start: u64 = 0
+    let k: u64 = 0
+    while k < before.len() {
+        if std.text.is_ascii_space(before.byte(k)) {
+            last_start = k + 1
+        }
+        k = k + 1
+    }
+    let tok = before[last_start..before.len()].clone()
+    trace_spec_from(tok, n)
+}
+
+fn trace_parse_line(line: str) -> Option<TargetSpec> {
+    let a = trace_parse_file_line(line.clone())
+    if a is .Some(s) {
+        return .Some(s)
+    }
+    let b = trace_parse_paren_spec(line.clone())
+    if b is .Some(s) {
+        return .Some(s)
+    }
+    trace_parse_colon_line(line)
+}
+
+fn parse_trace_items(text: str) -> Vec<StdinItem> {
+    let items = Vec.new<StdinItem>()
+    let raw_lines = split_raw_lines(text)
+    let idx: u64 = 0
+    for li in 0..raw_lines.len() {
+        let cleaned = strip_ansi(strip_cr(raw_lines[li]))
+        let trim = cleaned.trim()
+        if trim.is_empty() {
+            continue
+        }
+        let parsed = trace_parse_line(trim.clone())
+        if parsed is .None {
+            continue
+        }
+        let spec = parsed ?? TargetSpec {}
+        let dup = false
+        for k in 0..items.len() {
+            let prev = items[k]
+            if prev.spec.path == spec.path && prev.spec.start == spec.start {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            continue
+        }
+        if idx >= 1000 {
+            break
+        }
+        let it = StdinItem {}
+        it.index = idx
+        it.spec = spec
+        items.push(it)
+        idx = idx + 1
+    }
+    items
+}
+
+fn outline_row(index: u64, rel: str, n: XNode) -> ReadRow {
+    let row = ReadRow {}
+    let range = "${n.start_line}-${n.end_line}"
+    let text = if !n.signature.is_empty() {
+        n.signature.clone()
+    } else {
+        "${n.kind} ${n.qname}"
+    }
+    row.entry_index = index
+    row.status = "ok".clone()
+    row.path = rel.clone()
+    row.requested = .Some(range.clone())
+    row.returned = .Some(range.clone())
+    row.unit_range = .Some(range.clone())
+    row.reason = .Some("outline".clone())
+    row.content = text.clone()
+    row.untrusted_repo_content = !text.is_empty()
+    row.source_complete = true
+    row
+}
+
+struct HistoryEntry {
+    pub hash: str = ""
+    pub author: str = ""
+    pub date: str = ""
+    pub subject: str = ""
+}
+
+struct HistoryRead {
+    pub ok: bool = false
+    pub timed_out: bool = false
+    pub entries: Vec<HistoryEntry> = Vec.new<HistoryEntry>()
+}
+
+fn read_history_entries(root: str, rel: str, start: u64, end: u64, limit: u64, timed: bool, deadline_ns: u64) -> HistoryRead needs { std.sys.Process } {
+    let res = HistoryRead {}
+    if timed && std.perf.now_ns() >= deadline_ns {
+        res.timed_out = true
+        return res
+    }
+    let probe_cmd = std.sys.command("git")
+    probe_cmd.cwd = root.clone()
+    probe_cmd.args.push("rev-parse".clone())
+    probe_cmd.args.push("--is-inside-work-tree".clone())
+    if timed {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            res.timed_out = true
+            return res
+        }
+        probe_cmd.timeout_ns = deadline_ns - now
+    }
+    let probe_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(probe_cmd)?)
+    } catch {
+        _ => .None
+    }
+    if probe_opt is .None {
+        if timed && std.perf.now_ns() >= deadline_ns {
+            res.timed_out = true
+        }
+        return res
+    }
+    let is_tree = if probe_opt is .Some(p) { p.stdout.trim() == "true" } else { false }
+    if !is_tree {
+        return res
+    }
+    if timed && std.perf.now_ns() >= deadline_ns {
+        res.timed_out = true
+        return res
+    }
+    let log_cmd = std.sys.command("git")
+    log_cmd.cwd = root.clone()
+    log_cmd.args.push("log".clone())
+    log_cmd.args.push("-L".clone())
+    log_cmd.args.push("${start},${end}:${rel}")
+    log_cmd.args.push("--no-patch".clone())
+    log_cmd.args.push("--format=%H%x09%an%x09%aI%x09%s".clone())
+    log_cmd.args.push("-n".clone())
+    log_cmd.args.push("${limit}")
+    if timed {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            res.timed_out = true
+            return res
+        }
+        log_cmd.timeout_ns = deadline_ns - now
+    }
+    let log_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(log_cmd)?)
+    } catch {
+        _ => .None
+    }
+    if log_opt is .None {
+        if timed && std.perf.now_ns() >= deadline_ns {
+            res.timed_out = true
+        }
+        return res
+    }
+    let log_stdout = if log_opt is .Some(lo) { lo.stdout.clone() } else { "".clone() }
+    let lines = split_raw_lines(log_stdout)
+    for li in 0..lines.len() {
+        if timed && std.perf.now_ns() >= deadline_ns {
+            res.timed_out = true
+            break
+        }
+        let line = strip_cr(lines[li])
+        if line.trim().is_empty() {
+            continue
+        }
+        let t1 = line.find("\t") catch { std.NotFound { .. } => line.len() }
+        if t1 >= line.len() {
+            continue
+        }
+        let t2 = line.find_from("\t", t1 + 1) catch { std.NotFound { .. } => line.len() }
+        if t2 >= line.len() {
+            continue
+        }
+        let t3 = line.find_from("\t", t2 + 1) catch { std.NotFound { .. } => line.len() }
+        if t3 >= line.len() {
+            continue
+        }
+        let raw_hash = line[0..t1]
+        let e = HistoryEntry {}
+        e.hash = if raw_hash.len() > 12 { raw_hash[0..12].clone() } else { raw_hash.clone() }
+        e.author = ctl_escape(line[t1 + 1..t2].clone())
+        e.date = ctl_escape(line[t2 + 1..t3].clone())
+        e.subject = ctl_escape(line[t3 + 1..line.len()].clone())
+        res.entries.push(e)
+    }
+    res.ok = true
+    res
+}
+
+fn history_json(items: Vec<HistoryEntry>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let h = items[i]
+        out.push("{\"hash\":")
+        out.push(json_str(h.hash))
+        out.push(",\"author\":")
+        out.push(json_str(h.author))
+        out.push(",\"date\":")
+        out.push(json_str(h.date))
+        out.push(",\"subject\":")
+        out.push(json_str(h.subject))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+fn history_text_plain(items: Vec<HistoryEntry>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        let h = items[i]
+        out.push("${h.hash}\t${h.author}\t${h.date}\t${h.subject}")
+    }
+    out
+}
+
+fn append_history_json(row_json: str, items: Vec<HistoryEntry>) -> str {
+    if row_json.len() == 0 {
+        return row_json.clone()
+    }
+    let out = row_json[0..row_json.len() - 1].clone()
+    out.push(",\"history\":")
+    out.push(history_json(items))
+    out.push("}")
+    out
+}
+
 fn parse_stdin_items(text: str) -> Vec<StdinItem> {
     let items = Vec.new<StdinItem>()
     let raw_lines = split_raw_lines(text)
@@ -1103,7 +1522,7 @@ fn emit_stats_read(o: Options, start_ns: u64) needs { std.sys.Stdio } fails { Er
     }
 }
 
-pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
     let started = std.perf.now_ns()
     let cd = ""
     if o.cache != "off" {
@@ -1111,6 +1530,9 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     }
     let fmt = if o.format is .Some(f) { "$f" } else { "tsv".clone() }
     let style = o.render
+    if o.outline && (o.stdin_mode || o.args.len() != 1) {
+        fail err_hint("INVALID_ARGS", "--outline requires a single path", "pass one file without a range")
+    }
     let batch = o.stdin_mode || o.args.len() > 1
     let base_warnings = o.config_warnings.clone()
     if batch {
@@ -1119,7 +1541,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             let stdin_cap: u64 = 16777216
             let sb = try { std.sys.Stdio.read_all_bytes(stdin_cap)? } catch { e => fail map_io(e) }
             let stext = try { sb.to_str()? } catch { _ => fail err_hint("ENCODING_ERROR", "stdin is not valid UTF-8", "pass UTF-8 selectors") }
-            let parsed = parse_stdin_items(stext)
+            let parsed = if o.trace { parse_trace_items(stext) } else { parse_stdin_items(stext) }
             for i in 0..parsed.len() {
                 items.push(parsed[i].clone())
             }
@@ -1145,6 +1567,12 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         let meta_truncated = false
         let hard_error = false
         let any_ok = false
+        let meta_skipped = SkipCounts {}
+        let seen_units = Vec.new<str>()
+        let read_opts = o.clone()
+        if o.trace {
+            read_opts.complete_unit = true
+        }
         for i in 0..items.len() {
             let it = items[i]
             if it.error is .Some(e) {
@@ -1161,34 +1589,48 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 meta_truncated = true
                 continue
             }
-            let outcome = read_one(root, o, it.spec.clone(), it.index, true, remaining, cd, false)
+            let outcome = read_one(root, read_opts, it.spec.clone(), it.index, true, remaining, cd, false)
             for wi in 0..outcome.warnings.len() {
                 base_warnings.push(outcome.warnings[wi].clone())
             }
+            if outcome.skipped.non_utf8 > 0 {
+                skip_add(mut meta_skipped, 9)
+            }
             let r = outcome.row
-            if r.status == "ok" {
-                any_ok = true
-                if r.truncated_by is .Some(tb) {
-                    if tb == "max_total_bytes" {
-                        budget_exhausted = true
-                        meta_truncated = true
-                    }
-                }
-                if outcome.consumed_bytes >= remaining {
-                    remaining = 0
+            let duplicate_trace = false
+            if o.trace && r.status == "ok" {
+                let key = "${r.path}|${r.returned ?? ""}"
+                if seen_units.contains(key.clone()) {
+                    duplicate_trace = true
                 } else {
-                    remaining = remaining - outcome.consumed_bytes
+                    seen_units.push(key)
                 }
-                if remaining == 0 && outcome.consumed_bytes > 0 {
-                    // Next non-empty entry will be marked max_total_bytes/skipped_budget.
+            }
+            if !duplicate_trace {
+                if r.status == "ok" {
+                    any_ok = true
+                    if r.truncated_by is .Some(tb) {
+                        if tb == "max_total_bytes" {
+                            budget_exhausted = true
+                            meta_truncated = true
+                        }
+                    }
+                    if outcome.consumed_bytes >= remaining {
+                        remaining = 0
+                    } else {
+                        remaining = remaining - outcome.consumed_bytes
+                    }
+                    if remaining == 0 && outcome.consumed_bytes > 0 {
+                        // Next non-empty entry will be marked max_total_bytes/skipped_budget.
+                    }
+                } else if r.status == "binary" || r.status == "range_oob" || r.status == "skipped_budget" || r.status == "error" {
+                    hard_error = true
                 }
-            } else if r.status == "binary" || r.status == "range_oob" || r.status == "skipped_budget" || r.status == "error" {
-                hard_error = true
+                if r.truncated {
+                    meta_truncated = true
+                }
+                rows.push(r)
             }
-            if r.truncated {
-                meta_truncated = true
-            }
-            rows.push(r)
         }
         let shown = rows.len()
         let total = items.len()
@@ -1203,7 +1645,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             omitted: 0,
             timed_out: false,
             stale: 0,
-            skipped: SkipCounts {},
+            skipped: meta_skipped,
             warnings: sort_dedup_warnings(base_warnings),
         }
         // CLI token budget for batch: convert rows that cross into empty truncated rows.
@@ -1276,6 +1718,15 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             write_stdout_read(out)?
         }
         emit_stats_read(o, started)?
+        if o.trace {
+            if any_ok {
+                return 0
+            }
+            if !hard_error {
+                return 1
+            }
+            return 2
+        }
         if hard_error {
             return 2
         }
@@ -1293,13 +1744,139 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if has_hash_sym && o.read_symbol is .Some(_) {
         fail err_hint("INVALID_ARGS", "Cannot combine path#symbol with --symbol", "use one symbol selector")
     }
-    if sym_mode || o.signature_only || o.with_callers || o.with_callees {
-        if o.signature_only && !sym_mode {
-            let probe_spec = parse_selector(raw_target.clone())?
-            if probe_spec.kind == "line" || probe_spec.kind == "range" {
-                fail err_hint("INVALID_ARGS", "--signature-only cannot be combined with an exact line range", "use path#symbol or --symbol NAME")
+    if o.signature_only && !sym_mode {
+        fail err_hint("INVALID_ARGS", "--signature-only requires #SYM or --symbol (use --outline to list symbols)", "use path#symbol, --symbol NAME, or --outline")
+    }
+    if o.outline {
+        if sym_mode {
+            fail err_hint("INVALID_ARGS", "--outline cannot be combined with a symbol selector", "use --outline on a file path")
+        }
+        if raw_target.contains("#") {
+            fail err_hint("INVALID_ARGS", "--outline cannot be combined with path#symbol", "use --outline on a file path")
+        }
+        let spec0 = parse_selector(raw_target.clone())?
+        if spec0.kind != "whole" {
+            fail err_hint("INVALID_ARGS", "--outline takes a whole file path, not a range", "drop :range or use read by range")
+        }
+        let rt = resolve_target(root, spec0.path.clone(), o)
+        if rt.escape {
+            fail err_hint("PATH_ESCAPE", "Path escapes --root: ${spec0.path}", "use a path inside the repository")
+        }
+        if rt.denied {
+            fail err_hint("PERMISSION_DENIED", "Permission denied: ${spec0.path}", "")
+        }
+        if rt.special {
+            fail err_hint("SPECIAL_FILE", "Not a regular file: ${spec0.path}", "pass a regular text file")
+        }
+        if rt.not_found {
+            fail err_hint("PATH_NOT_FOUND", "Path not found: ${spec0.path}", "check the path and --root")
+        }
+        let lang = extension_lang(rt.rel)
+        if !tier1_lang(lang.clone()) {
+            fail err_hint("UNSUPPORTED_LANG", "read --outline does not support ${rt.rel} ($lang)", "use grep --scope or read by range")
+        }
+        let so = stat_safe(rt.abs)
+        if !so.ok {
+            if so.denied {
+                fail err_hint("PERMISSION_DENIED", "Permission denied: ${spec0.path}", "")
+            }
+            fail err_hint("PATH_NOT_FOUND", "Path not found: ${spec0.path}", "check the path and --root")
+        }
+        if !o.force && so.stat.len > o.max_file_bytes {
+            fail err_hint("RESOURCE_LIMIT", "File exceeds max_file_bytes (${so.stat.len} bytes)", "use --force or --max-file-bytes N")
+        }
+        let outline_cap = if o.force { o.max_bytes } else { o.max_file_bytes }
+        let sp = spool_file(rt.abs, outline_cap)
+        if !sp.ok {
+            if sp.permission_denied || sp.denied {
+                fail err_hint("PERMISSION_DENIED", "Permission denied: ${spec0.path}", "")
+            }
+            if sp.special {
+                fail err_hint("SPECIAL_FILE", "Not a regular file: ${spec0.path}", "pass a regular text file")
+            }
+            if sp.not_found {
+                fail err_hint("PATH_NOT_FOUND", "Path not found: ${spec0.path}", "check the path and --root")
+            }
+            fail err_hint("INTERNAL_ERROR", "Failed to read ${spec0.path}", "check file permissions")
+        }
+        let src = decode_source(sp.data.view_of())
+        let outline_skipped = SkipCounts {}
+        if src.fallback {
+            base_warnings.push("fallback:encoding".clone())
+            if src.encoding == "fallback" {
+                skip_add(mut outline_skipped, 9)
             }
         }
+        if src.binary {
+            fail err_hint("BINARY_FILE", "Binary file rejected: ${spec0.path}", "binary files are never lossy-decoded")
+        }
+        let extracted = extract_tier1(rt.rel.clone(), lang.clone(), src.text)
+        let total_nodes = extracted.nodes.len()
+        let capped = total_nodes > o.ast_budget_nodes
+        let keep_n = if capped { o.ast_budget_nodes } else { total_nodes }
+        if capped {
+            base_warnings.push("cap_reached:ast_budget".clone())
+        }
+        let rows = Vec.new<ReadRow>()
+        for i in 0..keep_n {
+            rows.push(outline_row(i, rt.rel.clone(), extracted.nodes[i].clone()))
+        }
+        let meta = OutputMeta {
+            command: "read".clone(),
+            mode: "entries".clone(),
+            completed: true,
+            total: .Some(total_nodes),
+            shown: rows.len(),
+            omitted: total_nodes - rows.len(),
+            files_scanned: 1,
+            truncated: capped,
+            timed_out: false,
+            stale: 0,
+            skipped: outline_skipped,
+            warnings: sort_dedup_warnings(base_warnings),
+        }
+        if fmt == "jsonl" {
+            let out = ""
+            for i in 0..rows.len() {
+                out.push(read_row_json(rows[i]))
+                out.push("\n")
+            }
+            out.push(meta_record_jsonl(meta))
+            out.push("\n")
+            write_stdout_read(out)?
+        } else if fmt == "tsv" {
+            let out = ""
+            for i in 0..rows.len() {
+                out.push(read_row_tsv(rows[i]))
+                out.push("\n")
+            }
+            if out.len() > 0 {
+                write_stdout_read(out)?
+            }
+            let err = "# meta: "
+            err.push(meta_json(meta))
+            err.push("\n")
+            write_stderr_read(err)?
+        } else if style == "grammar" {
+            let out = ""
+            for i in 0..rows.len() {
+                let r = rows[i]
+                let range = r.unit_range ?? ""
+                out.push("@${r.path}:${range} ${r.content}\n")
+            }
+            out.push(footer_text(meta, style))
+            out.push("\n")
+            write_stdout_read(out)?
+        } else {
+            let out = render_read_batch_text(rows, o.raw, style)
+            out.push(footer_text(meta, style))
+            out.push("\n")
+            write_stdout_read(out)?
+        }
+        emit_stats_read(o, started)?
+        return 0
+    }
+    if sym_mode || o.with_callers || o.with_callees {
         let target_path = if has_hash_sym { raw_target[0..hash_pos].clone() } else { raw_target.clone() }
         let sym_name = if has_hash_sym {
             raw_target[hash_pos + 1..raw_target.len()].clone()
@@ -1384,6 +1961,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             if outcome.error is .Some(e) {
                 fail e
             }
+            let skipped_meta = outcome.skipped
             let row = outcome.row
             for wi in 0..outcome.warnings.len() { base_warnings.push(outcome.warnings[wi].clone()) }
             if o.signature_only {
@@ -1410,6 +1988,25 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             if o.with_callers || o.with_callees {
                 row.edge_annotations = graph_edge_annotations_for_node(g.clone(), wid.clone(), o.clone(), n_idx, o.with_callers, o.with_callees)
             }
+            let history_ok = false
+            let history_timed_out = false
+            let hist_items = Vec.new<HistoryEntry>()
+            if o.history is .Some(limit_n) {
+                let history_timed = o.timeout_ms > 0
+                let deadline_ns = if history_timed { started + o.timeout_ms * 1000000 } else { 0 }
+                let hres = read_history_entries(root.clone(), nf.rel_path.clone(), n.unit_start_line, n.end_line, limit_n, history_timed, deadline_ns)
+                if hres.timed_out {
+                    history_timed_out = true
+                }
+                if hres.ok {
+                    history_ok = true
+                    for hi in 0..hres.entries.len() {
+                        hist_items.push(hres.entries[hi].clone())
+                    }
+                } else if !hres.timed_out {
+                    base_warnings.push("history_unavailable:not_a_git_repo".clone())
+                }
+            }
             let meta = OutputMeta {
                 command: "read".clone(),
                 mode: "entries".clone(),
@@ -1419,19 +2016,31 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 files_scanned: 1,
                 truncated: row.truncated,
                 omitted: 0,
-                timed_out: false,
+                timed_out: history_timed_out,
                 stale: lg.stale,
-                skipped: SkipCounts {},
+                skipped: skipped_meta,
                 warnings: sort_dedup_warnings(base_warnings),
             }
             if fmt == "jsonl" {
-                let out = read_row_json(row)
+                let out = ""
+                let rj = read_row_json(row)
+                if history_ok {
+                    out.push(append_history_json(rj, hist_items.clone()))
+                } else {
+                    out.push(rj)
+                }
                 out.push("\n")
                 out.push(meta_record_jsonl(meta))
                 out.push("\n")
                 write_stdout_read(out)?
             } else if fmt == "tsv" {
                 let out = read_row_tsv(row)
+                if history_ok {
+                    out.push("\t")
+                    if hist_items.len() > 0 {
+                        out.push(ctl_escape(wrap_untrusted(history_text_plain(hist_items.clone()))))
+                    }
+                }
                 out.push("\n")
                 write_stdout_read(out)?
                 let err = "# meta: "
@@ -1440,6 +2049,10 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 write_stderr_read(err)?
             } else {
                 let out = render_read_single_text(row, style, o.raw)
+                if history_ok && hist_items.len() > 0 {
+                    out.push(wrap_untrusted(history_text_plain(hist_items.clone())))
+                    out.push("\n")
+                }
                 out.push(footer_text(meta, style))
                 out.push("\n")
                 if !o.no_hints && !o.quiet {
@@ -1459,6 +2072,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if outcome.error is .Some(e) {
         fail e
     }
+    let skipped_meta = outcome.skipped
     let row = outcome.row
     if o.with_callers || o.with_callees {
         let lg = graph_load_for_query(o.clone(), root.clone())?
@@ -1482,7 +2096,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         omitted: 0,
         timed_out: false,
         stale: 0,
-        skipped: SkipCounts {},
+        skipped: skipped_meta,
         warnings: sort_dedup_warnings(base_warnings),
     }
     if o.budget is .Some(b) {

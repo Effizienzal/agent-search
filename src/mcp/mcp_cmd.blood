@@ -11,7 +11,7 @@ namespace agent_search
 // ---------------------------------------------------------------------------
 
 pub const MCP_SERVER_NAME: str = "agent-search"
-pub const MCP_SERVER_VERSION: str = "1.0.2"
+pub const MCP_SERVER_VERSION: str = "1.0.3"
 pub const MCP_DEFAULT_PROTOCOL: str = "2025-06-18"
 pub const MCP_MAX_STDIN_BYTES: u64 = 16777216
 
@@ -55,26 +55,26 @@ fn common_root_prop() -> str {
 fn input_schema_glob() -> str {
     let out = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Single glob pattern, e.g. '**/*.ts'.\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Glob patterns; omit for all files.\"},"
     out.push(common_root_prop())
-    out.push(",\"depth\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}],\"description\":\"Max depth or range, e.g. 2 or '1..3'.\"},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"metadata\":{\"type\":\"boolean\"},\"tree_summary\":{\"type\":\"boolean\"},\"exhaustive\":{\"type\":\"boolean\"},\"sort\":{\"type\":\"string\",\"enum\":[\"path\",\"mtime\",\"size\",\"none\"]},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1},\"cache\":{\"type\":\"string\",\"enum\":[\"auto\",\"read-only\",\"off\"]}},\"additionalProperties\":false}")
+    out.push(",\"depth\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}],\"description\":\"Max depth or range, e.g. 2 or '1..3'.\"},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"metadata\":{\"type\":\"boolean\"},\"tree_summary\":{\"type\":\"boolean\"},\"tokens\":{\"type\":\"boolean\"},\"exhaustive\":{\"type\":\"boolean\"},\"sort\":{\"type\":\"string\",\"enum\":[\"path\",\"mtime\",\"size\",\"none\"]},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1},\"spill\":{\"type\":\"string\",\"enum\":[\"auto\",\"off\"]},\"code_only\":{\"type\":\"boolean\"},\"docs_only\":{\"type\":\"boolean\"},\"cache\":{\"type\":\"string\",\"enum\":[\"auto\",\"read-only\",\"off\"]}},\"additionalProperties\":false}")
     out
 }
 
 fn input_schema_read() -> str {
     let out = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, optionally PATH:START-END.\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Batch of PATH[:RANGE] selectors.\"},\"range\":{\"type\":\"string\",\"description\":\"Line range START-END for path, e.g. '10-42'.\"},"
     out.push(common_root_prop())
-    out.push(",\"around\":{\"type\":\"integer\",\"minimum\":0},\"complete_unit\":{\"type\":\"boolean\"},\"raw\":{\"type\":\"boolean\"},\"metadata\":{\"type\":\"boolean\"},\"expect_hash\":{\"type\":\"string\"},\"delta_from\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"max_file_bytes\":{\"type\":\"integer\",\"minimum\":0},\"max_bytes\":{\"type\":\"integer\",\"minimum\":0},\"max_lines\":{\"type\":\"integer\",\"minimum\":0},\"max_line_chars\":{\"type\":\"integer\",\"minimum\":0},\"max_total_bytes\":{\"type\":\"integer\",\"minimum\":0},\"cache\":{\"type\":\"string\",\"enum\":[\"auto\",\"read-only\",\"off\"]}},\"additionalProperties\":false}")
+    out.push(",\"around\":{\"type\":\"integer\",\"minimum\":0},\"complete_unit\":{\"type\":\"boolean\"},\"raw\":{\"type\":\"boolean\"},\"trace\":{\"type\":\"boolean\"},\"outline\":{\"type\":\"boolean\"},\"history\":{\"type\":\"integer\",\"minimum\":1},\"metadata\":{\"type\":\"boolean\"},\"expect_hash\":{\"type\":\"string\"},\"delta_from\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"max_file_bytes\":{\"type\":\"integer\",\"minimum\":0},\"max_bytes\":{\"type\":\"integer\",\"minimum\":0},\"max_lines\":{\"type\":\"integer\",\"minimum\":0},\"max_line_chars\":{\"type\":\"integer\",\"minimum\":0},\"max_total_bytes\":{\"type\":\"integer\",\"minimum\":0},\"cache\":{\"type\":\"string\",\"enum\":[\"auto\",\"read-only\",\"off\"]}},\"additionalProperties\":false}")
     out
 }
 
 fn input_schema_grep() -> str {
-    let out = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex by default; use fixed=true for a literal.\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional path/file operands.\"},"
+    let out = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex by default; use fixed=true for a literal.\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Multiple -e patterns (OR).\"},\"patterns_file\":{\"type\":\"string\",\"description\":\"Read -e patterns from file (one per line).\"},\"spill\":{\"type\":\"string\",\"enum\":[\"auto\",\"off\"]},\"code_only\":{\"type\":\"boolean\"},\"docs_only\":{\"type\":\"boolean\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional path/file operands.\"},"
     out.push(common_root_prop())
     out.push(",\"fixed\":{\"type\":\"boolean\"},\"regex\":{\"type\":\"boolean\"},\"smart_case\":{\"type\":\"boolean\"},\"ignore_case\":{\"type\":\"boolean\"},\"word\":{\"type\":\"boolean\"},\"scope\":{\"type\":\"boolean\"},\"kind\":{\"type\":\"boolean\"},\"counts\":{\"type\":\"boolean\"},\"path\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"exclude\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"level\":{\"type\":\"string\",\"enum\":[\"location\",\"snippet\",\"full\"]},\"metadata\":{\"type\":\"boolean\"},\"sort\":{\"type\":\"string\",\"enum\":[\"path\",\"none\"]},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"per_file\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
     out
 }
 
 fn input_schema_find() -> str {
-    let out = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Bare intent words, e.g. 'session expires logout'.\"},\"name\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"path\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"exclude\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"size\":{\"type\":\"string\"},\"depth\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]},\"empty\":{\"type\":\"boolean\"},\"nonempty\":{\"type\":\"boolean\"},\"changed\":{\"type\":\"boolean\"},\"modified_since\":{\"type\":\"string\"},\"content\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"regex\":{\"type\":\"boolean\"},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"metadata\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1},\"impact_of\":{\"type\":\"string\"},\"reachable_from\":{\"type\":\"string\"},\"has_symbol\":{\"type\":\"string\"},"
+    let out = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Bare intent words, e.g. 'session expires logout'.\"},\"name\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"path\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"exclude\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"type\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"ext\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"size\":{\"type\":\"string\"},\"depth\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]},\"empty\":{\"type\":\"boolean\"},\"nonempty\":{\"type\":\"boolean\"},\"changed\":{\"type\":\"boolean\"},\"modified_since\":{\"type\":\"string\"},\"content\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"regex\":{\"type\":\"boolean\"},\"hidden\":{\"type\":\"boolean\"},\"no_ignore\":{\"type\":\"boolean\"},\"follow\":{\"type\":\"boolean\"},\"metadata\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\",\"minimum\":0},\"budget\":{\"type\":\"integer\",\"minimum\":0},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1},\"impact_of\":{\"type\":\"string\"},\"reachable_from\":{\"type\":\"string\"},\"has_symbol\":{\"type\":\"string\"},\"spill\":{\"type\":\"string\",\"enum\":[\"auto\",\"off\"]},\"code_only\":{\"type\":\"boolean\"},\"docs_only\":{\"type\":\"boolean\"},"
     out.push(common_root_prop())
     out.push("},\"additionalProperties\":false}")
     out
@@ -268,7 +268,11 @@ fn build_glob_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fa
         out.push("$n")
     }
     push_bool_flag(mut out, c, "tree_summary", "--tree-summary")?
+    push_bool_flag(mut out, c, "tokens", "--tokens")?
     push_bool_flag(mut out, c, "exhaustive", "--exhaustive")?
+    push_str_flag(mut out, c, "spill", "--spill")?
+    push_bool_flag(mut out, c, "code_only", "--code-only")?
+    push_bool_flag(mut out, c, "docs_only", "--docs-only")?
     push_list_flags(mut out, c, "exclude", "--exclude")?
     push_list_flags(mut out, c, "ext", "--ext")?
     push_list_flags(mut out, c, "type", "--type")?
@@ -291,6 +295,12 @@ fn build_read_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fa
     push_common_root(mut out, c, default_root)?
     push_bool_flag(mut out, c, "complete_unit", "--complete-unit")?
     push_bool_flag(mut out, c, "raw", "--raw")?
+    push_bool_flag(mut out, c, "trace", "--trace")?
+    push_bool_flag(mut out, c, "outline", "--outline")?
+    let hist = arg_u64(c, "history")?
+    if hist is .Some(n) {
+        out.push("--history=$n")
+    }
     push_bool_flag(mut out, c, "force", "--force")?
     push_u64_flag(mut out, c, "around", "--around")?
     push_u64_flag(mut out, c, "budget", "--budget")?
@@ -353,11 +363,26 @@ fn build_grep_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fa
     push_list_flags(mut out, c, "type", "--type")?
     push_list_flags(mut out, c, "ext", "--ext")?
     push_u64_flag(mut out, c, "per_file", "--per-file")?
+    push_str_flag(mut out, c, "spill", "--spill")?
+    push_str_flag(mut out, c, "patterns_file", "--patterns-file")?
+    push_bool_flag(mut out, c, "code_only", "--code-only")?
+    push_bool_flag(mut out, c, "docs_only", "--docs-only")?
+    let has_patterns_file = arg_str(c, "patterns_file")?
+    let pat = arg_str(c, "pattern")?
+    let multi = arg_str_list(c, "patterns")?
+    for i in 0..multi.len() {
+        out.push("-e".clone())
+        out.push(multi[i].clone())
+    }
+    let uses_pattern_flags = multi.len() > 0 || has_patterns_file is .Some(_)
+    if uses_pattern_flags && pat is .Some(p) {
+        out.push("-e".clone())
+        out.push(p.clone())
+    }
     out.push("--format=jsonl".clone())
     out.push("--".clone())
-    let pat = arg_str(c, "pattern")?
-    if pat is .Some(p) {
-        out.push(p)
+    if !uses_pattern_flags && pat is .Some(p) {
+        out.push(p.clone())
     }
     let paths = arg_str_list(c, "paths")?
     for i in 0..paths.len() {
@@ -392,6 +417,9 @@ fn build_find_args(c: std.json.Cursor, default_root: Option<str>) -> Vec<str> fa
     push_str_flag(mut out, c, "impact_of", "--impact-of")?
     push_str_flag(mut out, c, "reachable_from", "--reachable-from")?
     push_str_flag(mut out, c, "has_symbol", "--has-symbol")?
+    push_str_flag(mut out, c, "spill", "--spill")?
+    push_bool_flag(mut out, c, "code_only", "--code-only")?
+    push_bool_flag(mut out, c, "docs_only", "--docs-only")?
     out.push("--format=jsonl".clone())
     out.push("--".clone())
     let q = arg_str(c, "query")?

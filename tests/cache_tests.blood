@@ -7,11 +7,18 @@ fn cache_run_cache_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std
     run_cache(move o, root)?
 }
 
-fn cache_run_read_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+fn cache_run_read_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
     let o = parse_args(args)?
     validate_command(o)?
     finalize_options(mut o, false)?
     run_read(move o, root)?
+}
+
+fn cache_run_glob_args(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_glob(move o, root)?
 }
 
 fn cache_cap_clear() needs { std.sys.Stdio.CaptureControl } {
@@ -49,7 +56,7 @@ test "cache status clear empty and argument validation" {
         let rc2 = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "tsv"], "/repo")?
         assert rc2 == 0
         let out2 = cache_cap_out()?
-        assert out2 == "/cache\t0\t0\t-\n"
+        assert out2 == "/cache\t0\t0\t-\t0\t0\n"
         assert cache_cap_err()?.starts_with("# meta: {")
         cache_cap_clear()
 
@@ -90,7 +97,7 @@ test "cache status clear empty and argument validation" {
 }
 
 test "cache status prune and clear track delta entries" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/a.txt", std.bytes.of_str("line1\nline2\nline3\n"))?
 
@@ -195,5 +202,116 @@ test "cache status prune and clear track delta entries" {
         assert rr3 == 0
         assert cache_cap_out()?.contains("\"delta_reason\":\"token_unknown\"")
         assert std.sys.Fs.exists(bad_file)? == false
+    }
+}
+
+test "cache status reports spill files and clear removes them" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.make_dir_all("/cache/spill")?
+        std.sys.Fs.write("/cache/spill/glob-abc.jsonl", std.bytes.of_str("abc"))?
+
+        let rc = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cache_cap_out()?
+        assert out.contains("\"entries\":1")
+        assert out.contains("\"spill_entries\":1")
+        assert out.contains("\"spill_bytes\":3")
+        cache_cap_clear()
+
+        let rct = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "tsv"], "/repo")?
+        assert rct == 0
+        let outt = cache_cap_out()?
+        assert outt.starts_with("/cache\t3\t1\t")
+        assert outt.ends_with("\t1\t3\n")
+        cache_cap_clear()
+
+        let rcx = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "text"], "/repo")?
+        assert rcx == 0
+        assert cache_cap_out()?.contains("/cache bytes=3 entries=1 oldest_ns=")
+        assert cache_cap_out()?.contains("spill_entries=1 spill_bytes=3")
+        cache_cap_clear()
+
+        let rcc = cache_run_cache_args(["cache", "clear", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rcc == 0
+        let outc = cache_cap_out()?
+        assert outc.contains("\"type\":\"cache_clear\"")
+        assert outc.contains("\"removed\":1")
+        assert outc.contains("\"freed_bytes\":3")
+        assert std.sys.Fs.exists("/cache/spill/glob-abc.jsonl")? == false
+        cache_cap_clear()
+    }
+}
+
+test "glob tree summary tokens and sort size" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src/sub")?
+        std.sys.Fs.make_dir_all("/repo/docs")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("1234567890"))?
+        std.sys.Fs.write("/repo/src/b.ts", std.bytes.of_str("1234"))?
+        std.sys.Fs.write("/repo/src/sub/c.ts", std.bytes.of_str("1234567"))?
+        std.sys.Fs.write("/repo/docs/big.ts", std.bytes.of_str("0123456789012345678901234567890123456789"))?
+
+        let rc = cache_run_glob_args(["glob", "**/*.ts", "--root", "/repo", "--format", "jsonl", "--tree-summary", "--tokens", "--cache", "off"], "/repo")?
+        assert rc == 0
+        let out = cache_cap_out()?
+        assert out.contains("{\"v\":1,\"type\":\"glob_tree\",\"path\":\"src\",\"files\":3,\"bytes\":21,\"tokens_est\":6,")
+        assert out.contains("{\"v\":1,\"type\":\"glob_tree\",\"path\":\"src/sub\",\"files\":1,\"bytes\":7,\"tokens_est\":2,")
+        assert out.contains("{\"v\":1,\"type\":\"glob_tree\",\"path\":\"docs\",\"files\":1,\"bytes\":40,\"tokens_est\":10,")
+        cache_cap_clear()
+
+        let rcs = cache_run_glob_args(["glob", "**/*.ts", "--root", "/repo", "--format", "jsonl", "--tree-summary", "--sort", "size", "--cache", "off"], "/repo")?
+        assert rcs == 0
+        let outs = cache_cap_out()?
+        let idocs = outs.find("\"path\":\"docs\"") catch { std.NotFound { .. } => 99999 }
+        let isrc = outs.find("\"path\":\"src\"") catch { std.NotFound { .. } => 99999 }
+        let isub = outs.find("\"path\":\"src/sub\"") catch { std.NotFound { .. } => 99999 }
+        assert idocs < isrc
+        assert isrc < isub
+        cache_cap_clear()
+
+        let rcn = cache_run_glob_args(["glob", "**/*.ts", "--root", "/repo", "--format", "jsonl", "--tree-summary", "--cache", "off"], "/repo")?
+        assert rcn == 0
+        let outn = cache_cap_out()?
+        assert outn.contains("\"tokens_est\":0")
+        cache_cap_clear()
+    }
+}
+
+test "glob truncation spill auto and off" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src/sub")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("1234567890"))?
+        std.sys.Fs.write("/repo/src/b.ts", std.bytes.of_str("1234"))?
+        std.sys.Fs.write("/repo/src/sub/c.ts", std.bytes.of_str("1234567"))?
+
+        let rc = cache_run_glob_args(["glob", "**/*.ts", "--root", "/repo", "--format", "jsonl", "--sort", "size", "--limit", "1", "--spill", "auto", "--cache", "auto", "--cache-dir", "/cache"], "/repo")?
+        assert rc == 0
+        let out = cache_cap_out()?
+        assert out.contains("\"truncated\":true")
+        assert out.contains("\"spill_path\":\"/cache/spill/glob-")
+        assert out.contains("\"spill_bytes\":")
+        cache_cap_clear()
+
+        let listed = std.sys.Fs.list("/cache/spill")?
+        assert listed.len() == 1
+        let nome = listed[0].name
+        let fpath = "/cache/spill/$nome"
+        let content = std.sys.Fs.read_text(fpath)?
+        assert content.contains("src/a.ts")
+        assert content.contains("src/b.ts")
+        assert content.contains("src/sub/c.ts")
+
+        let rcs = cache_run_cache_args(["cache", "status", "--root", "/repo", "--cache-dir", "/cache", "--format", "jsonl"], "/repo")?
+        assert rcs == 0
+        assert cache_cap_out()?.contains("\"spill_entries\":1")
+        cache_cap_clear()
+
+        let rc2 = cache_run_glob_args(["glob", "**/*.ts", "--root", "/repo", "--format", "jsonl", "--sort", "size", "--limit", "1", "--spill", "off", "--cache", "auto", "--cache-dir", "/cache_off"], "/repo")?
+        assert rc2 == 0
+        let out2 = cache_cap_out()?
+        assert !out2.contains("spill_path")
+        assert std.sys.Fs.exists("/cache_off/spill")? == false
+        cache_cap_clear()
     }
 }

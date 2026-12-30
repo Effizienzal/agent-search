@@ -208,7 +208,7 @@ test "output meta and tsv shape" {
     assert mj.contains("\"command\":\"glob\"")
     assert mj.contains("\"completed\":true")
     assert mj.contains("\"total\":2")
-    assert mj.contains("\"skipped_counts\":{\"ignored\":1,\"hidden\":2,\"binary\":0,\"generated\":0,\"too_large\":0,\"permission_denied\":0,\"sensitive\":0}")
+    assert mj.contains("\"skipped_counts\":{\"ignored\":1,\"hidden\":2,\"binary\":0,\"generated\":0,\"too_large\":0,\"permission_denied\":0,\"sensitive\":0,\"minified\":0,\"non_utf8\":0,\"parse_error\":0}")
     let ml = meta_record_jsonl(m)
     assert ml.starts_with("{\"v\":1,\"type\":\"meta\",\"command\":\"glob\"")
     let row = ReadRow {}
@@ -216,5 +216,37 @@ test "output meta and tsv shape" {
     assert rtsv.starts_with("0\tok\t\t-\t-\tfalse\tfalse\tnone\t-\t-\t-\tfalse\tfalse\tnone\tfalse\t-")
     let row2 = ReadRow { content: "a".clone() }
     assert read_row_tsv(row2).ends_with("\tfalse\t-\t-\t-\t-\t-\t-\t-\t-")
+}
+
+test "presets code-only docs-only expand and explicit filters win" {
+    let code = parse_args(["grep", "x", "--code-only"])?
+    assert code.code_only
+    assert !code.docs_only
+    assert code.ext_filter.len() > 0
+    assert code.ext_filter[0] == "ts"
+    assert code.exclude.len() > 0
+
+    let docs = parse_args(["glob", "--docs-only"])?
+    assert docs.docs_only
+    assert docs.ext_filter.len() == 5
+    assert docs.ext_filter[0] == "md"
+    assert docs.ext_filter[1] == "mdx"
+    assert docs.exclude.len() == 0
+
+    let both = try {
+        let _ = parse_args(["grep", "x", "--code-only", "--docs-only"])?
+        "NONE".clone()
+    } catch { e => e.code.clone() }
+    assert both == "INVALID_ARGS"
+
+    let ext_win = parse_args(["grep", "x", "--code-only", "--ext", "md"])?
+    assert ext_win.ext_filter.len() == 1
+    assert ext_win.ext_filter[0] == "md"
+    assert ext_win.exclude.len() == 0
+
+    let type_win = parse_args(["grep", "x", "--docs-only", "--type", "ts"])?
+    assert type_win.type_filter.len() == 1
+    assert type_win.type_filter[0] == "ts"
+    assert type_win.ext_filter.len() == 0
 }
 

@@ -94,7 +94,7 @@ checks = [
     ("README tags graph and mcp as [optional]", "# [optional] Structural CodeGraph" in readme and "# [optional] Stdio MCP" in readme),
     ("README notes native CLI preferred over mcp", "Prefer the native CLI when shell or Code Mode is available." in readme),
     ("README specifies --metadata for ;meta=", "`--metadata`" in readme and ";meta=..." in readme),
-    ("README specifies trailing meta record for schema", 'schema:"1.0.2"' in readme and '"type":"meta"' in readme),
+    ("README specifies trailing meta record for schema", 'schema:"1.0.3"' in readme and '"type":"meta"' in readme),
     ("README documents # cliffs: on stderr", "# cliffs:" in readme and "stderr" in readme),
     ("README documents exit codes 0/1/2", "## Exit codes" in readme and "`0`:" in readme and "`1`:" in readme and "`2`:" in readme),
     ("README documents pre-alpha and find provisional", "pre-alpha" in readme and "provisional" in readme),
@@ -209,11 +209,14 @@ run_expect() {
 run_expect 0 "grep validateSession" "$BIN" grep "validateSession" --cache-dir "$CACHE_DIR"
 run_expect 0 "grep -E fn\\s+parse --type rust --snippet" "$BIN" grep -E "fn\s+parse" --type rust --snippet --cache-dir "$CACHE_DIR"
 run_expect 0 "grep -E function\\s+validate --type ts --snippet" "$BIN" grep -E "function\s+validate" --type ts --snippet --cache-dir "$CACHE_DIR"
+run_expect 0 "grep -e validateSession -e parseConfig" "$BIN" grep -e "validateSession" -e "parseConfig" --cache-dir "$CACHE_DIR"
 run_expect 0 "glob **/*.ts --depth ..3" "$BIN" glob "**/*.ts" --depth ..3 --cache-dir "$CACHE_DIR"
 run_expect 0 "glob --tree-summary" "$BIN" glob --tree-summary --cache-dir "$CACHE_DIR"
+run_expect 0 "glob --tree-summary --tokens" "$BIN" glob --tree-summary --tokens --cache-dir "$CACHE_DIR"
 run_expect 0 "read src/main.ts:10-40" "$BIN" read src/main.ts:10-40 --cache-dir "$CACHE_DIR"
 run_expect 0 "read src/main.ts:15 --complete-unit" "$BIN" read src/main.ts:15 --complete-unit --cache-dir "$CACHE_DIR"
 run_expect 0 "read src/main.ts:15 --around 2" "$BIN" read src/main.ts:15 --around 2 --cache-dir "$CACHE_DIR"
+run_expect 0 "read src/main.ts --outline" "$BIN" read src/main.ts --outline --cache-dir "$CACHE_DIR"
 run_expect 2 "read without :LINE rejected" "$BIN" read src/main.ts --complete-unit --cache-dir "$CACHE_DIR"
 run_expect 0 "read --stdin < paths.txt" sh -c "'$BIN' read --stdin --cache-dir '$CACHE_DIR' < paths.txt"
 run_expect 0 "find session expiry --type ts" "$BIN" find session expiry --type ts --cache-dir "$CACHE_DIR"
@@ -308,12 +311,30 @@ if tests_dir.is_dir():
                 rel = p.relative_to(root)
                 errors.append(f"{rel}:{lineno}: raw path interpolation in JSON/TOML string (use json_str())")
 
-# 6d. Installer CLI drift checks.
+# 6d. Installer CLI drift checks + canonical skill bundle.
+if not (root / "skills" / "ags" / "SKILL.md").is_file():
+    errors.append("skills/ags/SKILL.md: missing canonical tracked skill file for release archives")
 
-for args, label in ((["--help"], "install.sh --help"), (["--dry-run"], "install.sh --dry-run")):
+for args, label in (
+    (["--help"], "install.sh --help"),
+    (["--dry-run"], "install.sh --dry-run"),
+    (["--dry-run", "--no-install-skill", "--no-agents-md"], "install.sh --dry-run --no-install-skill --no-agents-md"),
+    (["--dry-run", "--install-skill", "--update-agents-md"], "install.sh --dry-run --install-skill --update-agents-md"),
+):
     proc = subprocess.run(["sh", str(root / "install.sh"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         errors.append(f"{label}: exited {proc.returncode}: {proc.stderr.strip()}")
+    if "--dry-run" in args:
+        if "--no-install-skill" in args and "install_skill: 0" not in proc.stdout:
+            errors.append(f"{label}: expected 'install_skill: 0'")
+        elif "--no-install-skill" not in args and "install_skill: 1" not in proc.stdout:
+            errors.append(f"{label}: expected default 'install_skill: 1'")
+        if "--no-agents-md" in args and "agents_md: no" not in proc.stdout:
+            errors.append(f"{label}: expected 'agents_md: no'")
+        elif "--update-agents-md" in args and "agents_md: yes" not in proc.stdout:
+            errors.append(f"{label}: expected 'agents_md: yes'")
+        elif "--no-agents-md" not in args and "--update-agents-md" not in args and "agents_md: ask" not in proc.stdout:
+            errors.append(f"{label}: expected default 'agents_md: ask'")
 
 if errors:
     sys.exit("\n".join(errors))

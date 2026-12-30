@@ -117,14 +117,16 @@ pub struct OutputMeta {
     pub did_you_mean: Vec<str> = Vec.new<str>()
     pub cliffs: Option<str> = .None
     pub facets: Option<str> = .None
+    pub spill_path: Option<str> = .None
+    pub spill_bytes: u64 = 0
 }
 
 pub fn skip_json(c: SkipCounts) -> str {
-    "{\"ignored\":${c.ignored},\"hidden\":${c.hidden},\"binary\":${c.binary},\"generated\":${c.generated},\"too_large\":${c.too_large},\"permission_denied\":${c.permission_denied},\"sensitive\":${c.sensitive}}"
+    "{\"ignored\":${c.ignored},\"hidden\":${c.hidden},\"binary\":${c.binary},\"generated\":${c.generated},\"too_large\":${c.too_large},\"permission_denied\":${c.permission_denied},\"sensitive\":${c.sensitive},\"minified\":${c.minified},\"non_utf8\":${c.non_utf8},\"parse_error\":${c.parse_error}}"
 }
 
 pub fn skip_text(c: SkipCounts) -> str {
-    "ignored=${c.ignored},hidden=${c.hidden},binary=${c.binary},generated=${c.generated},too_large=${c.too_large},permission_denied=${c.permission_denied},sensitive=${c.sensitive}"
+    "ignored=${c.ignored},hidden=${c.hidden},binary=${c.binary},generated=${c.generated},too_large=${c.too_large},permission_denied=${c.permission_denied},sensitive=${c.sensitive},minified=${c.minified},non_utf8=${c.non_utf8},parse_error=${c.parse_error}"
 }
 
 pub fn json_str_array(items: Vec<str>) -> str {
@@ -169,7 +171,7 @@ pub fn meta_json(m: OutputMeta) -> str {
     out.push(json_str(m.command))
     out.push(",\"mode\":")
     out.push(json_str(m.mode))
-    out.push(",\"schema\":\"1.0.2\",\"completed\":")
+    out.push(",\"schema\":\"1.0.3\",\"completed\":")
     out.push(json_bool(m.completed))
     out.push(",\"total\":")
     if m.total is .Some(t) {
@@ -197,6 +199,11 @@ pub fn meta_json(m: OutputMeta) -> str {
         out.push(",\"facets\":")
         out.push(f)
     }
+    if m.spill_path is .Some(sp) {
+        out.push(",\"spill_path\":")
+        out.push(json_str(sp))
+        out.push(",\"spill_bytes\":${m.spill_bytes}")
+    }
     out.push("}")
     out
 }
@@ -221,6 +228,10 @@ pub fn footer_text(m: OutputMeta, _style: str) -> str {
     out.push(skip_text(m.skipped))
     out.push(" w:")
     out.push(warnings)
+    if m.spill_path is .Some(sp) {
+        out.push(";spill=")
+        out.push(ctl_escape(sp))
+    }
     out
 }
 
@@ -229,6 +240,9 @@ pub fn hint_for(m: OutputMeta) -> Option<str> {
         return .Some("hint: truncated - raise --limit".clone())
     }
     if m.shown == 0 {
+        if m.skipped.generated > 0 || m.skipped.minified > 0 {
+            return .Some("hint: files skipped as minified/generated; retry with --no-ignore".clone())
+        }
         return .Some("hint: no results - check ignore rules (.agent-searchignore)".clone())
     }
     .None
@@ -274,12 +288,13 @@ pub struct GlobTreeRow {
     pub path: str
     pub files: u64
     pub bytes: u64
+    pub tokens_est: u64 = 0
 }
 
 pub fn glob_tree_json(r: GlobTreeRow) -> str {
     let out = "{\"v\":1,\"type\":\"glob_tree\",\"path\":"
     out.push(json_str(r.path))
-    out.push(",\"files\":${r.files},\"bytes\":${r.bytes},\"untrusted_repo_content\":false,\"metadata\":null}")
+    out.push(",\"files\":${r.files},\"bytes\":${r.bytes},\"tokens_est\":${r.tokens_est},\"untrusted_repo_content\":false,\"metadata\":null}")
     out
 }
 
@@ -295,6 +310,9 @@ pub fn glob_tree_text(r: GlobTreeRow) -> str {
         out.push("/")
     }
     out.push(" files=${r.files}")
+    if r.tokens_est > 0 {
+        out.push(" ~tokens=${r.tokens_est}")
+    }
     out
 }
 

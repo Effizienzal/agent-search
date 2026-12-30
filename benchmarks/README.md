@@ -1,6 +1,6 @@
 # Agent-search benchmarks (Spec §10)
 
-Reproducible benchmark harness and pilot results for `agent-search` (`v1.0.2`).
+Reproducible benchmark harness and pilot results for `agent-search` (`v1.0.3`).
 
 ## Files
 
@@ -11,7 +11,7 @@ Reproducible benchmark harness and pilot results for `agent-search` (`v1.0.2`).
 - `hard_results.json`: zero-shot hard multihop pilot suite (`H1`-`H5`) for the same four arms and model
 - `bootstrap_ci.py`: Spec §10 reference paired hierarchical bootstrap 95% CI calculator
 - `demo.tape`: VHS tape demonstrating `ags grep`, `ags glob --tree-summary`, `ags read`, `ags find`, and `ags cache status`; renders `benchmarks/demo.gif`
-- `run.sh` / `results/v1.0.2/cli_results.json`: v1.0.2 benchmark gate runner and recorded CLI latency, RSS, output hashes, and pilot stats with provenance
+- `run.sh` / `results/v1.0.3/cli_results.json`: v1.0.3 benchmark gate runner and recorded CLI latency, RSS, output hashes, and pilot stats with provenance (historical v1.0.2 results remain in `results/v1.0.2/`)
 
 ## Spec §10.1 status
 
@@ -21,12 +21,12 @@ Recorded:
 - Experiment E1 render byte/token comparison (`e1_render_results.json`)
 - Live pilot calls/pass rates for T1-T5 (`live_results.json`)
 - Hard multihop pilot calls/pass rates for H1-H5 (`hard_results.json`)
-- v1.0.2 gate runner provenance and pilot stats (`results/v1.0.2/cli_results.json`)
+- v1.0.3 gate runner provenance and pilot stats (`results/v1.0.3/cli_results.json`)
 
 Pending (this README reports no numbers for these):
 
 - Full Spec §10.1 weighted scoring (`lambda_calls`, `lambda_time`, `lambda_rework`, `lambda_retry`) over a complete task set
-- Held-out >=10-task suite and significance claims for the paired hierarchical bootstrap 95% confidence intervals from `bootstrap_ci.py` (the recorded n=5 pilot CIs in `results/v1.0.2/cli_results.json` are directional only)
+- Held-out >=10-task suite and significance claims for the paired hierarchical bootstrap 95% confidence intervals from `bootstrap_ci.py` (the recorded n=5 pilot CIs in `results/v1.0.3/cli_results.json` are directional only)
 - Any task arms beyond the T1-T5 and H1-H5 pilots
 
 ## Run locally

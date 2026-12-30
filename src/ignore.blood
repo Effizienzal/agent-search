@@ -9,6 +9,9 @@ pub struct SkipCounts {
     pub too_large: u64 = 0
     pub permission_denied: u64 = 0
     pub sensitive: u64 = 0
+    pub minified: u64 = 0
+    pub non_utf8: u64 = 0
+    pub parse_error: u64 = 0
 }
 
 pub fn skip_add(mut c: SkipCounts, code: u8) {
@@ -26,11 +29,63 @@ pub fn skip_add(mut c: SkipCounts, code: u8) {
         c.too_large = c.too_large + 1
     } else if code == 7 {
         c.permission_denied = c.permission_denied + 1
+    } else if code == 8 {
+        c.minified = c.minified + 1
+    } else if code == 9 {
+        c.non_utf8 = c.non_utf8 + 1
+    } else if code == 10 {
+        c.parse_error = c.parse_error + 1
     }
 }
 
 pub fn skip_total(c: SkipCounts) -> u64 {
-    c.ignored + c.hidden + c.binary + c.generated + c.too_large + c.permission_denied + c.sensitive
+    c.ignored + c.hidden + c.binary + c.generated + c.too_large + c.permission_denied + c.sensitive + c.minified + c.non_utf8 + c.parse_error
+}
+
+pub fn looks_minified(rel: str, text: str) -> bool {
+    let ext = std.text.lower(path_extension(rel))
+    if ext == "md" || ext == "mdx" || ext == "txt" || ext == "rst" || ext == "adoc"
+        || ext == "csv" || ext == "tsv" || ext == "json" || ext == "jsonl"
+        || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "log" {
+        return false
+    }
+    let nlines = line_count(text)
+    if nlines == 0 {
+        return false
+    }
+    let scalars = scalar_count(text)
+    if scalars / nlines <= 110 {
+        return false
+    }
+    if nlines < 2 && text.len() <= 2048 {
+        return false
+    }
+    let b: [u8] = text
+    let i: u64 = 0
+    let line_chars: u64 = 0
+    let has_long = false
+    while i < text.len() {
+        let c = b[i]
+        if c == 0x0a {
+            if line_chars > 1000 {
+                has_long = true
+                break
+            }
+            line_chars = 0
+            i = i + 1
+        } else if c < 0x80 {
+            line_chars = line_chars + 1
+            i = i + 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            line_chars = line_chars + 1
+            i = i + d.len
+        }
+    }
+    if line_chars > 1000 {
+        has_long = true
+    }
+    has_long
 }
 
 pub struct IgnoreRule {
@@ -185,6 +240,7 @@ fn is_generated_name(name: str) -> bool {
 }
 
 /// Returns 0 include, 1 ignored, 2 hidden, 3 sensitive, 4 generated.
+/// skip_add codes: 8 minified, 9 non_utf8, 10 parse_error.
 pub fn classify_path(rel: str, is_dir: bool, o: Options, set: IgnoreSet, exclude_sensitive: bool) -> u8 {
     if is_vcs_path(rel) {
         return 1

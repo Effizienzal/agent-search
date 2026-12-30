@@ -103,7 +103,7 @@ else
     fail "graph index failed"
 fi
 
-# 2. JSONL trailing meta record carries schema 1.0.2; result rows do not.
+# 2. JSONL trailing meta record carries schema 1.0.3; result rows do not.
 if (cd "$ROOT" && "$BIN" grep "validateSession" --format jsonl --cache-dir "$CACHE_DIR" \
         >"$TMP/out.jsonl" 2>"$TMP/jsonl.err"); then
     if python3 - "$TMP/out.jsonl" <<'PY'
@@ -112,12 +112,12 @@ rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line
 assert rows, "no JSONL rows"
 last = rows[-1]
 assert last.get("type") == "meta", f"last row type={last.get('type')!r}"
-assert last.get("schema") == "1.0.2", f"last row schema={last.get('schema')!r}"
+assert last.get("schema") == "1.0.3", f"last row schema={last.get('schema')!r}"
 for row in rows[:-1]:
     assert "schema" not in row, f"non-meta row carries schema: {row}"
 PY
     then
-        pass "jsonl schema 1.0.2 only on trailing meta record"
+        pass "jsonl schema 1.0.3 only on trailing meta record"
     else
         fail "jsonl schema placement check failed"
     fi

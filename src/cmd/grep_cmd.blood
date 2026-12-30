@@ -21,6 +21,7 @@ pub struct GrepRow {
     pub payload_kind: str = "none"
     pub unit_range: str = ""
     pub edge_annotations: Vec<EdgeAnnotation> = Vec.new<EdgeAnnotation>()
+    pub matched_patterns: Vec<str> = Vec.new<str>()
 }
 
 pub struct GrepCountRow {
@@ -320,11 +321,11 @@ fn g_resolve_operand(root: str, raw: str, o: Options) -> GrepOperand needs { std
     }
 }
 
-fn g_collect_files(root: str, o: Options) -> GrepWalkState needs { std.sys.Fs } fails { Error } {
+fn g_collect_files(root: str, o: Options, path_args: Vec<str>) -> GrepWalkState needs { std.sys.Fs } fails { Error } {
     let st = GrepWalkState {}
     st.timed = o.timeout_ms > 0
     st.deadline_ns = std.perf.now_ns() + o.timeout_ms * 1000000
-    if o.args.len() <= 1 {
+    if path_args.len() == 0 {
         if !o.no_ignore {
             add_config_patterns(mut st.ignore, o.ignore_patterns)
             load_ignore_dir(mut st.ignore, root, "")
@@ -337,8 +338,8 @@ fn g_collect_files(root: str, o: Options) -> GrepWalkState needs { std.sys.Fs } 
     let walk_o = o.clone()
     walk_o.no_ignore = true
     walk_o.hidden = true
-    for ai in 1..o.args.len() {
-        let raw = o.args[ai]
+    for ai in 0..path_args.len() {
+        let raw = path_args[ai]
         let op = g_resolve_operand(root, raw, o)?
         if op.rel.is_empty() {
             if !o.no_ignore {
@@ -1051,7 +1052,11 @@ fn g_json_opt_str(o: Option<str>) -> str {
     }
 }
 
-fn g_grep_row_json(r: GrepRow) -> str {
+fn g_is_multi(ao: Options) -> bool {
+    ao.patterns.len() > 0 || ao.patterns_file is .Some(_)
+}
+
+fn g_grep_row_json(r: GrepRow, multi: bool) -> str {
     let out = "{\"v\":1,\"type\":\"grep\",\"path\":"
     out.push(json_str(r.path))
     out.push(",\"line\":${r.line},\"col\":${r.col},\"scope\":")
@@ -1078,11 +1083,15 @@ fn g_grep_row_json(r: GrepRow) -> str {
     out.push(metadata_json(r.metadata))
     out.push(",\"edge_annotations\":")
     out.push(edge_annotations_json(r.edge_annotations))
+    if multi {
+        out.push(",\"patterns\":")
+        out.push(json_str_array(r.matched_patterns))
+    }
     out.push("}")
     out
 }
 
-fn g_grep_row_tsv(r: GrepRow) -> str {
+fn g_grep_row_tsv(r: GrepRow, multi: bool) -> str {
     let out = ctl_escape(r.path)
     out.push("\t${r.line}\t${r.col}\t")
     out.push(g_opt_or_dash(r.scope))
@@ -1108,6 +1117,10 @@ fn g_grep_row_tsv(r: GrepRow) -> str {
     out.push(edge_annotations_tsv(r.edge_annotations))
     out.push("\t")
     out.push(metadata_tsv(r.metadata))
+    if multi {
+        out.push("\tpatterns=")
+        out.push(text_str_array(r.matched_patterns))
+    }
     out
 }
 
@@ -1133,15 +1146,20 @@ fn g_snippet_prefix(idx: u64, line: str) -> str {
     out
 }
 
-fn g_render_row_text(r: GrepRow, _o: Options) -> str {
+fn g_render_row_text(r: GrepRow, o: Options) -> str {
     let path_e = ctl_escape(r.path)
     let out = ""
     let mt = r.metadata
+    let multi = g_is_multi(o)
     if r.payload_kind == "full" {
         let hdr = "== $path_e ${r.unit_range} =="
         if mt is .Some(v) {
             hdr.push(";meta=")
             hdr.push(metadata_text_parts(v))
+        }
+        if multi {
+            hdr.push(";patterns=")
+            hdr.push(text_str_array(r.matched_patterns))
         }
         out.push(hdr)
         out.push("\n")
@@ -1169,6 +1187,10 @@ fn g_render_row_text(r: GrepRow, _o: Options) -> str {
         if r.kind is .Some(k) {
             hdr.push("\n$")
             hdr.push(ctl_escape(k))
+        }
+        if multi {
+            hdr.push(";patterns=")
+            hdr.push(text_str_array(r.matched_patterns))
         }
         out.push(hdr)
         out.push("\n")
@@ -1200,6 +1222,10 @@ fn g_render_row_text(r: GrepRow, _o: Options) -> str {
             hdr.push(";meta=")
             hdr.push(metadata_text_parts(v))
         }
+        if multi {
+            hdr.push(";patterns=")
+            hdr.push(text_str_array(r.matched_patterns))
+        }
         out.push(hdr)
         out.push("\n")
     }
@@ -1222,12 +1248,13 @@ fn g_render_count_text(r: GrepCountRow, _o: Options) -> str {
 
 fn g_render_row(r: GrepRow, o: Options) -> str {
     let fmt = o.format ?? "tsv"
+    let multi = g_is_multi(o)
     if fmt == "jsonl" {
-        let s = g_grep_row_json(r)
+        let s = g_grep_row_json(r, multi)
         s.push("\n")
         s
     } else if fmt == "tsv" {
-        let s = g_grep_row_tsv(r)
+        let s = g_grep_row_tsv(r, multi)
         s.push("\n")
         s
     } else {
@@ -1501,6 +1528,19 @@ fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kin
     row
 }
 
+fn g_load_patterns_file(root: str, raw: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let p = expand_tilde(raw)
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(p.clone())?) } catch { _ => .None }
+    if text is .None && !is_abs_path(p) {
+        let alt = abs_join(root, p.clone())
+        text = try { Option.Some(std.sys.Fs.read_text(alt)?) } catch { _ => .None }
+    }
+    if text is .None {
+        fail err_hint("PATH_NOT_FOUND", "Patterns file not found: $raw", "check --patterns-file path")
+    }
+    text ?? ""
+}
+
 pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
     let started = std.perf.now_ns()
     // Part II.6: Load graph index if any II.6 flag is active.
@@ -1644,13 +1684,45 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             return 1
         }
     }
-    let pattern = if o.args.len() > 0 { o.args[0].clone() } else { "" }
+    let multi_mode = g_is_multi(o)
+    let pattern = if !multi_mode && o.args.len() > 0 { o.args[0].clone() } else { "" }
     let empty_pat = pattern.is_empty()
-    if empty_pat && !o.allow_empty_pattern {
+    if !multi_mode && empty_pat && !o.allow_empty_pattern {
         fail err_hint("INVALID_PATTERN", "Empty pattern rejected", "Pass a non-empty pattern or --allow-empty-pattern.")
     }
-    let matcher = g_compile_matcher(pattern, o)?
-    let literal_cs = o.fixed && !o.ignore_case && !empty_pat && !(o.smart_case && !g_pattern_has_upper(pattern))
+    let single_src = if multi_mode { "a".clone() } else { pattern.clone() }
+    let matcher = g_compile_matcher(single_src, o.clone())?
+    let literal_cs = !multi_mode && o.fixed && !o.ignore_case && !empty_pat && !(o.smart_case && !g_pattern_has_upper(pattern))
+    let patterns = Vec.new<str>()
+    let matchers = Vec.new<regex.Matcher>()
+    if multi_mode {
+        for pi in 0..o.patterns.len() {
+            patterns.push(o.patterns[pi].clone())
+        }
+        if o.patterns_file is .Some(pf) {
+            let body = g_load_patterns_file(root, pf)?
+            let pflines = split_raw_lines(body)
+            for li in 0..pflines.len() {
+                let pl = strip_cr(pflines[li]).clone()
+                if pl.trim().is_empty() {
+                    continue
+                }
+                patterns.push(pl)
+            }
+        }
+        if patterns.len() > 64 {
+            fail err_hint("RESOURCE_LIMIT", "Too many patterns: ${patterns.len()}", "use at most 64 patterns across -e and --patterns-file")
+        }
+        if patterns.len() == 0 {
+            if !o.allow_empty_pattern {
+                fail err_hint("INVALID_ARGS", "Empty pattern list", "pass at least one -e pattern or non-blank line in --patterns-file")
+            }
+            patterns.push("".clone())
+        }
+        for pi in 0..patterns.len() {
+            matchers.push(g_compile_matcher(patterns[pi].clone(), o.clone())?)
+        }
+    }
     // Compile path/exclude glob patterns.
     let include_pats = Vec.new<GlobPattern>()
     let exclude_pats = Vec.new<GlobPattern>()
@@ -1687,7 +1759,17 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         }
     }
 
-    let mut_st = g_collect_files(root, o)?
+    let path_args = Vec.new<str>()
+    if multi_mode {
+        for ai in 0..o.args.len() {
+            path_args.push(o.args[ai].clone())
+        }
+    } else if o.args.len() > 1 {
+        for ai in 1..o.args.len() {
+            path_args.push(o.args[ai].clone())
+        }
+    }
+    let mut_st = g_collect_files(root, o, path_args)?
     let counts = mut_st.counts
     let timed_out = mut_st.timed_out
     let files = mut_st.files
@@ -1747,32 +1829,38 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         let src = g_decode_source(sp.data.view_of(), o.encoding)
         if src.fallback {
             warnings.push("fallback:encoding".clone())
+            if src.encoding == "fallback" {
+                skip_add(mut counts, 9)
+            }
         }
         if src.binary {
             skip_add(mut counts, 5)
             continue
         }
-        // Content-based minified detection (avg line length > 110 chars) before splitting.
-        let nlines = line_count(src.text)
-        if nlines > 0 {
-            let avg = scalar_count(src.text) / nlines
-            if avg > 110 && (nlines >= 2 || src.text.len() > 2048) {
-                skip_add(mut counts, 4)
-                continue
-            }
+        if !o.no_ignore && looks_minified(f.rel, src.text) {
+            skip_add(mut counts, 8)
+            continue
         }
         // Whole-file prefilter: skip splitting and per-line regex work when nothing can match.
-        if !empty_pat {
-            let file_hit = if literal_cs {
-                src.text.contains(pattern)
+        let file_hit = true
+        if multi_mode {
+            file_hit = false
+            for pi in 0..patterns.len() {
+                let fp = patterns[pi]
+                if fp.is_empty() || !g_regex_prefilter_safe(fp) || regex.is_match(matchers[pi], src.text) {
+                    file_hit = true
+                    break
+                }
+            }
+        } else if !empty_pat {
+            if literal_cs {
+                file_hit = src.text.contains(pattern)
             } else if o.fixed || g_regex_prefilter_safe(pattern) {
-                regex.is_match(matcher, src.text)
-            } else {
-                true
+                file_hit = regex.is_match(matcher, src.text)
             }
-            if !file_hit {
-                continue
-            }
+        }
+        if !file_hit {
+            continue
         }
         let lines = split_raw_lines(src.text)
         let meta_tpl: Option<FileMeta> = if o.metadata {
@@ -1794,7 +1882,40 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 warnings.push("cap_reached:line_buffer".clone())
             }
             let offs = Vec.new<u64>()
-            if empty_pat {
+            let matched_line_pats = Vec.new<str>()
+            if multi_mode {
+                let first_off: u64 = 0
+                let have_off = false
+                for pidx in 0..patterns.len() {
+                    let lp = patterns[pidx]
+                    if lp.is_empty() {
+                        if !matched_line_pats.contains(lp) {
+                            matched_line_pats.push(lp.clone())
+                        }
+                        if !have_off {
+                            first_off = 0
+                            have_off = true
+                        }
+                        continue
+                    }
+                    if regex.is_match(matchers[pidx], line) {
+                        let spans = regex.find_all(matchers[pidx], line)
+                        if spans.len() > 0 {
+                            if !matched_line_pats.contains(lp) {
+                                matched_line_pats.push(lp.clone())
+                            }
+                            let lo = spans.get(0).lo
+                            if !have_off || lo < first_off {
+                                first_off = lo
+                                have_off = true
+                            }
+                        }
+                    }
+                }
+                if have_off {
+                    offs.push(first_off)
+                }
+            } else if empty_pat {
                 let n = scalar_count(line)
                 let pidx: u64 = 0
                 while pidx <= n {
@@ -1864,6 +1985,9 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                         .None
                     }
                     let row = g_make_row_text(f.rel, li + 1, col, scope_opt, kind_opt, o, lines, li, meta_for_row, f.sensitive, mut warnings)
+                    if multi_mode {
+                        row.matched_patterns = matched_line_pats.clone()
+                    }
                     if o.symbol_only {
                         let is_ast_sym = false
                         if loaded_opt is .Some(lg) {
@@ -2114,6 +2238,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if !o.counts && completed && total_opt is .Some(t) {
         if t >= shown { omitted = t - shown } else { omitted = 0 }
     }
+    let fmt = o.format ?? "tsv"
     let meta = OutputMeta {
         command: "grep".clone(),
         mode: if o.counts { "counts".clone() } else { "entries".clone() },
@@ -2128,6 +2253,28 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         skipped: counts,
         warnings: sort_dedup_warnings(warnings),
         cliffs: graph_cliffs_json,
+    }
+    if o.spill == "auto" && truncated {
+        let full_text = ""
+        if o.counts {
+            for ci in 0..count_rows.len() {
+                full_text.push(g_render_count_row(count_rows[ci].clone(), o.clone()))
+            }
+        } else {
+            for ri in 0..rows.len() {
+                full_text.push(g_render_row(rows[ri].clone(), o.clone()))
+            }
+        }
+        let cd = if o.cache != "off" { resolve_cache_dir(o.clone(), root.clone()) ?? "" } else { "" }
+        let res = write_spill_file(cd, "grep".clone(), fmt.clone(), full_text.clone(), marker_id(full_text))
+        if res.ok {
+            meta.spill_path = .Some(res.path)
+            meta.spill_bytes = res.bytes
+        }
+        if res.warning is .Some(w) {
+            warnings.push(w)
+            meta.warnings = sort_dedup_warnings(warnings)
+        }
     }
     g_emit_result(o, meta, selected_rows, selected_counts)?
     g_emit_stats(o, started)?

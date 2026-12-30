@@ -300,3 +300,103 @@ test "find ranks production paths ahead of test paths on score ties" {
         find_cap_clear()
     }
 }
+
+test "find minified detection honors prose and skips minified" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/docs")?
+        let prose = ""
+        for i in 0..10 {
+            prose.push("prose line needle ")
+            let j: u64 = 0
+            while j < 8 {
+                prose.push("descriptive words here ")
+                j = j + 1
+            }
+            prose.push("\n")
+        }
+        std.sys.Fs.write("/repo/docs/prose.md", std.bytes.of_str(prose))?
+        let mini = "const needle = 1;"
+        while mini.len() < 5000 {
+            mini.push("var a=1;")
+        }
+        std.sys.Fs.write("/repo/src/bundle.minified.js", std.bytes.of_str(mini))?
+        let rc = run_find_args(["find", "--content", "needle", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = find_cap_out()?
+        assert out.contains("\"path\":\"docs/prose.md\"")
+        assert !out.contains("bundle.minified.js")
+        assert out.contains("\"minified\":1")
+        find_cap_clear()
+
+        let rc2 = run_find_args(["find", "--content", "needle", "--no-ignore", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = find_cap_out()?
+        assert out2.contains("\"path\":\"src/bundle.minified.js\"")
+        assert out2.contains("\"path\":\"docs/prose.md\"")
+        find_cap_clear()
+    }
+}
+
+test "find spill auto writes full results and off does not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("const needle = 1;\n"))?
+        std.sys.Fs.write("/repo/src/b.ts", std.bytes.of_str("const needle = 2;\n"))?
+        std.sys.Fs.write("/repo/src/c.ts", std.bytes.of_str("const needle = 3;\n"))?
+        let rc = run_find_args(["find", "needle", "--limit", "1", "--spill", "auto", "--cache-dir", "/cache", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = find_cap_out()?
+        assert out.contains("\"truncated\":true")
+        let sp_key = "\"spill_path\":\""
+        let sp_pos = out.find(sp_key) catch { std.NotFound { .. } => 99999 }
+        assert sp_pos < 99999
+        let start_pos = sp_pos + sp_key.len()
+        let rest = out[start_pos..out.len()]
+        let end_pos = rest.find("\"") catch { std.NotFound { .. } => 99999 }
+        assert end_pos < 99999
+        let sp_path = rest[0..end_pos].clone()
+        assert sp_path.starts_with("/cache/spill/find-")
+        assert std.sys.Fs.exists(sp_path)?
+        let sp_body = std.sys.Fs.read_text(sp_path)?
+        assert sp_body.contains("UNTRUSTED REPOSITORY CONTENT BEGIN ")
+        assert sp_body.contains("src/a.ts")
+        assert sp_body.contains("src/b.ts")
+        assert sp_body.contains("src/c.ts")
+        assert out.contains("\"spill_bytes\":")
+        find_cap_clear()
+
+        let rc2 = run_find_args(["find", "needle", "--limit", "1", "--spill", "off", "--cache-dir", "/cache_off", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc2 == 0
+        let out2 = find_cap_out()?
+        assert out2.contains("\"truncated\":true")
+        assert !out2.contains("spill_path")
+        assert std.sys.Fs.exists("/cache_off/spill")? == false
+        find_cap_clear()
+
+        let rc3 = run_find_args(["find", "needle", "--limit", "10", "--spill", "auto", "--cache-dir", "/cache2", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc3 == 0
+        let out3 = find_cap_out()?
+        assert !out3.contains("spill_path")
+        assert std.sys.Fs.exists("/cache2/spill")? == false
+        find_cap_clear()
+    }
+}
+
+test "find counts non-utf8 content fallback as non_utf8" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let invalid = std.bytes.Bytes.new()
+        invalid.push_str("needle ")
+        invalid.push_byte(0xff)
+        invalid.push_str("\n")
+        std.sys.Fs.write("/repo/src/invalid.txt", invalid.into_vec())?
+        let rc = run_find_args(["find", "--content", "needle", "--same-line", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = find_cap_out()?
+        assert out.contains("src/invalid.txt")
+        assert out.contains("\"non_utf8\":1")
+        assert out.contains("fallback:encoding")
+        find_cap_clear()
+    }
+}

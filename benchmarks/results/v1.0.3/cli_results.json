@@ -1,0 +1,170 @@
+{
+  "version": "1.0.3",
+  "timestamp_utc": "2026-12-30T11:46:50Z",
+  "git_head": "d37857c3df1b54c38bea8e05e3afcf7a3246092e",
+  "binary_path": "/Users/effizienzal/Documents/Projects/agent-search/agent-search",
+  "binary_sha256": "27492cf12d531dfa043b81c5ba22713042d38292339837187d902cf39d610160",
+  "binary_bytes": 7370953,
+  "os": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "arch": "arm64",
+  "timer": "hyperfine",
+  "warmup": 5,
+  "runs": 50,
+  "rss_runs": 5,
+  "grep_bytes_pct_of_rg": 40.3,
+  "results": [
+    {
+      "name": "rg_grep",
+      "cmd": "rg -n validate_command .",
+      "exit_code": 0,
+      "stdout_bytes": 3751,
+      "stdout_sha256": "bea0d2a1f9a188c25573f308936457089df2f4b610afa6be8a1e096c129f5b6a",
+      "median_ms": 4.89,
+      "min_ms": 3.58,
+      "p95_ms": 6.33,
+      "peak_rss_mib": 5.09,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    },
+    {
+      "name": "ags_grep_loc",
+      "cmd": "/Users/effizienzal/Documents/Projects/agent-search/agent-search grep validate_command --format text",
+      "exit_code": 0,
+      "stdout_bytes": 1510,
+      "stdout_sha256": "dfc7c6d83cf3883708b89ceff3a6ba38e062c98cff88283c84d39056fa69bb03",
+      "median_ms": 5.16,
+      "min_ms": 5.09,
+      "p95_ms": 5.25,
+      "peak_rss_mib": 4.69,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    },
+    {
+      "name": "ags_grep_jsonl",
+      "cmd": "/Users/effizienzal/Documents/Projects/agent-search/agent-search grep validate_command --format jsonl",
+      "exit_code": 0,
+      "stdout_bytes": 11500,
+      "stdout_sha256": "86e121b7a956e1d70e0abd211eb5049c1d24affad0f2d317fa860b9d2b7c434d",
+      "median_ms": 5.18,
+      "min_ms": 5.09,
+      "p95_ms": 5.28,
+      "peak_rss_mib": 4.72,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    },
+    {
+      "name": "find_glob",
+      "cmd": "find . -maxdepth 2 -name *.blood",
+      "exit_code": 0,
+      "stdout_bytes": 563,
+      "stdout_sha256": "5b961901d8ef62eee57a59197a2e54a2da756fb685eadef4766fd116608b32ce",
+      "median_ms": 1.57,
+      "min_ms": 1.48,
+      "p95_ms": 2.13,
+      "peak_rss_mib": 1.11,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    },
+    {
+      "name": "ags_glob",
+      "cmd": "/Users/effizienzal/Documents/Projects/agent-search/agent-search glob *.blood --format text",
+      "exit_code": 0,
+      "stdout_bytes": 987,
+      "stdout_sha256": "ecf2f954809167d4e5a6983c2b959a2100795196d4e7085bfec751f56ebcbd2c",
+      "median_ms": 2.26,
+      "min_ms": 2.16,
+      "p95_ms": 2.4,
+      "peak_rss_mib": 3.47,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    },
+    {
+      "name": "sed_read",
+      "cmd": "sed -n 1,60p src/main.blood",
+      "exit_code": 0,
+      "stdout_bytes": 1727,
+      "stdout_sha256": "99dac836a394874a2acfa9ed29a548b24b97a200925842edbf223e8bed32a759",
+      "median_ms": 1.13,
+      "min_ms": 1.06,
+      "p95_ms": 1.17,
+      "peak_rss_mib": 1.08,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    },
+    {
+      "name": "ags_read_exact",
+      "cmd": "/Users/effizienzal/Documents/Projects/agent-search/agent-search read src/main.blood:1-60 --format text",
+      "exit_code": 0,
+      "stdout_bytes": 2216,
+      "stdout_sha256": "7ac9a50737bd018f4e9702befef071c384a4f6b569202d4cf066caa942d1dd6b",
+      "median_ms": 1.59,
+      "min_ms": 1.54,
+      "p95_ms": 1.67,
+      "peak_rss_mib": 3.36,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    },
+    {
+      "name": "ags_find_concept",
+      "cmd": "/Users/effizienzal/Documents/Projects/agent-search/agent-search find dispatch cli --format text",
+      "exit_code": 0,
+      "stdout_bytes": 917,
+      "stdout_sha256": "947241e601c1c404adff86faf440e374757dafff9acfc4d5fcbe36338a445152",
+      "median_ms": 26.97,
+      "min_ms": 25.89,
+      "p95_ms": 27.98,
+      "peak_rss_mib": 12.61,
+      "runs": 50,
+      "rss_runs": 5,
+      "cache_mode": "ags-warm (OS page cache warm)"
+    }
+  ],
+  "task_stats": {
+    "simple_T1_T5": {
+      "source": "live_results.json",
+      "pass_rate_shell": 1.0,
+      "pass_rate_e1_grammar": 1.0,
+      "total_calls_shell": 21,
+      "total_calls_e1_grammar": 25,
+      "bootstrap_delta_e1_minus_shell": {
+        "tasks": 5,
+        "observed_mean_delta": 0.8,
+        "ci95_low": -2.0,
+        "ci95_high": 3.6
+      },
+      "mcnemar_exact": {
+        "discordant_a_only": 0,
+        "discordant_b_only": 0,
+        "p_value": 1.0
+      },
+      "note": "n=5 directional only; held-out >=10 tasks required for significance claims"
+    },
+    "hard_H1_H5": {
+      "source": "hard_results.json",
+      "pass_rate_shell": 1.0,
+      "pass_rate_e1_grammar": 1.0,
+      "total_calls_shell": 32,
+      "total_calls_e1_grammar": 44,
+      "bootstrap_delta_e1_minus_shell": {
+        "tasks": 5,
+        "observed_mean_delta": 2.4,
+        "ci95_low": -0.6,
+        "ci95_high": 7.8
+      },
+      "mcnemar_exact": {
+        "discordant_a_only": 0,
+        "discordant_b_only": 0,
+        "p_value": 1.0
+      },
+      "note": "n=5 directional only; held-out >=10 tasks required for significance claims"
+    }
+  },
+  "failures": []
+}

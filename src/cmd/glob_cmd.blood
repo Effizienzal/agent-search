@@ -177,6 +177,30 @@ fn render_tree_row(r: GlobTreeRow, fmt: str) -> str {
     }
 }
 
+fn render_all_tree_rows(rows: Vec<GlobTreeRow>, fmt: str) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        out.push(render_tree_row(rows[i], fmt))
+    }
+    out
+}
+
+fn render_all_entry_rows(rows: Vec<GlobRow>, fmt: str, style: str) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        out.push(render_row(rows[i], fmt, style))
+    }
+    out
+}
+
+fn glob_spill_cache_dir(o: Options, root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if o.cache == "off" {
+        return ""
+    }
+    let res: Option<str> = try { Option.Some(resolve_cache_dir(o, root)?) } catch { _ => .None }
+    res ?? ""
+}
+
 fn budget_fixed_bytes(m: OutputMeta, fmt: str, style: str) -> u64 {
     if fmt == "jsonl" {
         let s = meta_record_jsonl(m)
@@ -543,15 +567,24 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             let par = parents[pi]
             let n: u64 = 0
             let bytes: u64 = 0
+            let tokens: u64 = 0
             for fi in 0..files.len() {
                 if rel_under(par, files[fi].rel) {
                     n = n + 1
                     bytes = bytes + files[fi].size
+                    if opts.tokens && !files[fi].sensitive {
+                        tokens = tokens + (files[fi].size + 3) / 4
+                    }
                 }
             }
-            rows.push(GlobTreeRow { path: par.clone(), files: n, bytes: bytes })
+            rows.push(GlobTreeRow { path: par.clone(), files: n, bytes: bytes, tokens_est: tokens })
         }
-        rows.sort_by { (a, b) -> Ordering => cmp_tree_row(a, b) }
+        let tree_sort = opts.sort ?? "path"
+        if tree_sort == "size" {
+            rows.sort_by { (a, b) -> Ordering => if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { cmp_tree_row(a, b) } }
+        } else {
+            rows.sort_by { (a, b) -> Ordering => cmp_tree_row(a, b) }
+        }
         let total_rows = rows.len()
         let limit_eff: u64 = if opts.exhaustive { 0 } else { opts.limit ?? 0 }
         let timed = st.timed_out
@@ -658,6 +691,20 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         if budget_cut && shown == 0 {
             fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
         }
+        let spill_path: Option<str> = .None
+        let spill_bytes: u64 = 0
+        if opts.spill == "auto" && truncated && !(timed_out && shown == 0) {
+            let full_text = render_all_tree_rows(rows, fmt)
+            let cd = glob_spill_cache_dir(opts.clone(), root)
+            let res = write_spill_file(cd, "glob".clone(), fmt.clone(), full_text.clone(), marker_id(full_text))
+            if res.ok {
+                spill_path = .Some(res.path)
+                spill_bytes = res.bytes
+            }
+            if res.warning is .Some(w) {
+                warnings.push(w)
+            }
+        }
         let meta = OutputMeta {
             command: "glob".clone(),
             mode: "tree_summary".clone(),
@@ -670,6 +717,8 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             timed_out: timed_out,
             skipped: counts_base,
             warnings: sorted_warnings(warnings),
+            spill_path: spill_path,
+            spill_bytes: spill_bytes,
         }
         if timed_out && shown == 0 {
             fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")
@@ -729,32 +778,13 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         warnings.push("time_sensitive".clone())
     }
     let limit_eff: u64 = if opts.exhaustive { 0 } else { opts.limit ?? 0 }
-    let selected_idx = Vec.new<u64>()
     let omitted: u64 = 0
     let truncated = timed
-    if limit_eff > 0 && cand.len() > limit_eff {
-        for i in 0..limit_eff {
-            selected_idx.push(cand[i])
-        }
-        if sort_mode == "none" {
-            completed = false
-            total_opt = .None
-            truncated = true
-            omitted = 0
-        } else {
-            omitted = total_cand - limit_eff
-            truncated = true
-        }
-    } else {
-        for i in 0..cand.len() {
-            selected_idx.push(cand[i])
-        }
-    }
     let files_scanned: u64 = if opts.metadata { 0 } else { st.entries_enumerated }
     let counts_local = counts_base
-    let rows = Vec.new<GlobRow>()
-    for si in 0..selected_idx.len() {
-        let e = entries[selected_idx[si]]
+    let all_rows = Vec.new<GlobRow>()
+    for ci in 0..cand.len() {
+        let e = entries[cand[ci]]
         // Filter --ext / --type also on directories? Ext applies files only; directories already allowed.
         let meta_opt: Option<FileMeta> = .None
         let skip_code: u8 = 0
@@ -803,15 +833,40 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             }
             continue
         }
-        rows.push(GlobRow {
+        all_rows.push(GlobRow {
             path: e.rel.clone(),
             sensitive: e.sensitive || is_sensitive_path(e.rel),
             metadata: meta_opt,
         })
     }
     let counts = counts_local
-    if has_control_in_rows(rows) {
+    if has_control_in_rows(all_rows) {
         warnings.push("control_chars".clone())
+    }
+    let full_rows = all_rows.clone()
+    let rows = Vec.new<GlobRow>()
+    if limit_eff > 0 && all_rows.len() > limit_eff {
+        for i in 0..limit_eff {
+            rows.push(all_rows[i].clone())
+        }
+        if sort_mode == "none" {
+            completed = false
+            total_opt = .None
+            truncated = true
+            omitted = 0
+        } else {
+            let full_total: u64 = total_opt ?? all_rows.len()
+            if full_total > limit_eff {
+                omitted = full_total - limit_eff
+            } else {
+                omitted = 0
+            }
+            truncated = true
+        }
+    } else {
+        for i in 0..all_rows.len() {
+            rows.push(all_rows[i].clone())
+        }
     }
     let shown = rows.len()
     let budget_cut = false
@@ -872,6 +927,20 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     for i in 0..shown {
         kept.push(rows[i].clone())
     }
+    let spill_path: Option<str> = .None
+    let spill_bytes: u64 = 0
+    if opts.spill == "auto" && truncated && !(timed_out && shown == 0) {
+        let full_text = render_all_entry_rows(full_rows, fmt, style)
+        let cd = glob_spill_cache_dir(opts.clone(), root)
+        let res = write_spill_file(cd, "glob".clone(), fmt.clone(), full_text.clone(), marker_id(full_text))
+        if res.ok {
+            spill_path = .Some(res.path)
+            spill_bytes = res.bytes
+        }
+        if res.warning is .Some(w) {
+            warnings.push(w)
+        }
+    }
     let meta = OutputMeta {
         command: "glob".clone(),
         mode: "entries".clone(),
@@ -887,6 +956,8 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         warnings: sorted_warnings(warnings),
         did_you_mean: graph_did,
         cliffs: graph_cliffs_json,
+        spill_path: spill_path,
+        spill_bytes: spill_bytes,
     }
     if timed_out && shown == 0 {
         fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")

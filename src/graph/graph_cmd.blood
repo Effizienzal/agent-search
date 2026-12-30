@@ -1021,10 +1021,69 @@ fn gc_unparsed_langs(g: Graph, wid: str) -> Vec<LangCount> {
     out
 }
 
-pub fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
+pub struct CompletenessInfo {
+    pub flags: Vec<str> = Vec.new<str>()
+    pub unresolved_name_matches: u64 = 0
+}
+
+fn gc_ref_is_dynamic_import(r: GraphRef) -> bool {
+    if r.callee_text == "require" || r.callee_text == "import_module" || r.callee_text == "importlib" { return true }
+    if r.callee_text.contains("importlib") || r.callee_text.starts_with("reflect.") { return true }
+    if r.receiver_text == "importlib" || r.receiver_text.starts_with("importlib.") { return true }
+    if r.receiver_text == "reflect" || r.receiver_text.starts_with("reflect.") { return true }
+    if r.module_specifier.contains("importlib") { return true }
+    if r.kind == "dynamic_import" { return true }
+    false
+}
+
+fn gc_name_matches_ref(callee: str, sym_name: str) -> bool {
+    if callee.is_empty() || sym_name.is_empty() { return false }
+    if callee == sym_name { return true }
+    if sym_name.ends_with(".${callee}") { return true }
+    if callee.ends_with(".${sym_name}") { return true }
+    false
+}
+
+fn gc_completeness_info(g: Graph, wid: str, stale_files: u64, sym_name: str) -> CompletenessInfo {
     let unparsed = gc_unparsed_langs(g.clone(), wid)
+    let dynamic = false
+    let matches: u64 = 0
+    for ri in 0..g.refs.len() {
+        let r = g.refs[ri]
+        if !r.worktree_id.is_empty() && r.worktree_id != wid { continue }
+        if gc_ref_is_dynamic_import(r.clone()) { dynamic = true }
+        if r.status != "resolved" && gc_name_matches_ref(r.callee_text.clone(), sym_name.clone()) {
+            matches = matches + 1
+        }
+    }
+    for ai in 0..g.anchors.len() {
+        let a = g.anchors[ai]
+        if !a.worktree_id.is_empty() && a.worktree_id != wid { continue }
+        if a.reason == "dyn_dispatch" { dynamic = true }
+    }
+    let info = CompletenessInfo {}
+    if stale_files > 0 || unparsed.len() > 0 {
+        info.flags.push("corpus_inadequate".clone())
+    }
+    if dynamic {
+        info.flags.push("dynamic_import_boundary".clone())
+    }
+    if unparsed.len() > 0 || matches > 0 {
+        info.flags.push("unresolved_callers_possible".clone())
+    }
+    info.unresolved_name_matches = matches
+    info
+}
+
+pub fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
+    gc_cliff_json_for(g, wid, acc, stale_files, capped, "".clone())
+}
+
+pub fn gc_cliff_json_for(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool, sym_name: str) -> Option<str> {
+    let unparsed = gc_unparsed_langs(g.clone(), wid)
+    let comp = gc_completeness_info(g.clone(), wid.clone(), stale_files, sym_name)
     let has_sites = acc.sites.len() > 0
-    if !has_sites && !capped && stale_files == 0 && unparsed.len() == 0 {
+    if !has_sites && !capped && stale_files == 0 && unparsed.len() == 0 && comp.flags.len() == 0 && comp.unresolved_name_matches == 0 {
         return .None
     }
     let out = "{\"verified_edges\":${acc.verified_edges},\"frontier_total\":${acc.sites.len()},\"capped\":"
@@ -1075,13 +1134,23 @@ pub fn gc_cliff_json(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capp
         out.push(json_str(unparsed[i].slug.clone()))
         out.push(",\"files\":${unparsed[i].files}}")
     }
-    out.push("],\"stale_files\":${stale_files}}")
+    out.push("],\"stale_files\":${stale_files},\"completeness_flags\":[")
+    for i in 0..comp.flags.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_str(comp.flags[i].clone()))
+    }
+    out.push("],\"unresolved_name_matches\":${comp.unresolved_name_matches}}")
     .Some(out)
 }
 
 pub fn gc_cliff_text(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool) -> Option<str> {
+    gc_cliff_text_for(g, wid, acc, stale_files, capped, "".clone())
+}
+
+pub fn gc_cliff_text_for(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped: bool, sym_name: str) -> Option<str> {
     let unparsed = gc_unparsed_langs(g.clone(), wid)
-    if acc.sites.len() == 0 && !capped && stale_files == 0 && unparsed.len() == 0 {
+    let comp = gc_completeness_info(g.clone(), wid.clone(), stale_files, sym_name)
+    if acc.sites.len() == 0 && !capped && stale_files == 0 && unparsed.len() == 0 && comp.flags.len() == 0 && comp.unresolved_name_matches == 0 {
         return .None
     }
     let out = "# cliffs: verified_edges=${acc.verified_edges} frontier_total=${acc.sites.len()}"
@@ -1113,6 +1182,20 @@ pub fn gc_cliff_text(g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capp
     }
     out.push("] stale_files=${stale_files} capped=")
     out.push(json_bool(capped))
+    if comp.flags.len() > 0 {
+        out.push(" completeness=[")
+        for fi in 0..comp.flags.len() {
+            if fi > 0 { out.push(", ") }
+            out.push(comp.flags[fi].clone())
+        }
+        out.push("]")
+        if comp.unresolved_name_matches > 0 {
+            out.push(" unresolved_name_matches=${comp.unresolved_name_matches}")
+        }
+        out.push(" — zero results are NOT proof of no usage")
+    } else if comp.unresolved_name_matches > 0 {
+        out.push(" unresolved_name_matches=${comp.unresolved_name_matches}")
+    }
     .Some(out)
 }
 
@@ -2028,7 +2111,7 @@ fn gc_emit_meta_only(o: Options, fmt: str, style: str, m: OutputMeta, cliffs_tex
     }
 }
 
-fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: OutputMeta, g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped_base: bool, cliffs_json_base: Option<str>, cliffs_text_base: Option<str>) -> u8 needs { std.sys.Stdio } fails { Error } {
+fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: OutputMeta, g: Graph, wid: str, acc: CliffAccum, stale_files: u64, capped_base: bool, cliffs_json_base: Option<str>, cliffs_text_base: Option<str>, sym_name: str) -> u8 needs { std.sys.Stdio } fails { Error } {
     let rows = rows_in.clone()
     let meta = base.clone()
     let cliffs_json = cliffs_json_base.clone()
@@ -2050,8 +2133,8 @@ fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: 
             let cut = n < rows.len()
             let w = base.warnings.clone()
             if cut { w.push("cap_reached:budget".clone()) }
-            let cj = if cut { gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_files, true) } else { cliffs_json_base.clone() }
-            let ct = if cut { gc_cliff_text(g.clone(), wid.clone(), acc.clone(), stale_files, true) } else { cliffs_text_base.clone() }
+            let cj = if cut { gc_cliff_json_for(g.clone(), wid.clone(), acc.clone(), stale_files, true, sym_name.clone()) } else { cliffs_json_base.clone() }
+            let ct = if cut { gc_cliff_text_for(g.clone(), wid.clone(), acc.clone(), stale_files, true, sym_name.clone()) } else { cliffs_text_base.clone() }
             let m = OutputMeta {
                 command: "graph".clone(),
                 mode: base.mode.clone(),
@@ -2090,7 +2173,7 @@ fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: 
                         cliffs: cj,
                         facets: base.facets.clone(),
                     }
-                    cliffs_json = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_files, true)
+                    cliffs_json = gc_cliff_json_for(g.clone(), wid.clone(), acc.clone(), stale_files, true, sym_name.clone())
                     cliffs_text = ct
                     let kept = Vec.new<GraphRow>()
                     for k in 0..n { kept.push(rows[k].clone()) }
@@ -2572,7 +2655,7 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
         if trav.capped && !trav.timed_out { meta.warnings.push("cap_reached:max_nodes".clone()) }
         meta.warnings = sort_dedup_warnings(meta.warnings.clone())
         meta.cliffs = cj.clone()
-        let rc = gc_emit_rows(o.clone(), fmt, style, trav.rows.clone(), meta, g.clone(), wid.clone(), trav.acc.clone(), stale_for_cliff, capped_final, cj, ct)?
+        let rc = gc_emit_rows(o.clone(), fmt, style, trav.rows.clone(), meta, g.clone(), wid.clone(), trav.acc.clone(), stale_for_cliff, capped_final, cj, ct, "".clone())?
         let extra = if ppr_res is .Some(pa) { "\"ppr\":true,\"iterations\":12,\"l1_residual\":${f64_json(pa.residual)},\"min_confidence\":${json_str(o.min_confidence.clone())},\"sidecar\":${json_str(pa.sidecar_status.clone())}" } else { "\"stale\":${stale}" }
         gc_stats_line(o.clone(), started, extra)?
         return rc
@@ -2580,14 +2663,15 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
     // Single-target traversal commands.
     let operand = o.args[1].clone()
     let prefer_file = sub == "imports" || sub == "importers"
+    let sym_query = if sub == "callers" || sub == "callees" || sub == "impact" { operand.clone() } else { "".clone() }
     let r = gc_resolve_operand(g.clone(), operand.clone(), prefer_file)
     if !r.found && !r.ambiguous {
         let completed = !stale_off
         let total: Option<u64> = if completed { .Some(0) } else { .None }
         let stale_for_cliff = if stale_off { stale } else { 0 }
         let acc = CliffAccum { stale_files: stale_for_cliff }
-        let cj = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false)
-        let ct = gc_cliff_text(g.clone(), wid.clone(), acc, stale_for_cliff, false)
+        let cj = gc_cliff_json_for(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false, sym_query.clone())
+        let ct = gc_cliff_text_for(g.clone(), wid.clone(), acc, stale_for_cliff, false, sym_query.clone())
         let meta = gc_base_meta(o.clone(), "entries", completed, total, 0, fscan, stale, base_warnings, r.suggestions.clone())
         meta.cliffs = cj
         gc_emit_meta_only(o.clone(), fmt, style, meta, ct)?
@@ -2595,6 +2679,7 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
     }
     let targets = gc_operand_or_error(g.clone(), operand.clone(), prefer_file, o.all_matches)?
     let sorted_targets = gc_sort_nodes(g.clone(), targets)
+    let target_name = if sub == "callers" || sub == "callees" || sub == "impact" { g.nodes[sorted_targets[0]].name.clone() } else { "".clone() }
     let combined = TravResult {}
     let delegate_warn: Option<str> = .None
     for ti in 0..sorted_targets.len() {
@@ -2653,8 +2738,8 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
         }
         let stale_for_cliff = if stale_off { stale } else { 0 }
         let acc = combined.acc.clone()
-        let cj = gc_cliff_json(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false)
-        let ct = gc_cliff_text(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false)
+        let cj = gc_cliff_json_for(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false, target_name.clone())
+        let ct = gc_cliff_text_for(g.clone(), wid.clone(), acc.clone(), stale_for_cliff, false, target_name.clone())
         let has_frontier = acc.sites.len() > 0 || stale_off
         let completed = !has_frontier && combined.completed
         let total: Option<u64> = if completed { .Some(0) } else { .None }
@@ -2671,8 +2756,8 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
         total = .None
     }
     let capped_final = combined.capped || combined.timed_out
-    let cj = gc_cliff_json(g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final)
-    let ct = gc_cliff_text(g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final)
+    let cj = gc_cliff_json_for(g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final, target_name.clone())
+    let ct = gc_cliff_text_for(g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final, target_name.clone())
     let meta = gc_base_meta(o.clone(), "entries", completed, total, combined.rows.len(), fscan, stale, base_warnings, Vec.new<str>())
     meta.truncated = combined.capped || combined.timed_out
     meta.timed_out = combined.timed_out
@@ -2680,7 +2765,7 @@ pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.S
     if combined.capped && !combined.timed_out { meta.warnings.push("cap_reached:max_nodes".clone()) }
     meta.warnings = sort_dedup_warnings(meta.warnings.clone())
     meta.cliffs = cj.clone()
-    let rc = gc_emit_rows(o.clone(), fmt, style, combined.rows.clone(), meta, g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final, cj, ct)?
+    let rc = gc_emit_rows(o.clone(), fmt, style, combined.rows.clone(), meta, g.clone(), wid.clone(), combined.acc.clone(), stale_for_cliff, capped_final, cj, ct, target_name.clone())?
     let extra = if ppr_res is .Some(pa) { "\"ppr\":true,\"iterations\":12,\"l1_residual\":${f64_json(pa.residual)},\"min_confidence\":${json_str(o.min_confidence.clone())},\"sidecar\":${json_str(pa.sidecar_status.clone())}" } else { "\"stale\":${stale}" }
     gc_stats_line(o.clone(), started, extra)?
     rc

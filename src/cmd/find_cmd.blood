@@ -1164,14 +1164,6 @@ fn find_render_and_emit(o: Options, m: OutputMeta, rows: Vec<FindRow>) needs { s
 
 // ------------------------------ candidate prep ------------------------------
 
-fn find_is_minified(text: str) -> bool {
-    let n = line_count(text)
-    if n == 0 {
-        return false
-    }
-    text.len() / n > 110
-}
-
 fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers: Vec<regex.Matcher>, mut warnings: Vec<str>, mut counts: SkipCounts, mut files_scanned: u64, mut vocab: Set<str>) -> Option<FindCand> needs { std.sys.Fs } {
     let has_query = o.args.len() > 0
     let has_content_preds = o.content_filters.len() > 0
@@ -1211,12 +1203,15 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
         skip_add(mut counts, 5)
         return .None
     }
-    if need_content && !o.no_ignore && find_is_minified(src.text) {
-        skip_add(mut counts, 4)
+    if need_content && !o.no_ignore && looks_minified(e.rel, src.text) {
+        skip_add(mut counts, 8)
         return .None
     }
     if src.fallback {
         warnings.push("fallback:encoding".clone())
+    }
+    if need_content && src.fallback && src.encoding == "fallback" {
+        skip_add(mut counts, 9)
     }
     let content_hit = false
     let content_anchor: u64 = 1
@@ -2089,6 +2084,22 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         did_you_mean: has_sym_did,
         cliffs: has_sym_cliffs,
         facets: facets_opt,
+    }
+    if o.spill == "auto" && truncated {
+        let full_text = ""
+        for i in 0..all_rows.len() {
+            full_text.push(find_render_row(all_rows[i].clone(), fmt, style))
+        }
+        let cd = if o.cache != "off" { resolve_cache_dir(o, root) ?? "" } else { "" }
+        let res = write_spill_file(cd, "find", fmt, full_text, marker_id(full_text))
+        if res.ok {
+            meta.spill_path = .Some(res.path)
+            meta.spill_bytes = res.bytes
+        }
+        if res.warning is .Some(w) {
+            warnings.push(w)
+            meta.warnings = sort_dedup_warnings(warnings)
+        }
     }
     find_render_and_emit(o, meta, kept)?
     find_emit_stats(o, started)?
