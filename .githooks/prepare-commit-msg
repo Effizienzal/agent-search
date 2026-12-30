@@ -9,6 +9,11 @@
 #   2. Harness environment (CLAUDECODE, OPENCODE, AI_AGENT=...)
 #   3. Neither set -> human commit, no trailer added.
 #
+# Email resolution: $AGENT_AUTHOR_EMAIL if set, else Claude ->
+# noreply@anthropic.com (links github.com/claude), else the machine-account
+# noreply configured as agent.botCoauthorEmail (links that bot account's
+# avatar), else a slugified <name>@users.noreply.github.com (unlinked).
+#
 # Activate with: git config core.hooksPath .githooks
 set -u
 
@@ -47,14 +52,22 @@ if [ -z "$name" ]; then
   fi
 fi
 
+bot_email=$(git config --get agent.botCoauthorEmail 2>/dev/null || true)
 case "$name" in
   Claude) email='noreply@anthropic.com' ;;
   *)
-    slug=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-')
-    slug=$(printf '%s' "$slug" | sed 's/^-*//; s/-*$//')
-    email="${slug:-agent}@users.noreply.github.com"
+    if [ -n "$bot_email" ]; then
+      email=$bot_email
+    else
+      slug=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-')
+      slug=$(printf '%s' "$slug" | sed 's/^-*//; s/-*$//')
+      email="${slug:-agent}@users.noreply.github.com"
+    fi
     ;;
 esac
+if [ -n "${AGENT_AUTHOR_EMAIL:-}" ]; then
+  email=$AGENT_AUTHOR_EMAIL
+fi
 
 git interpret-trailers --trailer "Co-authored-by: $name <$email>" \
   --in-place "$msg_file" 2>/dev/null || true

@@ -48,6 +48,19 @@ GitHub-linked noreply address — an unlinked local email (as in old
 `@Mac.lan` commits, mapped in `.mailmap`) makes GitHub show duplicate,
 avatar-less copies of the same name.
 
+For a linked avatar on non-Claude agents, create one free GitHub *machine
+account* (a human-created automation account, permitted by GitHub's terms)
+and point the hook at its noreply email. No token or password for it is
+needed — it never pushes; it only links co-author trailers by email:
+
+```sh
+git config --global agent.botCoauthorEmail "<id>+<username>@users.noreply.github.com"
+```
+
+Use `--global` to cover every repo on the device, or omit it for this repo
+only. Claude keeps its own `noreply@anthropic.com` trailer, which links
+github.com/claude.
+
 ## Licensing of contributions
 
 Unless you state otherwise in writing, contributions intentionally submitted for
