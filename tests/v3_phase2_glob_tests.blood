@@ -66,3 +66,46 @@ test "v3 phase2 glob text directory histogram at 50 files omitted" {
         v3p2_clear()
     }
 }
+
+test "v3 phase2 glob tree-summary tokens emits largest and total_bytes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/big.txt", std.bytes.of_str("01234567890123456789"))?
+        std.sys.Fs.write("/repo/src/small.txt", std.bytes.of_str("0123"))?
+        let rc = v3p2_run_glob(["glob", "**/*.txt", "--root", "/repo", "--format", "text", "--tree-summary", "--tokens"], "/repo")?
+        assert rc == 0
+        let out = v3p2_out()?
+        assert out.contains("# largest: src/big.txt(20B), src/small.txt(4B)")
+        assert out.contains("# total_bytes=24 total_est_tokens=6")
+        let li = out.find("# largest: ") catch { std.NotFound { .. } => 99999 }
+        let ti = out.find("# total_bytes=") catch { std.NotFound { .. } => 99999 }
+        let di = out.find("#done ") catch { std.NotFound { .. } => 99999 }
+        assert li < ti && ti < di
+        v3p2_clear()
+        let rc_json = v3p2_run_glob(["glob", "**/*.txt", "--root", "/repo", "--format", "jsonl", "--tree-summary", "--tokens"], "/repo")?
+        assert rc_json == 0
+        assert !v3p2_out()?.contains("# largest:")
+        v3p2_clear()
+    }
+}
+
+test "v3 phase2 glob sort size emits inline byte sizes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/big.txt", std.bytes.of_str("01234567890123456789"))?
+        std.sys.Fs.write("/repo/src/small.txt", std.bytes.of_str("0123"))?
+        let rc = v3p2_run_glob(["glob", "**/*.txt", "--root", "/repo", "--format", "text", "--sort", "size"], "/repo")?
+        assert rc == 0
+        let out = v3p2_out()?
+        assert out.contains("@src/big.txt (20B)")
+        assert out.contains("@src/small.txt (4B)")
+        let bi = out.find("@src/big.txt") catch { std.NotFound { .. } => 99999 }
+        let si = out.find("@src/small.txt") catch { std.NotFound { .. } => 99999 }
+        assert bi < si
+        v3p2_clear()
+        let rc_json = v3p2_run_glob(["glob", "**/*.txt", "--root", "/repo", "--format", "jsonl", "--sort", "size"], "/repo")?
+        assert rc_json == 0
+        assert !v3p2_out()?.contains(" (20B)")
+        v3p2_clear()
+    }
+}

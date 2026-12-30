@@ -1370,7 +1370,7 @@ fn g_emit_stats(o: Options, start_ns: u64) needs { std.sys.Stdio } fails { Error
     }
 }
 
-fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, counts: Vec<GrepCountRow>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Error } {
+fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, counts: Vec<GrepCountRow>, matched_files: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Error } {
     let fmt = o.format ?? "tsv"
     if fmt == "jsonl" {
         let out = ""
@@ -1405,6 +1405,10 @@ fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, count
         }
         for i in 0..counts.len() {
             normal.push(g_render_count_row(counts[i].clone(), o))
+        }
+        if o.counts && fmt == "text" && !o.raw {
+            let total_matched: u64 = if m.total is .Some(t) { t } else { 0 }
+            normal.push("# counts total_matches=${total_matched} matched_files=${matched_files}\n")
         }
         normal.push(footer_text(m, o.render))
         normal.push("\n")
@@ -1696,7 +1700,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     did_you_mean: r.suggestions,
                     cliffs: cj,
                 }
-                g_emit_result(root.clone(), o, meta, Vec.new<GrepRow>(), Vec.new<GrepCountRow>())?
+                g_emit_result(root.clone(), o, meta, Vec.new<GrepRow>(), Vec.new<GrepCountRow>(), 0)?
                 g_emit_stats(o, started)?
                 return 1
             }
@@ -1709,7 +1713,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 let f = gc_node_file(g.clone(), n)
                 if f.worktree_id != wid { continue }
                 let abs = abs_join(root, f.rel_path)
-                let sp = spool_file_fast(abs, 1048576, o.metadata, false)
+                let sp = spool_file_fast(abs, o.max_file_bytes, o.metadata, false)
                 let lines = Vec.new<str>()
                 let meta_row: Option<FileMeta> = .None
                 if sp.ok && !sp.overflow {
@@ -1774,7 +1778,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 warnings: sort_dedup_warnings(warns),
                 cliffs: cj,
             }
-            g_emit_result(root.clone(), o, meta, kept, Vec.new<GrepCountRow>())?
+            g_emit_result(root.clone(), o, meta, kept, Vec.new<GrepCountRow>(), 0)?
             g_emit_stats(o, started)?
             if meta.shown > 0 { return 0 }
             return 1
@@ -1909,12 +1913,12 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         if !g_file_passes_filters(f.rel, o, include_pats, exclude_pats) {
             continue
         }
-        if f.size > 1048576 {
+        if f.size > o.max_file_bytes {
             skip_add(mut counts, 6)
             g_note_skip_path(mut skipped_paths, f.rel.clone())
             continue
         }
-        let sp = spool_file_fast(f.abs, 1048576, o.metadata, false)
+        let sp = spool_file_fast(f.abs, o.max_file_bytes, o.metadata, false)
         if !sp.ok {
             if sp.permission_denied || sp.denied {
                 skip_add(mut counts, 7)
@@ -2385,7 +2389,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if literal_fallback && shown == 0 && completed {
         fail err_hint(fallback_code, fallback_message, fallback_hint)
     }
-    g_emit_result(root.clone(), o, meta, selected_rows, selected_counts)?
+    g_emit_result(root.clone(), o, meta, selected_rows, selected_counts, count_rows.len())?
     g_emit_stats(o, started)?
     if literal_fallback && shown > 0 {
         if !o.no_hints && !o.quiet {

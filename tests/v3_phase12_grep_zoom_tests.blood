@@ -153,3 +153,44 @@ test "v3 phase12 prefetch opt in" {
         std.sys.Env.Test.set("AGS_EXP_PREFETCH", "0")
     }
 }
+
+test "v3 phase12 grep max file bytes flag" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = ""
+        for i in 0..200 {
+            body.push("padding line ${i}\n")
+        }
+        body.push("const needle = 1;\n")
+        std.sys.Fs.write("/repo/src/big.ts", std.bytes.of_str(body))?
+
+        v3_clear()
+        let rc_small = v3_run_grep(["grep", "needle", "--root", "/repo", "--format", "text", "--max-file-bytes", "100"], "/repo")?
+        let out_small = v3_out()?
+        assert rc_small != 0
+        assert !out_small.contains("const needle")
+        v3_clear()
+
+        let rc_big = v3_run_grep(["grep", "needle", "--root", "/repo", "--format", "text", "--max-file-bytes", "5000000"], "/repo")?
+        assert rc_big == 0
+        let out_big = v3_out()?
+        assert out_big.contains("const needle = 1;")
+        assert out_big.contains("#done c:true")
+        v3_clear()
+    }
+}
+
+test "v3 phase12 grep counts summary line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str("needle one\nneedle two\n"))?
+        std.sys.Fs.write("/repo/src/b.ts", std.bytes.of_str("needle three\n"))?
+        v3_clear()
+        let rc = v3_run_grep(["grep", "needle", "--root", "/repo", "--format", "text", "--counts", "--limit", "1"], "/repo")?
+        assert rc == 0
+        let out = v3_out()?
+        assert out.contains("# counts total_matches=3 matched_files=2")
+        assert out.contains("#done")
+        v3_clear()
+    }
+}
