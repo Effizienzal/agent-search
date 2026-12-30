@@ -102,6 +102,12 @@ checks = [
     ("README documents pre-alpha and find provisional", "pre-alpha" in readme and "provisional" in readme),
     ("README documents UNTRUSTED framing", "UNTRUSTED REPOSITORY CONTENT" in readme),
     ("README does not combine --complete-unit and --around", "--complete-unit --around" not in readme),
+    ("README links INSTRUCTIONS.md", "INSTRUCTIONS.md" in readme),
+    ("README has default-skip / non-goal box", "What `ags` skips by default & non-goals" in readme and "Explicit non-goals" in readme),
+    ("README has 4-question License & Telemetry FAQ", "License & Telemetry FAQ" in readme and "Does `ags` collect telemetry" in readme and "MIT" in readme),
+    ("LICENSE is MIT for Effizienzal", (root / "LICENSE").is_file() and "MIT License" in (root / "LICENSE").read_text(encoding="utf-8") and "Effizienzal" in (root / "LICENSE").read_text(encoding="utf-8")),
+    ("INSTRUCTIONS.md and install scripts present", (root / "INSTRUCTIONS.md").is_file() and (root / "install.sh").is_file() and (root / "install.ps1").is_file()),
+    ("release workflow present", (root / ".github/workflows/release.yml").is_file()),
 ]
 bad = [name for name, ok in checks if not ok]
 if bad:

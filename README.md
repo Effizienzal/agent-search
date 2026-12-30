@@ -4,25 +4,27 @@
 
 A fast, native, offline-by-default, agent-oriented retrieval CLI built in Blood.
 
+> **Install with your AI Agent:** Point your coding agent to [INSTRUCTIONS.md](INSTRUCTIONS.md) for a zero-Node, checksum-verified setup and smoke check.
+
 > **Pre-alpha toolchain notice:** `agent-search` is compiled with Blood `0.0.25`, a pre-alpha compiler. Verify builds against the pinned hashes in `blood.lock`. The `find` command is **provisional** (ranking heuristics and flags may evolve).
 
-## Install on `PATH`
+## Install
 
-Build the binary from source and link both names into `~/.local/bin`:
+Checksum-verified prebuilt binaries from GitHub Releases (zero Node/`npx` required):
 
-```sh
-blood build agent_search.main -o ./agent-search
-ln -sf agent-search ags
-mkdir -p ~/.local/bin
-ln -sf "$(pwd)/agent-search" ~/.local/bin/agent-search
-ln -sf "$(pwd)/ags" ~/.local/bin/ags
-```
-
-Make sure `~/.local/bin` is on your `PATH`:
+**macOS (arm64) / Linux (x86_64, arm64):**
 
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
+curl -fsSL https://raw.githubusercontent.com/Effizienzal/agent-search/main/install.sh | sh
 ```
+
+**Windows (x86_64, experimental in Blood `0.x`):**
+
+```powershell
+irm https://raw.githubusercontent.com/Effizienzal/agent-search/main/install.ps1 | iex
+```
+
+Ensure `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\Programs\agent-search\bin` (Windows) is on your `PATH`. Intel macOS is cross-compile only in Blood `0.0.25`, and Windows arm64 is not published yet.
 
 ## Quick start
 
@@ -82,11 +84,48 @@ Run `ags --help` for the full flag list.
 - `1`: exhaustive zero-result search, missing exact symbol, or zero-verified graph stop.
 - `2`: error (invalid args, path escape, missing file) or resource-cap zero-result stop (timeout, byte/AST budget).
 
+## What `ags` skips by default & non-goals
+
+**Skipped by default** (override selectively with `--hidden` / `--no-ignore`):
+- VCS internals (`.git`, etc.) and hidden dotfiles.
+- Paths matched by `.gitignore`, `.ignore`, `.agent-searchignore`, and `.gitattributes` (`linguist-generated` / `linguist-vendored`).
+- Common vendor/build directories (`node_modules`, `vendor`, `dist`, `build`, `target`, `.venv`, `__pycache__`, `coverage`).
+- Lockfiles and generated assets (`*.lock`, `*.min.js`, `*.min.css`, `*.map`).
+- Binary files, oversized files, and sensitive paths (e.g., `.env`, private keys).
+
+**Explicit non-goals:**
+- Not an LLM or semantic embeddings database (no cloud indexing, no vector store, no hidden ranking magic).
+- Not a full compiler/LSP replacement — structural CodeGraph is best-effort and `[optional]`, and explicitly reports unresolved edges (`# cliffs:`).
+- Not an auto-editor — `ags` is read-only over your repository (except optional cache/graph index files outside the repo).
+
 ## Security & honesty
 
 - **Offline by default:** no network calls and no telemetry.
 - **Sensitive-file skipping:** secret-like paths (e.g., `.env`, private keys) are skipped by default; `skip` counts are reported explicitly.
 - **Untrusted content framing:** repository text emitted by `grep`, `read`, and `find` is fenced with `UNTRUSTED REPOSITORY CONTENT BEGIN/END <nonce>` markers so agents can treat file contents as data rather than instructions.
+
+## License & Telemetry FAQ
+
+1. **Does `ags` make any network calls?**
+   No. `ags` runs 100% offline by default with no remote index, update check, or API calls.
+2. **Does `ags` collect telemetry or analytics?**
+   No. There is zero telemetry, zero phone-home, and no account required.
+3. **Will the local CLI stay free?**
+   Yes. The local `ags` CLI is MIT-licensed ([LICENSE](LICENSE)) and stays free forever.
+4. **Are there any AI-lab restrictions or copyleft claws?**
+   No. `MIT` permits commercial, internal, and open-source use without AGPLv3-style copyleft obligations or AI-lab restrictions.
+
+## Build from source
+
+Requires Blood `0.0.25` (see `blood.lock` for the pinned commit and probe hashes):
+
+```sh
+blood build agent_search.main -o ./agent-search
+ln -sf agent-search ags
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/agent-search" ~/.local/bin/agent-search
+ln -sf "$(pwd)/ags" ~/.local/bin/ags
+```
 
 ## Layout & verification
 
