@@ -12,6 +12,7 @@ Reproducible benchmark harness and pilot results for `agent-search` (`v1.0.3`).
 - `bootstrap_ci.py`: Spec §10 reference paired hierarchical bootstrap 95% CI calculator
 - `demo.tape`: VHS tape demonstrating `ags grep`, `ags glob --tree-summary`, `ags read`, `ags find`, and `ags cache status`; renders `benchmarks/demo.gif`
 - `run.sh` / `results/v1.0.3/cli_results.json`: v1.0.3 benchmark gate runner and recorded CLI latency, RSS, output hashes, and pilot stats with provenance (historical v1.0.2 results remain in `results/v1.0.2/`)
+- `competitive/` / `competitive/SCORECARD.md`: 24-task, 7-arm unbiased competitive benchmark suite (isolated holdout repos, parity cards, real `fd`/`ast-grep`/LSP competitors, blinded grader, hierarchical bootstrap CIs; 527 trials run on `vercel/deepseek/deepseek-v4.1-flash#low`, `$1.7503`)
 
 ## Spec §10.1 status
 

@@ -8,3 +8,7 @@ __pycache__/
 /INSTRUCTIONS.md
 /.agents/
 /docs/
+/.fd/
+/benchmarks/competitive/results/
+/.bench_repos/
+/.bench_repos_v3/

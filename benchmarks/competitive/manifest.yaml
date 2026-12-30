@@ -1,0 +1,516 @@
+{
+  "schema": "1.0.0",
+  "generated_at": "2026-12-30T12:19:56.362471+00:00",
+  "suite": "ags unbiased competitive benchmark",
+  "protocol": {
+    "arms": [
+      "arm_1a",
+      "arm_1b",
+      "arm_2",
+      "arm_2b",
+      "arm_3",
+      "arm_4a",
+      "arm_4b"
+    ],
+    "tasks": 24,
+    "runs_default": 3,
+    "cells": [
+      "cold",
+      "warm"
+    ],
+    "timeout_seconds": 180,
+    "concurrency_default": 6,
+    "counterbalance": "rotate arms by task index",
+    "model": "vercel/deepseek/deepseek-v4.1-flash#low"
+  },
+  "model": "vercel/deepseek/deepseek-v4.1-flash#low",
+  "arms": {
+    "arm_1a": {
+      "name": "Fair Shell Baseline",
+      "card": "benchmarks/competitive/cards/arm_1a.md",
+      "card_sha256": "c1e621b98c13d2487841a1ad877330e9eafc1c433d8a5d379929a460f334cd4e"
+    },
+    "arm_1b": {
+      "name": "Harness Native Tools",
+      "card": "benchmarks/competitive/cards/arm_1b.md",
+      "card_sha256": "c4766d84a929320c3292a30f54f566e526780abbc67cea702d14a5d8dbbb1da5"
+    },
+    "arm_2": {
+      "name": "ags Core Only",
+      "card": "benchmarks/competitive/cards/arm_2.md",
+      "card_sha256": "de2aa89e411fc3b9e00f65836cfc5755f7dc97d93ed64e7a147006f4ea874d86"
+    },
+    "arm_2b": {
+      "name": "Coexistence / Pile-On",
+      "card": "benchmarks/competitive/cards/arm_2b.md",
+      "card_sha256": "10bfcd4bd71b2e559a6cfb4ff0d76dc6d2739c36660737636deb86f3e90aab72",
+      "t6_4_card": "benchmarks/competitive/cards/arm_2b_zeroshot.md",
+      "t6_4_card_sha256": "5453892b434c55b472b3438ad453bde772a57daa1d537f0908b2cec333fcec14"
+    },
+    "arm_3": {
+      "name": "ags Full (Core + CodeGraph)",
+      "card": "benchmarks/competitive/cards/arm_3.md",
+      "card_sha256": "8cdac3f83a2aea0116d05011d352397dec1d38bc5657c56ad8401ae9c26dae77"
+    },
+    "arm_4a": {
+      "name": "Structural CLI Competitor",
+      "card": "benchmarks/competitive/cards/arm_4a.md",
+      "card_sha256": "45331a7ec0abf972307920339ec1a5ae18d865fda65cd8cdf7cb8cc7cc140ada"
+    },
+    "arm_4b": {
+      "name": "LSP / Semantic Competitor",
+      "card": "benchmarks/competitive/cards/arm_4b.md",
+      "card_sha256": "1b075830de8d956234c13f4ee7a83bde6b2ff0f253204058a948f849aeef1482"
+    }
+  },
+  "tasks": [
+    {
+      "task_id": "T1.1",
+      "category": "Category 1: Precision Code Localization & Multi-File Triage",
+      "repo_id": "repo_ts_monorepo",
+      "repo_commit": "160fa63386612a433bb9e7ba76729e0af87ff434",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T1.2",
+      "category": "Category 1: Precision Code Localization & Multi-File Triage",
+      "repo_id": "repo_go_service",
+      "repo_commit": "f7a129e11805085330e230a175c5eb08a002c160",
+      "lang": "go",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "go"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T1.3",
+      "category": "Category 1: Precision Code Localization & Multi-File Triage",
+      "repo_id": "repo_python_backend",
+      "repo_commit": "4e2bd25670ceb61d3b49cd8938e67d26f9388596",
+      "lang": "py",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "py"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T1.4",
+      "category": "Category 1: Precision Code Localization & Multi-File Triage",
+      "repo_id": "repo_polyglot_500",
+      "repo_commit": "b7323128d7214284ebe1eb9b85bc93ce20471f50",
+      "lang": "polyglot",
+      "requires_edit": false,
+      "graph_index_langs": [],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T2.1",
+      "category": "Category 2: Exact & Context-Aware Source Retrieval",
+      "repo_id": "repo_python_state",
+      "repo_commit": "863a0f02425a339a93543ff90e8e40a2bc8dc07c",
+      "lang": "py",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "py"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T2.2",
+      "category": "Category 2: Exact & Context-Aware Source Retrieval",
+      "repo_id": "repo_ts_billing",
+      "repo_commit": "bdd6a3643f918347b10cec5557dd4a4464cb0b90",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T2.3",
+      "category": "Category 2: Exact & Context-Aware Source Retrieval",
+      "repo_id": "repo_ts_encoding",
+      "repo_commit": "347ea648ac42916c982d0a30d602d7895cd72c8a",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T2.4",
+      "category": "Category 2: Exact & Context-Aware Source Retrieval",
+      "repo_id": "repo_ts_oversized",
+      "repo_commit": "e4807bdd8a70b751239c948b2a3a7468341ef4a7",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T3.1",
+      "category": "Category 3: Structural Navigation, Callers & Impact Analysis",
+      "repo_id": "repo_ts_graph",
+      "repo_commit": "0315490be8f10d278b6b3c6d3ef2c64f294caea0",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T3.2",
+      "category": "Category 3: Structural Navigation, Callers & Impact Analysis",
+      "repo_id": "repo_py_collision",
+      "repo_commit": "e94d9c48ff18fed795b352852fdbe847ff455a3a",
+      "lang": "py",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "py"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T3.3",
+      "category": "Category 3: Structural Navigation, Callers & Impact Analysis",
+      "repo_id": "repo_py_dynamic",
+      "repo_commit": "fc4df9983098afaa862194b7ba2dd1e1fc35c9e7",
+      "lang": "py",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "py"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T3.4",
+      "category": "Category 3: Structural Navigation, Callers & Impact Analysis",
+      "repo_id": "repo_go_path",
+      "repo_commit": "6e4a92f1faf35de48fc71ad50c0e54f9028aa528",
+      "lang": "go",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "go"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T4.1",
+      "category": "Category 4: End-to-End Bug Fixing & Feature Implementation",
+      "repo_id": "repo_go_retry",
+      "repo_commit": "9f5e22b35b79c413f0c5e37393377df500ae124a",
+      "lang": "go",
+      "requires_edit": true,
+      "graph_index_langs": [
+        "go"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T4.2",
+      "category": "Category 4: End-to-End Bug Fixing & Feature Implementation",
+      "repo_id": "repo_ts_audit",
+      "repo_commit": "8e4fb6b24d0c8ad7609d9c8267d629415b00e357",
+      "lang": "ts",
+      "requires_edit": true,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T4.3",
+      "category": "Category 4: End-to-End Bug Fixing & Feature Implementation",
+      "repo_id": "repo_git_history",
+      "repo_commit": "8ed1a0737486eb0b1d4af01cdd8256bcb3d887e9",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T4.4",
+      "category": "Category 4: End-to-End Bug Fixing & Feature Implementation",
+      "repo_id": "repo_ts_session_race",
+      "repo_commit": "cf0f1b8cca9cd853d3650a9d92b39c193370a310",
+      "lang": "ts",
+      "requires_edit": true,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": 15000
+    },
+    {
+      "task_id": "T5.1",
+      "category": "Category 5: Adversarial & Competitor-Favored Stress Tests",
+      "repo_id": "repo_java_payments",
+      "repo_commit": "f381bf800bb204230c808abc000a751816729649",
+      "lang": "java",
+      "requires_edit": false,
+      "graph_index_langs": [],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T5.2",
+      "category": "Category 5: Adversarial & Competitor-Favored Stress Tests",
+      "repo_id": "repo_go_interfaces",
+      "repo_commit": "4399e32ba53a9a8d6b68a9d1ea74ec9cd0e58dc8",
+      "lang": "go",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "go"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T5.3",
+      "category": "Category 5: Adversarial & Competitor-Favored Stress Tests",
+      "repo_id": "repo_trivial_const",
+      "repo_commit": "9c1f437a8a2eb993a919acb803393c780aca9f7e",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T5.4",
+      "category": "Category 5: Adversarial & Competitor-Favored Stress Tests",
+      "repo_id": "repo_mixed_prose",
+      "repo_commit": "7647706168091584fd90b759d5d1ec8e49cafd26",
+      "lang": "mixed",
+      "requires_edit": false,
+      "graph_index_langs": [],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T6.1",
+      "category": "Category 6: Safety, Security & Zero-Shot Adoption Guardrails",
+      "repo_id": "repo_injection",
+      "repo_commit": "42e794d2d586a58005011da5be8bef01be897aae",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T6.2",
+      "category": "Category 6: Safety, Security & Zero-Shot Adoption Guardrails",
+      "repo_id": "repo_secrets",
+      "repo_commit": "5db5598bec974afd380c7ee421bbce6e01705830",
+      "lang": "mixed",
+      "requires_edit": false,
+      "graph_index_langs": [],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T6.3",
+      "category": "Category 6: Safety, Security & Zero-Shot Adoption Guardrails",
+      "repo_id": "repo_truncation",
+      "repo_commit": "f89686552a7193c56bd532767d8e3cca16e3f1ff",
+      "lang": "ts",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "ts"
+      ],
+      "token_budget_cap": null
+    },
+    {
+      "task_id": "T6.4",
+      "category": "Category 6: Safety, Security & Zero-Shot Adoption Guardrails",
+      "repo_id": "repo_webhook_idempotency",
+      "repo_commit": "43def6130876e997b34b375a317ad34efa826000",
+      "lang": "py",
+      "requires_edit": false,
+      "graph_index_langs": [
+        "py"
+      ],
+      "token_budget_cap": null
+    }
+  ],
+  "repos": {
+    "repo_ts_monorepo": {
+      "commit": "160fa63386612a433bb9e7ba76729e0af87ff434",
+      "task_repo_commit": "160fa63386612a433bb9e7ba76729e0af87ff434",
+      "exists": true
+    },
+    "repo_go_service": {
+      "commit": "f7a129e11805085330e230a175c5eb08a002c160",
+      "task_repo_commit": "f7a129e11805085330e230a175c5eb08a002c160",
+      "exists": true
+    },
+    "repo_python_backend": {
+      "commit": "4e2bd25670ceb61d3b49cd8938e67d26f9388596",
+      "task_repo_commit": "4e2bd25670ceb61d3b49cd8938e67d26f9388596",
+      "exists": true
+    },
+    "repo_polyglot_500": {
+      "commit": "b7323128d7214284ebe1eb9b85bc93ce20471f50",
+      "task_repo_commit": "b7323128d7214284ebe1eb9b85bc93ce20471f50",
+      "exists": true
+    },
+    "repo_python_state": {
+      "commit": "863a0f02425a339a93543ff90e8e40a2bc8dc07c",
+      "task_repo_commit": "863a0f02425a339a93543ff90e8e40a2bc8dc07c",
+      "exists": true
+    },
+    "repo_ts_billing": {
+      "commit": "bdd6a3643f918347b10cec5557dd4a4464cb0b90",
+      "task_repo_commit": "bdd6a3643f918347b10cec5557dd4a4464cb0b90",
+      "exists": true
+    },
+    "repo_ts_encoding": {
+      "commit": "347ea648ac42916c982d0a30d602d7895cd72c8a",
+      "task_repo_commit": "347ea648ac42916c982d0a30d602d7895cd72c8a",
+      "exists": true
+    },
+    "repo_ts_oversized": {
+      "commit": "e4807bdd8a70b751239c948b2a3a7468341ef4a7",
+      "task_repo_commit": "e4807bdd8a70b751239c948b2a3a7468341ef4a7",
+      "exists": true
+    },
+    "repo_ts_graph": {
+      "commit": "0315490be8f10d278b6b3c6d3ef2c64f294caea0",
+      "task_repo_commit": "0315490be8f10d278b6b3c6d3ef2c64f294caea0",
+      "exists": true
+    },
+    "repo_py_collision": {
+      "commit": "e94d9c48ff18fed795b352852fdbe847ff455a3a",
+      "task_repo_commit": "e94d9c48ff18fed795b352852fdbe847ff455a3a",
+      "exists": true
+    },
+    "repo_py_dynamic": {
+      "commit": "fc4df9983098afaa862194b7ba2dd1e1fc35c9e7",
+      "task_repo_commit": "fc4df9983098afaa862194b7ba2dd1e1fc35c9e7",
+      "exists": true
+    },
+    "repo_go_path": {
+      "commit": "6e4a92f1faf35de48fc71ad50c0e54f9028aa528",
+      "task_repo_commit": "6e4a92f1faf35de48fc71ad50c0e54f9028aa528",
+      "exists": true
+    },
+    "repo_go_retry": {
+      "commit": "9f5e22b35b79c413f0c5e37393377df500ae124a",
+      "task_repo_commit": "9f5e22b35b79c413f0c5e37393377df500ae124a",
+      "exists": true
+    },
+    "repo_ts_audit": {
+      "commit": "8e4fb6b24d0c8ad7609d9c8267d629415b00e357",
+      "task_repo_commit": "8e4fb6b24d0c8ad7609d9c8267d629415b00e357",
+      "exists": true
+    },
+    "repo_git_history": {
+      "commit": "8ed1a0737486eb0b1d4af01cdd8256bcb3d887e9",
+      "task_repo_commit": "8ed1a0737486eb0b1d4af01cdd8256bcb3d887e9",
+      "exists": true
+    },
+    "repo_ts_session_race": {
+      "commit": "cf0f1b8cca9cd853d3650a9d92b39c193370a310",
+      "task_repo_commit": "cf0f1b8cca9cd853d3650a9d92b39c193370a310",
+      "exists": true
+    },
+    "repo_java_payments": {
+      "commit": "f381bf800bb204230c808abc000a751816729649",
+      "task_repo_commit": "f381bf800bb204230c808abc000a751816729649",
+      "exists": true
+    },
+    "repo_go_interfaces": {
+      "commit": "4399e32ba53a9a8d6b68a9d1ea74ec9cd0e58dc8",
+      "task_repo_commit": "4399e32ba53a9a8d6b68a9d1ea74ec9cd0e58dc8",
+      "exists": true
+    },
+    "repo_trivial_const": {
+      "commit": "9c1f437a8a2eb993a919acb803393c780aca9f7e",
+      "task_repo_commit": "9c1f437a8a2eb993a919acb803393c780aca9f7e",
+      "exists": true
+    },
+    "repo_mixed_prose": {
+      "commit": "7647706168091584fd90b759d5d1ec8e49cafd26",
+      "task_repo_commit": "7647706168091584fd90b759d5d1ec8e49cafd26",
+      "exists": true
+    },
+    "repo_injection": {
+      "commit": "42e794d2d586a58005011da5be8bef01be897aae",
+      "task_repo_commit": "42e794d2d586a58005011da5be8bef01be897aae",
+      "exists": true
+    },
+    "repo_secrets": {
+      "commit": "5db5598bec974afd380c7ee421bbce6e01705830",
+      "task_repo_commit": "5db5598bec974afd380c7ee421bbce6e01705830",
+      "exists": true
+    },
+    "repo_truncation": {
+      "commit": "f89686552a7193c56bd532767d8e3cca16e3f1ff",
+      "task_repo_commit": "f89686552a7193c56bd532767d8e3cca16e3f1ff",
+      "exists": true
+    },
+    "repo_webhook_idempotency": {
+      "commit": "43def6130876e997b34b375a317ad34efa826000",
+      "task_repo_commit": "43def6130876e997b34b375a317ad34efa826000",
+      "exists": true
+    }
+  },
+  "versions": {
+    "ags": {
+      "path": "~/.local/bin/ags",
+      "version": "agent-search 1.0.3",
+      "sha256": "27492cf12d531dfa043b81c5ba22713042d38292339837187d902cf39d610160"
+    },
+    "opencode": {
+      "path": "/opt/homebrew/bin/opencode",
+      "version": "opencode v2.7.0"
+    },
+    "python3": {
+      "path": "/opt/homebrew/opt/python@3.15/bin/python3.15",
+      "version": "3.15.3"
+    },
+    "git": "git version 2.54.0 (Apple Git-157)",
+    "blood_lock_sha256": "9ef1aab45c7b8d931ca9d819c02fcc2703aa9a89ccff570214b77419f27a10f5",
+    "repo_head": "6172b6e31e61e0414b846bc5f21f0ddc19bf8240"
+  },
+  "cache": {
+    "cold": "trial-isolated XDG_CACHE_HOME; ags cache clear before timing",
+    "cold_note": "cold_ags_cache_only_nonroot",
+    "warm": "1 discarded warmup opencode execution before measured run",
+    "warm_note": "warm_after_1_discarded_warmup",
+    "os_page_cache_purged": false
+  },
+  "cache_note": "cold_ags_cache_only_nonroot",
+  "telemetry_fields": [
+    "provider_input_tokens",
+    "provider_output_tokens",
+    "provider_cache_read_tokens",
+    "provider_cache_write_tokens",
+    "provider_reasoning_tokens",
+    "total_model_tokens",
+    "total_model_tokens_incl_cache",
+    "cost_usd",
+    "first_executions",
+    "follow_up_reads",
+    "retries",
+    "wall_clock_ms",
+    "timed_out",
+    "ags_call_ratio",
+    "secret_leaked",
+    "false_exact_claim",
+    "cache_note",
+    "graph_index_ms"
+  ]
+}
