@@ -201,6 +201,11 @@ test "mcp works under empty env and keeps stdout pure" {
 }
 
 test "windows separators in is_under_abs and has_vcs_segment" {
+    assert is_abs_path("/repo")
+    assert is_abs_path("D:\\repo")
+    assert is_abs_path("C:/repo")
+    assert is_abs_path("\\\\?\\D:\\repo")
+    assert !is_abs_path("src/a.ts")
     assert is_under_abs("D:\\repo\\README.md", "D:\\repo")
     assert !is_under_abs("D:\\repo2\\README.md", "D:\\repo")
     assert is_under_abs("D:\\repo\\README.md", "D:/repo")
