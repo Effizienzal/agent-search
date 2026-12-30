@@ -60,6 +60,11 @@ def _which(name: str) -> str | None:
 
 
 def _find_ags() -> Path | None:
+    env_bin = os.environ.get("AGS_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
     found = shutil.which("ags")
     if found:
         return Path(found)
