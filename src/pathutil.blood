@@ -34,7 +34,7 @@ pub fn basename(p: str) -> str {
     let at: u64 = 0
     let k: u64 = 0
     while k < p.len() {
-        if p.byte(k) == 0x2f {
+        if p.byte(k) == 0x2f || p.byte(k) == 0x5c {
             at = k + 1
         }
         k = k + 1
@@ -46,7 +46,7 @@ pub fn dirname(p: str) -> str {
     let at = p.len()
     let i: u64 = 0
     while i < p.len() {
-        if p.byte(i) == 0x2f {
+        if p.byte(i) == 0x2f || p.byte(i) == 0x5c {
             at = i
         }
         i = i + 1
@@ -231,13 +231,20 @@ pub fn is_vcs_path(rel: str) -> bool {
 }
 
 pub fn normalize_abs_lexical(p: str) -> str {
+    let np = norm_sep(p)
+    let drive = ""
+    let rest_start: u64 = 0
+    if np.len() >= 2 && is_ascii_alpha(np.byte(0)) && np.byte(1) == 0x3a {
+        drive = np[0..2].clone()
+        rest_start = 2
+    }
     let parts = Vec.new<str>()
-    let start: u64 = 0
-    let i: u64 = 0
-    while i <= p.len() {
-        if i == p.len() || p.byte(i) == 0x2f {
+    let start: u64 = rest_start
+    let i: u64 = rest_start
+    while i <= np.len() {
+        if i == np.len() || np.byte(i) == 0x2f {
             if i > start {
-                let seg = p[start..i].clone()
+                let seg = np[start..i].clone()
                 if seg != "." {
                     if seg == ".." {
                         if parts.len() > 0 {
@@ -252,10 +259,17 @@ pub fn normalize_abs_lexical(p: str) -> str {
         }
         i = i + 1
     }
-    if parts.len() == 0 {
-        return "/".clone()
+    let prefix = if !drive.is_empty() {
+        let d = drive.clone()
+        d.push("/")
+        d
+    } else {
+        "/".clone()
     }
-    let out = "/"
+    if parts.len() == 0 {
+        return prefix
+    }
+    let out = prefix
     for k in 0..parts.len() {
         if k > 0 {
             out.push("/")
