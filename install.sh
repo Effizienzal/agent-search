@@ -7,7 +7,6 @@ INSTALL_DIR="${AGS_INSTALL_DIR:-$HOME/.local/bin}"
 
 DRY_RUN=0
 UNINSTALL=0
-INSTALL_SKILL=0
 
 usage() {
     cat <<'EOF'
@@ -18,9 +17,7 @@ Install agent-search (ags) from GitHub Releases.
 Options:
   --version <tag>     Release tag to install (default: latest)
   --prefix <dir>      Install root; binary goes to <dir>/bin unless <dir> ends in /bin
-  --install-skill     Also copy SKILL.md as a real directory (no symlinks) into detected
-                      harness skill dirs (.agents, .claude, ~/.hermes)
-  --dry-run           Print planned target, URL, install dir, and skill dirs; do not download or modify
+  --dry-run           Print planned target, URL, and install dir; do not download or modify
   --uninstall         Remove agent-search and ags from the install dir
   -h, --help          Show this help
 
@@ -80,34 +77,6 @@ verify_sha256() {
     [ "$actual" = "$expected" ] || err "SHA-256 mismatch for $file (expected $expected, got $actual)"
 }
 
-# Skill targets: real directories (no symlinks). Only include dirs for detected harnesses.
-detect_skill_dirs() {
-    skill_dirs=""
-    if [ -d ".agents" ]; then
-        skill_dirs="$skill_dirs .agents/skills/ags"
-    fi
-    if [ -d ".claude" ] || [ -d "$HOME/.claude" ]; then
-        skill_dirs="$skill_dirs .claude/skills/ags"
-    fi
-    if [ -d "$HOME/.hermes" ]; then
-        skill_dirs="$skill_dirs $HOME/.hermes/skills/ags"
-    fi
-    # Trim leading space.
-    printf '%s\n' "${skill_dirs# }"
-}
-
-copy_or_fetch_skill() {
-    script_dir="$1"
-    dest="$2"
-    mkdir -p "$dest"
-    if [ -f "$script_dir/.agents/skills/ags/SKILL.md" ]; then
-        cp "$script_dir/.agents/skills/ags/SKILL.md" "$dest/SKILL.md"
-    else
-        curl -fsSL "https://raw.githubusercontent.com/$REPO/main/.agents/skills/ags/SKILL.md" -o "$dest/SKILL.md"
-    fi
-    echo "Installed skill to $dest/SKILL.md"
-}
-
 # Parse flags before any download.
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -134,10 +103,6 @@ while [ $# -gt 0 ]; do
             ;;
         --uninstall)
             UNINSTALL=1
-            shift
-            ;;
-        --install-skill)
-            INSTALL_SKILL=1
             shift
             ;;
         -h|--help)
@@ -174,13 +139,10 @@ if [ -n "${AGS_BASE_URL:-}" ]; then
     base_url="$AGS_BASE_URL"
 fi
 
-skill_dirs="$(detect_skill_dirs)"
-
 if [ "$DRY_RUN" = "1" ]; then
     echo "target: $target"
     echo "url: $base_url/$archive"
     echo "install_dir: $INSTALL_DIR"
-    echo "skill_dirs:${skill_dirs:+ $skill_dirs}"
     exit 0
 fi
 
@@ -214,17 +176,6 @@ ln -sf "agent-search" "$INSTALL_DIR/ags"
 
 echo "Installed agent-search and ags to $INSTALL_DIR"
 "$INSTALL_DIR/ags" --version
-
-if [ "$INSTALL_SKILL" = "1" ]; then
-    script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
-    if [ -z "$skill_dirs" ]; then
-        echo "No harness skill directories detected; set up .agents/, .claude/, or ~/.hermes/ and re-run with --install-skill"
-    else
-        for dest in $skill_dirs; do
-            copy_or_fetch_skill "$script_dir" "$dest"
-        done
-    fi
-fi
 
 case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
