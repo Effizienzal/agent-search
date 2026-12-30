@@ -66,6 +66,7 @@ jobs:
         shell: sh
         run: |
           set -eu
+          blood pkg fetch
           blood check
           blood test
           blood lint
