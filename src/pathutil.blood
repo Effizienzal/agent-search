@@ -130,17 +130,31 @@ pub fn abs_join(base: str, rel: str) -> str {
     }
 }
 
-/// True when `path` equals `root` or lies beneath it (POSIX absolute paths).
+priv fn norm_sep(p: str) -> str {
+    let parts = p.split("\\")
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// True when `path` equals `root` or lies beneath it.
 pub fn is_under_abs(path: str, root: str) -> bool {
-    if path == root {
+    let np = norm_sep(path)
+    let nr = norm_sep(root)
+    if np == nr {
         return true
     }
-    let r = if root.ends_with("/") { root.clone() } else {
-        let t = root.clone()
+    let r = if nr.ends_with("/") { nr } else {
+        let t = nr.clone()
         t.push("/")
         t
     }
-    path.starts_with(r)
+    np.starts_with(r)
 }
 
 pub fn is_vcs_name(name: str) -> bool {
@@ -151,7 +165,7 @@ pub fn has_vcs_segment(abs_path: str) -> bool {
     let start: u64 = 0
     let i: u64 = 0
     while i <= abs_path.len() {
-        if i == abs_path.len() || abs_path.byte(i) == 0x2f {
+        if i == abs_path.len() || abs_path.byte(i) == 0x2f || abs_path.byte(i) == 0x5c {
             if i > start {
                 let seg = abs_path[start..i]
                 if is_vcs_name(seg) {

@@ -31,9 +31,9 @@ fn setup_allowed_home(root: str) -> str needs { std.sys.Fs, std.sys.Env.TestCont
     let home = mcp_join(root, "home")
     let cfg_dir = mcp_join(home, ".config/agent-search")
     std.sys.Fs.make_dir_all(cfg_dir)?
-    let cfg = "allowed_roots = [\""
-    cfg.push(root.clone())
-    cfg.push("\"]\n")
+    let cfg = "allowed_roots = ["
+    cfg.push(json_str(root.clone()))
+    cfg.push("]\n")
     std.sys.Fs.write(mcp_join(home, ".config/agent-search/config.toml"), std.bytes.of_str(cfg))?
     std.sys.Env.Test.set("HOME", home.clone())
     home
@@ -110,8 +110,9 @@ test "mcp glob and read structured outputs" {
             let _ = setup_allowed_home(root)?
             mcp_cap_clear()
             let reqs = Vec.new<str>()
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"g1\",\"method\":\"tools/call\",\"params\":{\"name\":\"glob\",\"arguments\":{\"pattern\":\"**/*.ts\",\"root\":\"$root\"}}}")
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"src/a.ts\",\"range\":\"2-2\",\"root\":\"$root\"}}}")
+            let rj = json_str(root.clone())
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"g1\",\"method\":\"tools/call\",\"params\":{\"name\":\"glob\",\"arguments\":{\"pattern\":\"**/*.ts\",\"root\":$rj}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"src/a.ts\",\"range\":\"2-2\",\"root\":$rj}}}")
             feed_rpc(reqs)
             let rc = run_mcp(.None)
             assert rc == 0
@@ -147,8 +148,9 @@ test "mcp structured errors and malformed frames" {
             let _ = setup_allowed_home(root)?
             mcp_cap_clear()
             let reqs = Vec.new<str>()
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"src/missing.ts\",\"root\":\"$root\"}}}")
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"grep\",\"arguments\":{\"pattern\":\"\",\"root\":\"$root\"}}}")
+            let rj = json_str(root.clone())
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"src/missing.ts\",\"root\":$rj}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"grep\",\"arguments\":{\"pattern\":\"\",\"root\":$rj}}}")
             reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}")
             reqs.push("{not json")
             reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"unknown/method\"}")
@@ -196,4 +198,12 @@ test "mcp works under empty env and keeps stdout pure" {
             assert mcp_cap_err()? == ""
         }
     }
+}
+
+test "windows separators in is_under_abs and has_vcs_segment" {
+    assert is_under_abs("D:\\repo\\README.md", "D:\\repo")
+    assert !is_under_abs("D:\\repo2\\README.md", "D:\\repo")
+    assert is_under_abs("D:\\repo\\README.md", "D:/repo")
+    assert has_vcs_segment("D:\\repo\\.git\\config")
+    assert !has_vcs_segment("D:\\repo\\.gitignore")
 }

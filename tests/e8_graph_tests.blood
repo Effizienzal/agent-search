@@ -83,9 +83,9 @@ fn e8g_setup_allowed_home(base: str, allowed_root: str) -> str needs { std.sys.F
     let home = e8g_join(base, "home")
     let cfg_dir = e8g_join(home, ".config/agent-search")
     std.sys.Fs.make_dir_all(cfg_dir)?
-    let cfg = "allowed_roots = [\""
-    cfg.push(allowed_root.clone())
-    cfg.push("\"]\n")
+    let cfg = "allowed_roots = ["
+    cfg.push(json_str(allowed_root.clone()))
+    cfg.push("]\n")
     std.sys.Fs.write(e8g_join(home, ".config/agent-search/config.toml"), std.bytes.of_str(cfg))?
     std.sys.Env.Test.set("HOME", home.clone())
     home
@@ -417,11 +417,12 @@ test "e8_graph mcp end to end grep find graph" {
             e8g_cap_clear()
 
             let reqs = Vec.new<str>()
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"g1\",\"method\":\"tools/call\",\"params\":{\"name\":\"grep\",\"arguments\":{\"pattern\":\"validateSession\",\"level\":\"snippet\",\"root\":\"$root\"}}}")
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"f1\",\"method\":\"tools/call\",\"params\":{\"name\":\"find\",\"arguments\":{\"query\":\"validateSession\",\"root\":\"$root\"}}}")
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"ix\",\"method\":\"tools/call\",\"params\":{\"name\":\"graph\",\"arguments\":{\"subcommand\":\"index\",\"root\":\"$root\"}}}")
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"method\":\"tools/call\",\"params\":{\"name\":\"graph\",\"arguments\":{\"subcommand\":\"callers\",\"target\":\"validateSession\",\"root\":\"$root\"}}}")
-            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"m1\",\"method\":\"tools/call\",\"params\":{\"name\":\"graph\",\"arguments\":{\"subcommand\":\"callers\",\"target\":\"validateSesion\",\"root\":\"$root\"}}}")
+            let rj = json_str(root.clone())
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"g1\",\"method\":\"tools/call\",\"params\":{\"name\":\"grep\",\"arguments\":{\"pattern\":\"validateSession\",\"level\":\"snippet\",\"root\":$rj}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"f1\",\"method\":\"tools/call\",\"params\":{\"name\":\"find\",\"arguments\":{\"query\":\"validateSession\",\"root\":$rj}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"ix\",\"method\":\"tools/call\",\"params\":{\"name\":\"graph\",\"arguments\":{\"subcommand\":\"index\",\"root\":$rj}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"method\":\"tools/call\",\"params\":{\"name\":\"graph\",\"arguments\":{\"subcommand\":\"callers\",\"target\":\"validateSession\",\"root\":$rj}}}")
+            reqs.push("{\"jsonrpc\":\"2.0\",\"id\":\"m1\",\"method\":\"tools/call\",\"params\":{\"name\":\"graph\",\"arguments\":{\"subcommand\":\"callers\",\"target\":\"validateSesion\",\"root\":$rj}}}")
             e8g_feed_rpc(reqs)
             let rc = run_mcp(.Some(root.clone()))
             assert rc == 0
