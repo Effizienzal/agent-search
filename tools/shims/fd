@@ -1,0 +1,132 @@
+#!/bin/sh
+# ags drop-in shim for fd: routes simple agent calls to `ags glob`,
+# otherwise passes through to the real fd byte-for-byte.
+set -u
+
+AGS="${AGS_BIN:-$(command -v ags 2>/dev/null || true)}"
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+NEW_PATH=
+OLD_IFS=$IFS
+IFS=:
+for d in ${PATH:-}; do
+    [ -n "$d" ] || continue
+    rd=$(CDPATH= cd -- "$d" 2>/dev/null && pwd -P) || rd="$d"
+    [ "$rd" = "$SELF_DIR" ] && continue
+    NEW_PATH="${NEW_PATH:+$NEW_PATH:}$d"
+done
+IFS=$OLD_IFS
+REAL=$(PATH=$NEW_PATH command -v fd 2>/dev/null || true)
+
+quote_arg() {
+    q=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+    printf "'%s'" "$q"
+}
+
+ALL_Q=
+for _arg in "$@"; do
+    ALL_Q="$ALL_Q $(quote_arg "$_arg")"
+done
+
+log_line() {
+    [ -n "${AGS_SHIM_LOG:-}" ] || return 0
+    printf 'shim=fd mode=%s %s\n' "$1" "$2" >> "$AGS_SHIM_LOG" 2>/dev/null || true
+}
+
+passthrough() {
+    log_line passthrough "$1"
+    if [ -z "$REAL" ] || [ ! -x "$REAL" ]; then
+        printf 'fd shim: real fd not found on PATH\n' >&2
+        exit 127
+    fi
+    eval "exec \"\$REAL\"$ALL_Q"
+}
+
+if [ "${AGS_PASSTHROUGH:-}" = "1" ]; then passthrough "env"; fi
+if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
+if [ -z "$AGS" ] || [ ! -x "$AGS" ]; then passthrough "no-ags"; fi
+
+OPT_PREFIX=
+PATTERN=
+ROOT=
+HAVE_ROOT=0
+END_OPTS=0
+while [ $# -gt 0 ]; do
+    a=$1
+    shift
+    if [ "$END_OPTS" = 1 ]; then
+        if [ -z "$PATTERN" ]; then PATTERN=$a
+        elif [ "$HAVE_ROOT" = 0 ]; then ROOT=$a; HAVE_ROOT=1
+        else passthrough "extra-operand"
+        fi
+        continue
+    fi
+    case "$a" in
+        --)
+            END_OPTS=1
+            ;;
+        -H|--hidden)
+            OPT_PREFIX="$OPT_PREFIX --hidden"
+            ;;
+        -I|--no-ignore)
+            OPT_PREFIX="$OPT_PREFIX --no-ignore"
+            ;;
+        -L|--follow)
+            OPT_PREFIX="$OPT_PREFIX --follow"
+            ;;
+        -t|--type)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            OPT_PREFIX="$OPT_PREFIX --type $(quote_arg "$v")"
+            ;;
+        -e|--extension)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            OPT_PREFIX="$OPT_PREFIX --ext $(quote_arg "$v")"
+            ;;
+        -d|--max-depth|--depth)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            OPT_PREFIX="$OPT_PREFIX --depth $(quote_arg "$v")"
+            ;;
+        -E|--exclude)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            OPT_PREFIX="$OPT_PREFIX --exclude $(quote_arg "$v")"
+            ;;
+        -*)
+            passthrough "unrecognized-flag"
+            ;;
+        *)
+            if [ -z "$PATTERN" ]; then
+                PATTERN=$a
+            elif [ "$HAVE_ROOT" = 0 ]; then
+                ROOT=$a; HAVE_ROOT=1
+            else
+                passthrough "extra-operand"
+            fi
+            ;;
+    esac
+done
+
+# fd uses regex matching by default; for simple literal patterns match as a
+# filename substring. If the user supplied glob/regex metacharacters, pass
+# through instead of guessing.
+if [ -z "$PATTERN" ]; then
+    GLOB='**'
+else
+    case "$PATTERN" in
+        *[*?\[\].+^$(){}|\\]*)
+            passthrough "complex-pattern"
+            ;;
+        *)
+            GLOB="*${PATTERN}*"
+            ;;
+    esac
+fi
+
+MAPPED="$OPT_PREFIX"
+[ "$HAVE_ROOT" = 1 ] && MAPPED="$MAPPED --root $(quote_arg "$ROOT")"
+MAPPED="$MAPPED $(quote_arg "$GLOB")"
+
+log_line ags "args=$*"
+eval "exec \"\$AGS\" glob $MAPPED"

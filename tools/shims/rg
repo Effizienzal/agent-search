@@ -1,0 +1,128 @@
+#!/bin/sh
+# ags drop-in shim for rg: routes simple agent calls to `ags grep`,
+# otherwise passes through to the real rg byte-for-byte.
+set -u
+
+AGS="${AGS_BIN:-$(command -v ags 2>/dev/null || true)}"
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+NEW_PATH=
+OLD_IFS=$IFS
+IFS=:
+for d in ${PATH:-}; do
+    [ -n "$d" ] || continue
+    rd=$(CDPATH= cd -- "$d" 2>/dev/null && pwd -P) || rd="$d"
+    [ "$rd" = "$SELF_DIR" ] && continue
+    NEW_PATH="${NEW_PATH:+$NEW_PATH:}$d"
+done
+IFS=$OLD_IFS
+REAL=$(PATH=$NEW_PATH command -v rg 2>/dev/null || true)
+
+# Quote one argument safely for eval-built command line.
+quote_arg() {
+    q=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+    printf "'%s'" "$q"
+}
+
+ALL_Q=
+for _arg in "$@"; do
+    ALL_Q="$ALL_Q $(quote_arg "$_arg")"
+done
+
+log_line() {
+    [ -n "${AGS_SHIM_LOG:-}" ] || return 0
+    printf 'shim=rg mode=%s %s\n' "$1" "$2" >> "$AGS_SHIM_LOG" 2>/dev/null || true
+}
+
+passthrough() {
+    log_line passthrough "$1"
+    if [ -z "$REAL" ] || [ ! -x "$REAL" ]; then
+        printf 'rg shim: real rg not found on PATH\n' >&2
+        exit 127
+    fi
+    eval "exec \"\$REAL\"$ALL_Q"
+}
+
+# In these cases the real binary owns the call exactly.
+if [ "${AGS_PASSTHROUGH:-}" = "1" ]; then passthrough "env"; fi
+if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
+if [ -z "$AGS" ] || [ ! -x "$AGS" ]; then passthrough "no-ags"; fi
+
+MAPPED=
+HAVE_PATTERN=0
+END_OPTS=0
+while [ $# -gt 0 ]; do
+    a=$1
+    shift
+    if [ "$END_OPTS" = 1 ]; then
+        MAPPED="$MAPPED $(quote_arg "$a")"
+        HAVE_PATTERN=1
+        continue
+    fi
+    case "$a" in
+        --)
+            END_OPTS=1
+            MAPPED="$MAPPED --"
+            ;;
+        -i|--ignore-case)
+            MAPPED="$MAPPED -i"
+            ;;
+        -w|--word)
+            MAPPED="$MAPPED -w"
+            ;;
+        -F|--fixed-strings|--fixed)
+            MAPPED="$MAPPED -F"
+            ;;
+        -S|--smart-case)
+            MAPPED="$MAPPED -S"
+            ;;
+        -n|--line-number)
+            # ags grep includes line numbers by default.
+            ;;
+        --hidden)
+            MAPPED="$MAPPED --hidden"
+            ;;
+        --no-ignore)
+            MAPPED="$MAPPED --no-ignore"
+            ;;
+        --follow)
+            MAPPED="$MAPPED --follow"
+            ;;
+        -e)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            MAPPED="$MAPPED -e $(quote_arg "$v")"
+            HAVE_PATTERN=1
+            ;;
+        -g|--glob)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            MAPPED="$MAPPED --path $(quote_arg "$v")"
+            ;;
+        --glob=*)
+            v=${a#*=}
+            MAPPED="$MAPPED --path $(quote_arg "$v")"
+            ;;
+        -t|--type)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            MAPPED="$MAPPED --type $(quote_arg "$v")"
+            ;;
+        -m|--max-count)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            MAPPED="$MAPPED --per-file $(quote_arg "$v")"
+            ;;
+        -*)
+            passthrough "unrecognized-flag"
+            ;;
+        *)
+            MAPPED="$MAPPED $(quote_arg "$a")"
+            HAVE_PATTERN=1
+            ;;
+    esac
+done
+
+[ "$HAVE_PATTERN" = 1 ] || passthrough "no-pattern"
+
+log_line ags "args=$*"
+eval "exec \"\$AGS\" grep $MAPPED"
