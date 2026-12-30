@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #ifndef REAL_AGS_BIN
-#define REAL_AGS_BIN "/Users/effizienzal/Documents/Projects/agent-search/agent-search"
+#error "Define REAL_AGS_BIN at compile time: cc -O2 -Wall -Wextra -DREAL_AGS_BIN=\"<abs-path-to-agent-search>\" tools/ags_logger_shim.c -o ~/.local/bin/agent-search"
 #endif
 
 static uint64_t monotonic_ns(void) {
