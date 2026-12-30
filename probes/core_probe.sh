@@ -7,4 +7,3 @@ case "$ver" in
 esac
 printf 'PROBE_OK toolchain=0.0.25\n'
 printf 'PROBE_OK version=%s\n' "$(printf '%s' "$ver" | awk '{print $2}')"
-printf 'PROBE_OK cwd=%s\n' "$(pwd -P)"

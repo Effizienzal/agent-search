@@ -23,7 +23,7 @@ def main():
         ("grep_snippet", ["grep", "validate_command", "--snippet", "--limit", "10"]),
         ("grep_scope_kind", ["grep", "dispatch", "--scope", "--kind", "--limit", "10"]),
         ("glob_blood", ["glob", "*.blood"]),
-        ("read_exact", ["read", "main.blood:1-40"]),
+        ("read_exact", ["read", "src/main.blood:1-40"]),
         ("find_concept", ["find", "session config root", "--limit", "8"]),
     ]
     styles = ["textual", "grammar", "terminal"]

@@ -55,8 +55,8 @@ def main():
         ("ags_grep_jsonl", ["./agent-search", "grep", "validate_command", "--format", "jsonl"]),
         ("find_glob", ["find", ".", "-maxdepth", "2", "-name", "*.blood"]),
         ("ags_glob", ["./agent-search", "glob", "*.blood", "--format", "text"]),
-        ("sed_read", ["sed", "-n", "1,60p", "main.blood"]),
-        ("ags_read_exact", ["./agent-search", "read", "main.blood:1-60", "--format", "text"]),
+        ("sed_read", ["sed", "-n", "1,60p", "src/main.blood"]),
+        ("ags_read_exact", ["./agent-search", "read", "src/main.blood:1-60", "--format", "text"]),
         ("ags_find_concept", ["./agent-search", "find", "dispatch cli", "--format", "text"]),
     ]
     results = [bench(name, cmd, warmup=3, runs=runs) for name, cmd in cases]

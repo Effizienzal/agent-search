@@ -15,8 +15,8 @@ probes = [
     name = "core-cli",
     status = "passing",
     harness = "probes/core_probe.sh",
-    harness_sha256 = "6fcb4288c40fcb5190e43cd949eaf1a38aec0d324bbb3740c0393395193a6133",
+    harness_sha256 = "e95be0bd36c084aae80c0ae1d8c6d9fc3acbd7470028fad80105eac00241534e",
     output = "probes/core_probe.out",
-    output_sha256 = "689dcdd3b86793f3b658852f126dc4ba7fad8b5744851438d9229e1cf3482312",
+    output_sha256 = "166f93d418879a2f9d3ee7011dcced2b375ac1ef7b36d290db2264de6dc557bf",
   },
 ]
