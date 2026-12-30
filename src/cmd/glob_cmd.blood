@@ -472,6 +472,9 @@ fn in_dir_scopes(rel: str, scopes: Vec<str>) -> bool {
 }
 
 pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    if std.sys.Env.var("AGS_AGENT_CALL") == .Some("1") {
+        o.agent_call = true
+    }
     let started = std.perf.now_ns()
     let pos = Vec.new<GlobPattern>()
     let neg = Vec.new<GlobPattern>()
@@ -741,6 +744,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     timed_out: timed_out,
                     skipped: counts_base,
                     warnings: sort_dedup_warnings(warnings.clone()),
+                    compact_envelope: opts.agent_call,
                 }
                 // Find the largest prefix of rows that fits.
                 let prefix = Vec.new<u64>()
@@ -775,6 +779,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                         timed_out: timed_out,
                         skipped: counts_base,
                         warnings: sort_dedup_warnings(w),
+                        compact_envelope: opts.agent_call,
                     }
                     let est = (prefix[n] + budget_fixed_bytes(m, fmt, style) + 3) / 4
                     if est <= b {
@@ -835,6 +840,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             warnings: sorted_warnings(warnings),
             spill_path: spill_path,
             spill_bytes: spill_bytes,
+            compact_envelope: opts.agent_call,
         }
         if timed_out && shown == 0 {
             fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")
@@ -1023,6 +1029,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     timed_out: timed_out,
                     skipped: counts,
                     warnings: sort_dedup_warnings(w),
+                    compact_envelope: opts.agent_call,
                 }
                 let est = (prefix[n] + budget_fixed_bytes(m, fmt, style) + 3) / 4
                 if est <= b {
@@ -1083,6 +1090,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         cliffs: graph_cliffs_json,
         spill_path: spill_path,
         spill_bytes: spill_bytes,
+        compact_envelope: opts.agent_call,
     }
     if timed_out && shown == 0 {
         fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")

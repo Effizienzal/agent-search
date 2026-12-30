@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -28,6 +29,54 @@ import telemetry as telemetry_mod  # noqa: E402
 
 REPO_ROOT = HERE.parent.parent
 DEFAULT_MODEL = "vercel/deepseek/deepseek-v4.1-flash#low"
+DROPIN_SAFE_SHELL_TOOLS = ("ls", "sed", "head", "tail", "nl", "wc", "du", "cat")
+DROPIN_SHIM_NAMES = ("rg", "fd")
+
+
+def _find_real_binary(name: str, exclude_dir: Path) -> str | None:
+    try:
+        exclude_real = str(exclude_dir.resolve())
+    except OSError:
+        exclude_real = str(exclude_dir)
+    parts: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        try:
+            resolved = str(Path(entry).resolve())
+        except OSError:
+            resolved = entry
+        if resolved == exclude_real:
+            continue
+        parts.append(entry)
+    return shutil.which(name, path=os.pathsep.join(parts))
+
+
+def _configure_dropin_shims(arm: str, shim_dir: Path, real_bin: Path,
+                            ags_path: Path | None,
+                            env: dict[str, str]) -> dict[str, str]:
+    """Configure drop-in rg/fd shims and safe shell tools for arm_2/arm_3."""
+    if arm not in ("arm_2", "arm_3"):
+        return env
+    real_bin.mkdir(parents=True, exist_ok=True)
+    shims_src_dir = REPO_ROOT / "tools" / "shims"
+    for tool in DROPIN_SAFE_SHELL_TOOLS:
+        run_suite._write_shim_binary(shim_dir, tool, run_suite._which(tool))
+    for name in DROPIN_SHIM_NAMES:
+        run_suite._write_shim_binary(real_bin, name, _find_real_binary(name, shims_src_dir))
+        dest = shim_dir / name
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to((shims_src_dir / name).resolve())
+    env["AGS_AGENT_CALL"] = "1"
+    if ags_path is not None:
+        env["AGS_BIN"] = str(Path(ags_path).resolve())
+    if arm == "arm_2":
+        env["AGS_SHIM_EXTRA_ARGS"] = "--no-graph"
+    else:
+        env.pop("AGS_SHIM_EXTRA_ARGS", None)
+    env["PATH"] = f"{shim_dir}{os.pathsep}{real_bin}"
+    return env
 
 
 def parse_csv(value: Any) -> list[str]:
@@ -139,6 +188,7 @@ def _trial_record(task: dict, arm: str, args: argparse.Namespace,
         "final_text": telemetry.get("final_text", ""),
         "model": args.model, "provider": args.provider,
         "feature_flags": dict(getattr(args, "env_dict", {}) or {}),
+        "dropin_shims": bool(getattr(args, "dropin_shims", True)),
         "ags_sha256": ags_sha256,
         "graph_index_ms": graph_index_ms,
     }
@@ -195,6 +245,8 @@ def _run_trial_v3(task: dict, arm: str, args: argparse.Namespace, oracle: dict,
         )
         run_suite._write_trial_config(xdg_config, task, arm, config)
         env = run_suite._base_env(xdg_config, xdg_cache, shim_dir)
+        if bool(getattr(args, "dropin_shims", True)) and arm in ("arm_2", "arm_3"):
+            _configure_dropin_shims(arm, shim_dir, tmp_root / "real_bin", ags_path, env)
         env.update(getattr(args, "env_dict", {}) or {})
         cmd = runtime["command"](task["prompt"])
         graph_index_ms = None
@@ -586,6 +638,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--concurrency", type=int, default=4)
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--max-spend-usd", type=float, default=None)
+    p.add_argument("--dropin-shims", dest="dropin_shims", action="store_true",
+                   default=True,
+                   help="Route rg/fd through drop-in tools/shims for arm_2/arm_3 (default)")
+    p.add_argument("--no-dropin-shims", dest="dropin_shims", action="store_false",
+                   help="Disable drop-in shims for arm_2/arm_3")
     p.add_argument("--env", action="append", default=[],
                    help="KEY=VAL passed to trials; repeatable")
     p.add_argument("--analyze-only", default=None,

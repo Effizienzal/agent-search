@@ -166,6 +166,7 @@ pub struct Options {
     pub version: bool = false
     pub no_infer: bool = false
     pub explain_route: bool = false
+    pub agent_call: bool = false
     pub config_warnings: Vec<str> = Vec.new<str>()
     pub ignore_patterns: Vec<str> = Vec.new<str>()
     pub user_allowed_roots: Vec<str> = Vec.new<str>()

@@ -1225,7 +1225,11 @@ fn g_render_row_text(r: GrepRow, o: Options) -> str {
             body.push(r.render_lines[i])
         }
         if raw_payload.len() > 0 {
-            out.push(wrap_untrusted_with_id(body, marker_id(raw_payload)))
+            if o.agent_call {
+                out.push(wrap_untrusted_mode(body, true))
+            } else {
+                out.push(wrap_untrusted_with_id(body, marker_id(raw_payload)))
+            }
         } else {
             out.push(body)
         }
@@ -1255,7 +1259,11 @@ fn g_render_row_text(r: GrepRow, o: Options) -> str {
             body.push(g_snippet_prefix(r.render_start + i, r.render_lines[i]))
         }
         if raw_payload.len() > 0 {
-            out.push(wrap_untrusted_with_id(body, marker_id(raw_payload)))
+            if o.agent_call {
+                out.push(wrap_untrusted_mode(body, true))
+            } else {
+                out.push(wrap_untrusted_with_id(body, marker_id(raw_payload)))
+            }
         } else {
             out.push(body)
         }
@@ -1642,6 +1650,9 @@ fn g_load_patterns_file(root: str, raw: str) -> str needs { std.sys.Fs, std.sys.
 }
 
 pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    if std.sys.Env.var("AGS_AGENT_CALL") == .Some("1") {
+        o.agent_call = true
+    }
     let started = std.perf.now_ns()
     // Part II.6: Load graph index if any II.6 flag is active.
     let need_graph = o.symbol_only || o.exact_symbol is .Some(_) || o.grep_callers is .Some(_) || o.grep_callees is .Some(_)
@@ -1699,6 +1710,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     warnings: sort_dedup_warnings(warns),
                     did_you_mean: r.suggestions,
                     cliffs: cj,
+                    compact_envelope: o.agent_call,
                 }
                 g_emit_result(root.clone(), o, meta, Vec.new<GrepRow>(), Vec.new<GrepCountRow>(), 0)?
                 g_emit_stats(o, started)?
@@ -1777,6 +1789,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 skipped: SkipCounts {},
                 warnings: sort_dedup_warnings(warns),
                 cliffs: cj,
+                compact_envelope: o.agent_call,
             }
             g_emit_result(root.clone(), o, meta, kept, Vec.new<GrepCountRow>(), 0)?
             g_emit_stats(o, started)?
@@ -2255,6 +2268,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                         timed_out: timed,
                         skipped: counts,
                         warnings: sort_dedup_warnings(w),
+                        compact_envelope: o.agent_call,
                     }
                     let est = (prefix[n] + g_budget_fixed_bytes(m, o) + 3) / 4
                     if est <= budget_eff {
@@ -2313,6 +2327,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                         timed_out: timed,
                         skipped: counts,
                         warnings: sort_dedup_warnings(w),
+                        compact_envelope: o.agent_call,
                     }
                     let est = (prefix[n] + g_budget_fixed_bytes(m, o) + 3) / 4
                     if est <= budget_eff {
@@ -2363,6 +2378,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         skipped: counts,
         warnings: sort_dedup_warnings(warnings),
         cliffs: graph_cliffs_json,
+        compact_envelope: o.agent_call,
     }
     if o.spill == "auto" && truncated {
         let full_text = ""

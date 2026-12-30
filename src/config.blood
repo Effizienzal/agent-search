@@ -487,6 +487,12 @@ pub fn apply_env(mut o: Options) needs { std.sys.Env } {
             o.cache_dir = .Some(s.clone())
         }
     }
+    let vac = std.sys.Env.var("AGS_AGENT_CALL")
+    if vac is .Some(s) {
+        if s == "1" {
+            o.agent_call = true
+        }
+    }
 }
 
 fn path_exists_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -594,7 +600,56 @@ pub fn resolve_auto_root(cwd: str) -> str needs { std.sys.Fs } {
     resolve_repo_base(cwd)
 }
 
-/// H2: an explicit root outside the cwd repository needs a matching allowed_roots entry.
+fn strip_trailing_slash(path: str) -> str {
+    let p = path.clone()
+    while p.len() > 1 && p.ends_with("/") {
+        p = p[0..p.len() - 1].clone()
+    }
+    p
+}
+
+fn is_sensitive_system_dir(path: str) -> bool {
+    let p = strip_trailing_slash(path)
+    if p == "/" || p.is_empty() {
+        return true
+    }
+    let blocked = [
+        "/etc", "/private/etc", "/usr", "/System", "/Library",
+        "/proc", "/sys", "/dev", "/root", "/bin", "/sbin",
+    ]
+    for i in 0..blocked.len() {
+        if is_under_abs(p, blocked[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_under_temp_dir(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = strip_trailing_slash(path)
+    if p == "/tmp" || p == "/private/tmp" || p == "/var/folders" || p == "/private/var/folders" {
+        return false
+    }
+    if is_under_abs(p, "/tmp") || is_under_abs(p, "/private/tmp") || is_under_abs(p, "/var/folders") || is_under_abs(p, "/private/var/folders") {
+        return true
+    }
+    let td = std.sys.Env.var("TMPDIR")
+    if td is .Some(raw) {
+        if !raw.is_empty() {
+            let resolved: Option<str> = try { Option.Some(std.sys.Fs.resolve(raw)?) } catch { _ => .None }
+            if resolved is .Some(rp) {
+                let base = strip_trailing_slash(rp)
+                if base != "/" && !is_sensitive_system_dir(base) && p != base && is_under_abs(p, base) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// H2: an explicit root outside the cwd repository needs a matching allowed_roots entry,
+/// unless it is an existing non-VCS directory under a standard temp directory.
 pub fn check_root_allowed(root: str, repo_base: str, allowed_roots: Vec<str>, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if is_under_abs(root, repo_base) {
         return true
@@ -616,6 +671,12 @@ pub fn check_root_allowed(root: str, repo_base: str, allowed_roots: Vec<str>, cw
             if is_under_abs(root, rp) {
                 return true
             }
+        }
+    }
+    let resolved_root: Option<str> = try { Option.Some(std.sys.Fs.resolve(root)?) } catch { _ => .None }
+    if resolved_root is .Some(rr) {
+        if !is_sensitive_system_dir(rr) && !has_vcs_segment(root) && !has_vcs_segment(rr) && is_under_temp_dir(rr) && path_exists_dir(rr) {
+            return true
         }
     }
     false

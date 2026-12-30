@@ -2347,6 +2347,7 @@ fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: 
                 did_you_mean: base.did_you_mean.clone(),
                 cliffs: cj.clone(),
                 facets: base.facets.clone(),
+                compact_envelope: base.compact_envelope,
             }
             let est = (prefix[n] + gc_budget_fixed_bytes(m, fmt, style) + 3) / 4
             if est <= budget_v {
@@ -2368,6 +2369,7 @@ fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: 
                         did_you_mean: base.did_you_mean.clone(),
                         cliffs: cj,
                         facets: base.facets.clone(),
+                        compact_envelope: base.compact_envelope,
                     }
                     cliffs_json = gc_cliff_json_for(g.clone(), wid.clone(), acc.clone(), stale_files, true, sym_name.clone())
                     cliffs_text = ct
@@ -2659,6 +2661,7 @@ fn gc_base_meta(o: Options, mode: str, completed: bool, total: Option<u64>, show
         did_you_mean: did.clone(),
         cliffs: .None,
         facets: .None,
+        compact_envelope: o.agent_call,
     }
 }
 
@@ -2694,6 +2697,9 @@ fn gc_stats_line(o: Options, started: u64, extra: str) needs { std.sys.Stdio } f
 }
 
 pub fn run_graph(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    if std.sys.Env.var("AGS_AGENT_CALL") == .Some("1") {
+        o.agent_call = true
+    }
     let started = std.perf.now_ns()
     let deadline = started + o.timeout_ms * 1000000
     let fmt = o.format ?? "tsv"

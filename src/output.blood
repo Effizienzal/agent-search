@@ -119,6 +119,7 @@ pub struct OutputMeta {
     pub facets: Option<str> = .None
     pub spill_path: Option<str> = .None
     pub spill_bytes: u64 = 0
+    pub compact_envelope: bool = false
 }
 
 pub fn skip_json(c: SkipCounts) -> str {
@@ -127,6 +128,25 @@ pub fn skip_json(c: SkipCounts) -> str {
 
 pub fn skip_text(c: SkipCounts) -> str {
     "ignored=${c.ignored},hidden=${c.hidden},binary=${c.binary},generated=${c.generated},too_large=${c.too_large},permission_denied=${c.permission_denied},sensitive=${c.sensitive},minified=${c.minified},non_utf8=${c.non_utf8},parse_error=${c.parse_error}"
+}
+
+pub fn skip_text_compact(c: SkipCounts) -> str {
+    let parts = Vec.new<str>()
+    if c.ignored > 0 { parts.push("ignored=${c.ignored}") }
+    if c.hidden > 0 { parts.push("hidden=${c.hidden}") }
+    if c.binary > 0 { parts.push("binary=${c.binary}") }
+    if c.generated > 0 { parts.push("generated=${c.generated}") }
+    if c.too_large > 0 { parts.push("too_large=${c.too_large}") }
+    if c.permission_denied > 0 { parts.push("permission_denied=${c.permission_denied}") }
+    if c.sensitive > 0 { parts.push("sensitive=${c.sensitive}") }
+    if c.minified > 0 { parts.push("minified=${c.minified}") }
+    if c.non_utf8 > 0 { parts.push("non_utf8=${c.non_utf8}") }
+    if c.parse_error > 0 { parts.push("parse_error=${c.parse_error}") }
+    if parts.is_empty() {
+        "none".clone()
+    } else {
+        std.text.join(parts, ",")
+    }
 }
 
 pub fn json_str_array(items: Vec<str>) -> str {
@@ -217,7 +237,6 @@ pub fn meta_record_jsonl(m: OutputMeta) -> str {
 
 pub fn footer_text(m: OutputMeta, _style: str) -> str {
     let total_text = if m.total is .Some(t) { "$t" } else { "unknown".clone() }
-    let warnings = text_str_array(m.warnings)
     let out = "#done c:"
     out.push(json_bool(m.completed))
     out.push(" t:")
@@ -225,9 +244,17 @@ pub fn footer_text(m: OutputMeta, _style: str) -> str {
     out.push(" tr:")
     out.push(json_bool(m.truncated))
     out.push(" s:${m.shown} sk:")
-    out.push(skip_text(m.skipped))
-    out.push(" w:")
-    out.push(warnings)
+    if m.compact_envelope {
+        out.push(skip_text_compact(m.skipped))
+        if !m.warnings.is_empty() {
+            out.push(" w:")
+            out.push(text_str_array(m.warnings))
+        }
+    } else {
+        out.push(skip_text(m.skipped))
+        out.push(" w:")
+        out.push(text_str_array(m.warnings))
+    }
     if m.spill_path is .Some(sp) {
         out.push(";spill=")
         out.push(ctl_escape(sp))
@@ -761,5 +788,20 @@ pub fn wrap_untrusted_with_id(payload_rendered: str, id: str) -> str {
     out.push(escape_markers(payload_rendered))
     out.push("\nUNTRUSTED REPOSITORY CONTENT END ")
     out.push(id)
+    out
+}
+
+pub fn escape_compact_markers(payload: str) -> str {
+    let a = payload.replace("<<<untrusted", "<\\<\\<untrusted")
+    a.replace(">>>", ">\\>\\>")
+}
+
+pub fn wrap_untrusted_mode(payload: str, compact: bool) -> str {
+    if !compact {
+        return wrap_untrusted(payload)
+    }
+    let out = "<<<untrusted\n"
+    out.push(escape_compact_markers(payload))
+    out.push("\n>>>")
     out
 }

@@ -1015,7 +1015,7 @@ pub fn find_row_tsv(r: FindRow) -> str {
     out
 }
 
-pub fn find_row_text(r: FindRow, _style: str) -> str {
+pub fn find_row_text(r: FindRow, _style: str, compact: bool) -> str {
     let out = "${r.rank}. "
     out.push(ctl_escape(r.path))
     out.push(":${r.line} score=")
@@ -1040,14 +1040,18 @@ pub fn find_row_text(r: FindRow, _style: str) -> str {
                 rendered.push("${r.snippet_start + i}:")
                 rendered.push(lines[i])
             }
-            out.push(wrap_untrusted_with_id(rendered, id))
+            if compact {
+                out.push(wrap_untrusted_mode(rendered, true))
+            } else {
+                out.push(wrap_untrusted_with_id(rendered, id))
+            }
             out.push("\n")
         }
     }
     out
 }
 
-fn find_render_row(r: FindRow, fmt: str, style: str) -> str {
+fn find_render_row(r: FindRow, fmt: str, style: str, compact: bool) -> str {
     if fmt == "jsonl" {
         let s = find_row_json(r)
         s.push("\n")
@@ -1057,7 +1061,7 @@ fn find_render_row(r: FindRow, fmt: str, style: str) -> str {
         s.push("\n")
         s
     } else {
-        find_row_text(r, style)
+        find_row_text(r, style, compact)
     }
 }
 
@@ -1118,7 +1122,7 @@ fn find_render_and_emit(o: Options, m: OutputMeta, rows: Vec<FindRow>) needs { s
     if fmt == "jsonl" {
         let out = ""
         for i in 0..rows.len() {
-            out.push(find_render_row(rows[i], fmt, style))
+            out.push(find_render_row(rows[i], fmt, style, o.agent_call))
         }
         out.push(meta_record_jsonl(m))
         out.push("\n")
@@ -1126,7 +1130,7 @@ fn find_render_and_emit(o: Options, m: OutputMeta, rows: Vec<FindRow>) needs { s
     } else if fmt == "tsv" {
         let out = ""
         for i in 0..rows.len() {
-            out.push(find_render_row(rows[i], fmt, style))
+            out.push(find_render_row(rows[i], fmt, style, o.agent_call))
         }
         if out.len() > 0 {
             find_write_stdout(out)?
@@ -1143,7 +1147,7 @@ fn find_render_and_emit(o: Options, m: OutputMeta, rows: Vec<FindRow>) needs { s
     } else {
         let out = ""
         for i in 0..rows.len() {
-            out.push(find_render_row(rows[i], fmt, style))
+            out.push(find_render_row(rows[i], fmt, style, o.agent_call))
         }
         out.push(footer_text(m, style))
         out.push("\n")
@@ -1508,6 +1512,9 @@ fn find_build_facets(rows: Vec<FindRow>) -> str {
 // --------------------------------- main -------------------------------------
 
 pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Error } {
+    if std.sys.Env.var("AGS_AGENT_CALL") == .Some("1") {
+        o.agent_call = true
+    }
     let started = std.perf.now_ns()
     let deadline_ns = started + o.timeout_ms * 1000000
     let fmt = o.format ?? "tsv"
@@ -1546,6 +1553,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 warnings: sort_dedup_warnings(warns),
                 did_you_mean: r.suggestions,
                 cliffs: cj,
+                compact_envelope: o.agent_call,
             }
             find_render_and_emit(o, meta, Vec.new<FindRow>())?
             find_emit_stats(o, started)?
@@ -1676,6 +1684,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             skipped: SkipCounts {},
             warnings: sort_dedup_warnings(warns),
             cliffs: cj,
+            compact_envelope: o.agent_call,
         }
         find_render_and_emit(o, meta, rows)?
         find_emit_stats(o, started)?
@@ -1991,7 +2000,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         let prefix = Vec.new<u64>()
         prefix.push(0)
         for i in 0..selected.len() {
-            let s = find_render_row(selected[i], fmt, style)
+            let s = find_render_row(selected[i], fmt, style, o.agent_call)
             prefix.push(prefix[i] + s.len())
         }
         let n_rows = selected.len()
@@ -2021,6 +2030,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 skipped: counts,
                 warnings: sort_dedup_warnings(w),
                 facets: facets_opt.clone(),
+                compact_envelope: o.agent_call,
             }
             let est = (prefix[n] + find_budget_fixed_bytes(m, fmt, style, o.no_hints, o.quiet) + 3) / 4
             if est <= budget_val {
@@ -2084,11 +2094,12 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         did_you_mean: has_sym_did,
         cliffs: has_sym_cliffs,
         facets: facets_opt,
+        compact_envelope: o.agent_call,
     }
     if o.spill == "auto" && truncated {
         let full_text = ""
         for i in 0..all_rows.len() {
-            full_text.push(find_render_row(all_rows[i].clone(), fmt, style))
+            full_text.push(find_render_row(all_rows[i].clone(), fmt, style, o.agent_call))
         }
         let cd = if o.cache != "off" { resolve_cache_dir(o, root) ?? "" } else { "" }
         let res = write_spill_file(cd, "find", fmt, full_text, marker_id(full_text))

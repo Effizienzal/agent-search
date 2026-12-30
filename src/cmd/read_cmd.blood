@@ -1092,22 +1092,33 @@ fn render_prefixed(content: str, start_line: u64, count: u64) -> str {
     out
 }
 
-fn read_payload_text(row: ReadRow, raw_mode: bool) -> str {
+fn read_payload_text(row: ReadRow, raw_mode: bool, compact: bool) -> str {
     let id = marker_id(row.content)
     if row.returned is .None {
+        if compact {
+            return wrap_untrusted_mode(row.content, true)
+        }
         return wrap_untrusted_with_id(row.content, id)
     }
     let ret = row.returned ?? ""
     let bounds = range_bounds(ret)
     let count = if bounds.1 >= bounds.0 { bounds.1 - bounds.0 + 1 } else { 1 }
     if raw_mode {
-        wrap_untrusted_with_id(row.content, id)
+        if compact {
+            wrap_untrusted_mode(row.content, true)
+        } else {
+            wrap_untrusted_with_id(row.content, id)
+        }
     } else {
-        wrap_untrusted_with_id(render_prefixed(row.content, bounds.0, count), id)
+        if compact {
+            wrap_untrusted_mode(render_prefixed(row.content, bounds.0, count), true)
+        } else {
+            wrap_untrusted_with_id(render_prefixed(row.content, bounds.0, count), id)
+        }
     }
 }
 
-fn render_read_single_text(row: ReadRow, _style: str, raw_mode: bool) -> str {
+fn render_read_single_text(row: ReadRow, _style: str, raw_mode: bool, compact: bool) -> str {
     let out = ""
     let path_e = ctl_escape(row.path)
     if row.empty {
@@ -1147,16 +1158,16 @@ fn render_read_single_text(row: ReadRow, _style: str, raw_mode: bool) -> str {
         out.push("\n")
     }
     if row.delta_applied {
-        out.push(read_payload_text(row, raw_mode))
+        out.push(read_payload_text(row, raw_mode, compact))
         out.push("\n")
     } else {
-        out.push(read_payload_text(row, raw_mode))
+        out.push(read_payload_text(row, raw_mode, compact))
         out.push("\n")
     }
     out
 }
 
-fn render_read_batch_text(rows: Vec<ReadRow>, raw_mode: bool, _style: str) -> str {
+fn render_read_batch_text(rows: Vec<ReadRow>, raw_mode: bool, _style: str, compact: bool) -> str {
     let out = ""
     for i in 0..rows.len() {
         let row = rows[i]
@@ -1191,7 +1202,7 @@ fn render_read_batch_text(rows: Vec<ReadRow>, raw_mode: bool, _style: str) -> st
                     }
                     out.push("\n")
                 }
-                out.push(read_payload_text(row, raw_mode))
+                out.push(read_payload_text(row, raw_mode, compact))
                 out.push("\n")
             }
         } else {
@@ -1789,6 +1800,9 @@ fn merge_batch_items(items: Vec<StdinItem>) -> Vec<StdinItem> {
 }
 
 pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
+    if std.sys.Env.var("AGS_AGENT_CALL") == .Some("1") {
+        o.agent_call = true
+    }
     let started = std.perf.now_ns()
     let cd = ""
     if o.cache != "off" {
@@ -1914,6 +1928,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             stale: 0,
             skipped: meta_skipped,
             warnings: sort_dedup_warnings(base_warnings),
+            compact_envelope: o.agent_call,
         }
         // CLI token budget for batch: convert rows that cross into empty truncated rows.
         if o.budget is .Some(b) {
@@ -1921,7 +1936,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 let prefix = Vec.new<u64>()
                 prefix.push(0)
                 for i in 0..rows.len() {
-                    let s = if fmt == "jsonl" { read_row_json(rows[i]) } else if fmt == "tsv" { read_row_tsv(rows[i]) } else { render_read_batch_text(single_vec(rows[i]), o.raw, style) }
+                    let s = if fmt == "jsonl" { read_row_json(rows[i]) } else if fmt == "tsv" { read_row_tsv(rows[i]) } else { render_read_batch_text(single_vec(rows[i]), o.raw, style, o.agent_call) }
                     let s2 = s
                     s2.push("\n")
                     prefix.push(prefix[i] + s2.len())
@@ -1973,7 +1988,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             err.push("\n")
             write_stderr_read(err)?
         } else {
-            let out = render_read_batch_text(rows, o.raw, style)
+            let out = render_read_batch_text(rows, o.raw, style, o.agent_call)
             out.push(footer_text(meta, style))
             out.push("\n")
             if !o.no_hints && !o.quiet {
@@ -2114,6 +2129,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             stale: 0,
             skipped: outline_skipped,
             warnings: sort_dedup_warnings(base_warnings),
+            compact_envelope: o.agent_call,
         }
         if fmt == "jsonl" {
             let out = ""
@@ -2148,7 +2164,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             out.push("\n")
             write_stdout_read(out)?
         } else {
-            let out = render_read_batch_text(rows, o.raw, style)
+            let out = render_read_batch_text(rows, o.raw, style, o.agent_call)
             out.push(footer_text(meta, style))
             out.push("\n")
             write_stdout_read(out)?
@@ -2203,6 +2219,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                             stale: lg.stale,
                             skipped: scan_out.skipped,
                             warnings: sort_dedup_warnings(base_warnings),
+                            compact_envelope: o.agent_call,
                         }
                         if fmt == "jsonl" {
                             let out = read_row_json(srow)
@@ -2219,7 +2236,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                             err.push("\n")
                             write_stderr_read(err)?
                         } else {
-                            let out = render_read_single_text(srow, style, o.raw)
+                            let out = render_read_single_text(srow, style, o.raw, o.agent_call)
                             out.push(footer_text(smeta, style))
                             out.push("\n")
                             write_stdout_read(out)?
@@ -2245,6 +2262,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     stale: lg.stale,
                     skipped: SkipCounts {},
                     warnings: sort_dedup_warnings(base_warnings),
+                    compact_envelope: o.agent_call,
                 }
                 if fmt == "jsonl" {
                     let out = read_row_json(miss)
@@ -2261,7 +2279,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     err.push("\n")
                     write_stderr_read(err)?
                 } else {
-                    let out = render_read_single_text(miss, style, o.raw)
+                    let out = render_read_single_text(miss, style, o.raw, o.agent_call)
                     out.push(footer_text(meta, style))
                     out.push("\n")
                     write_stdout_read(out)?
@@ -2350,6 +2368,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 stale: lg.stale,
                 skipped: skipped_meta,
                 warnings: sort_dedup_warnings(base_warnings),
+                compact_envelope: o.agent_call,
             }
             if fmt == "jsonl" {
                 let out = ""
@@ -2378,9 +2397,9 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 err.push("\n")
                 write_stderr_read(err)?
             } else {
-                let out = render_read_single_text(row, style, o.raw)
+                let out = render_read_single_text(row, style, o.raw, o.agent_call)
                 if history_ok && hist_items.len() > 0 {
-                    out.push(wrap_untrusted(history_text_plain(hist_items.clone())))
+                    out.push(wrap_untrusted_mode(history_text_plain(hist_items.clone()), o.agent_call))
                     out.push("\n")
                 }
                 out.push(footer_text(meta, style))
@@ -2428,6 +2447,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         stale: 0,
         skipped: skipped_meta,
         warnings: sort_dedup_warnings(base_warnings),
+        compact_envelope: o.agent_call,
     }
     if o.budget is .Some(b) {
         if b > 0 {
@@ -2467,7 +2487,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         err.push("\n")
         write_stderr_read(err)?
     } else {
-        let out = render_read_single_text(row, style, o.raw)
+        let out = render_read_single_text(row, style, o.raw, o.agent_call)
         out.push(footer_text(meta, style))
         out.push("\n")
         if !o.no_hints && !o.quiet {
@@ -2523,7 +2543,7 @@ fn single_output_tokens(row: ReadRow, m: OutputMeta, fmt: str, style: str, o: Op
         s.push("\n")
         return token_estimate(s)
     }
-    let s = render_read_single_text(row, style, o.raw)
+    let s = render_read_single_text(row, style, o.raw, o.agent_call)
     s.push(footer_text(m, style))
     s.push("\n")
     if m.truncated && !o.no_hints && !o.quiet {

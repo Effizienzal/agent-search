@@ -45,8 +45,10 @@ if [ "${AGS_PASSTHROUGH:-}" = "1" ]; then passthrough "env"; fi
 if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
     if [ "${AGS_AGENT_CALL:-}" != "1" ]; then passthrough "exp-no-agent-call"; fi
     if [ ! -t 1 ]; then passthrough "exp-not-tty-out"; fi
+    if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
+elif [ "${AGS_AGENT_CALL:-}" != "1" ]; then
+    if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
 fi
-if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
 if [ -z "$AGS" ] || [ ! -x "$AGS" ]; then passthrough "no-ags"; fi
 
 OPT_PREFIX=
@@ -57,20 +59,26 @@ END_OPTS=0
 while [ $# -gt 0 ]; do
     a=$1
     shift
-    if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
-        case "$a" in
-            -l|--files-with-matches|-c|--count|--json|-0|--null|--files|--vimgrep|-q|--quiet)
-                passthrough "exp-machine-flag" ;;
-            -[lcq0]*)
-                passthrough "exp-machine-flag" ;;
-        esac
-    fi
     if [ "$END_OPTS" = 1 ]; then
         if [ -z "$PATTERN" ]; then PATTERN=$a
         elif [ "$HAVE_ROOT" = 0 ]; then ROOT=$a; HAVE_ROOT=1
         else passthrough "extra-operand"
         fi
         continue
+    fi
+    if [ "${AGS_EXP_REWRITE:-}" = "1" ] || [ "${AGS_AGENT_CALL:-}" = "1" ]; then
+        case "$a" in
+            -l|--files-with-matches|-c|--count|--json|-0|--null|--files|--files-without-match|--vimgrep|-q|--quiet)
+                if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
+                    passthrough "exp-machine-flag"
+                fi
+                passthrough "machine-flag" ;;
+            -[lcq0]*)
+                if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
+                    passthrough "exp-machine-flag"
+                fi
+                passthrough "machine-flag" ;;
+        esac
     fi
     case "$a" in
         --)
@@ -140,5 +148,14 @@ MAPPED="$OPT_PREFIX"
 [ "$HAVE_ROOT" = 1 ] && MAPPED="$MAPPED --root $(quote_arg "$ROOT")"
 MAPPED="$MAPPED $(quote_arg "$GLOB")"
 
+EXTRA_Q=
+if [ -n "${AGS_SHIM_EXTRA_ARGS:-}" ]; then
+    set -f
+    for _ea in $AGS_SHIM_EXTRA_ARGS; do
+        EXTRA_Q="$EXTRA_Q $(quote_arg "$_ea")"
+    done
+    set +f
+fi
+
 log_line ags "args=$*"
-eval "exec \"\$AGS\" glob $MAPPED"
+eval "exec \"\$AGS\"$EXTRA_Q glob $MAPPED"

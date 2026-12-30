@@ -47,8 +47,10 @@ if [ "${AGS_PASSTHROUGH:-}" = "1" ]; then passthrough "env"; fi
 if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
     if [ "${AGS_AGENT_CALL:-}" != "1" ]; then passthrough "exp-no-agent-call"; fi
     if [ ! -t 1 ]; then passthrough "exp-not-tty-out"; fi
+    if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
+elif [ "${AGS_AGENT_CALL:-}" != "1" ]; then
+    if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
 fi
-if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
 if [ -z "$AGS" ] || [ ! -x "$AGS" ]; then passthrough "no-ags"; fi
 
 MAPPED=
@@ -57,18 +59,24 @@ END_OPTS=0
 while [ $# -gt 0 ]; do
     a=$1
     shift
-    if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
-        case "$a" in
-            -l|--files-with-matches|-c|--count|--json|-0|--null|--files|--files-without-match|--vimgrep|-q|--quiet)
-                passthrough "exp-machine-flag" ;;
-            -[lcq0]*)
-                passthrough "exp-machine-flag" ;;
-        esac
-    fi
     if [ "$END_OPTS" = 1 ]; then
         MAPPED="$MAPPED $(quote_arg "$a")"
         HAVE_PATTERN=1
         continue
+    fi
+    if [ "${AGS_EXP_REWRITE:-}" = "1" ] || [ "${AGS_AGENT_CALL:-}" = "1" ]; then
+        case "$a" in
+            -l|--files-with-matches|-c|--count|--json|-0|--null|--files|--files-without-match|--vimgrep|-q|--quiet)
+                if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
+                    passthrough "exp-machine-flag"
+                fi
+                passthrough "machine-flag" ;;
+            -[lcq0]*)
+                if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
+                    passthrough "exp-machine-flag"
+                fi
+                passthrough "machine-flag" ;;
+        esac
     fi
     case "$a" in
         --)
@@ -119,6 +127,15 @@ while [ $# -gt 0 ]; do
             v=$1; shift
             MAPPED="$MAPPED --type $(quote_arg "$v")"
             ;;
+        -C|--context)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            MAPPED="$MAPPED -C $(quote_arg "$v")"
+            ;;
+        --context=*)
+            v=${a#*=}
+            MAPPED="$MAPPED -C $(quote_arg "$v")"
+            ;;
         -m|--max-count)
             [ $# -gt 0 ] || passthrough "missing-value"
             v=$1; shift
@@ -136,5 +153,14 @@ done
 
 [ "$HAVE_PATTERN" = 1 ] || passthrough "no-pattern"
 
+EXTRA_Q=
+if [ -n "${AGS_SHIM_EXTRA_ARGS:-}" ]; then
+    set -f
+    for _ea in $AGS_SHIM_EXTRA_ARGS; do
+        EXTRA_Q="$EXTRA_Q $(quote_arg "$_ea")"
+    done
+    set +f
+fi
+
 log_line ags "args=$*"
-eval "exec \"\$AGS\" grep $MAPPED"
+eval "exec \"\$AGS\"$EXTRA_Q grep $MAPPED"

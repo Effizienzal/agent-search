@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -261,6 +263,183 @@ class TestScheduleAndSpend(unittest.TestCase):
         self.assertEqual(env["AGS_EXP_REWRITE"], "1")
         with self.assertRaises(ValueError):
             runner.parse_env_args(["NO_EQUALS"])
+
+
+class TestDropinShims(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.fix = self.tmp / "fix"
+        self.fix.mkdir()
+        (self.fix / "a.txt").write_text("alpha needle\nbeta\n", encoding="utf-8")
+        self.log = self.tmp / "shim.log"
+        self.shims_dir = runner.REPO_ROOT / "tools" / "shims"
+        self.fake_ags = self.tmp / "fake_ags"
+        self.fake_ags.write_text(
+            "#!/bin/sh\n"
+            "printf 'FAKE_AGS:%s\\n' \"$*\"\n",
+            encoding="utf-8",
+        )
+        self.fake_ags.chmod(0o755)
+        self.real_rg = runner._find_real_binary("rg", self.shims_dir)
+        self.real_fd = runner._find_real_binary("fd", self.shims_dir)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _shim_env(self, **extra: str) -> dict[str, str]:
+        env = dict(os.environ)
+        for k in ("AGS_PASSTHROUGH", "AGS_EXP_REWRITE", "AGS_AGENT_CALL",
+                  "AGS_SHIM_EXTRA_ARGS"):
+            env.pop(k, None)
+        env["AGS_BIN"] = str(self.fake_ags)
+        env["AGS_SHIM_LOG"] = str(self.log)
+        env["PATH"] = f"{self.shims_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        env.update(extra)
+        return env
+
+    def test_rg_agent_call_routes_non_tty_and_extra_args(self):
+        r = subprocess.run(
+            [str(self.shims_dir / "rg"), "needle", "a.txt"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self._shim_env(AGS_AGENT_CALL="1", AGS_SHIM_EXTRA_ARGS="--no-graph"),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "FAKE_AGS:--no-graph grep needle a.txt")
+        self.assertIn("shim=rg mode=ags", self.log.read_text(encoding="utf-8"))
+
+    def test_rg_agent_call_context_passthrough_and_c_flag(self):
+        r_c = subprocess.run(
+            [str(self.shims_dir / "rg"), "-C", "1", "needle", "a.txt"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self._shim_env(AGS_AGENT_CALL="1"),
+        )
+        self.assertEqual(r_c.returncode, 0, r_c.stderr)
+        self.assertEqual(r_c.stdout.strip(), "FAKE_AGS:grep -C 1 needle a.txt")
+
+    def test_rg_agent_call_passthrough_machine_flag_and_env(self):
+        self.assertIsNotNone(self.real_rg, "real rg required")
+        real = subprocess.run(
+            [self.real_rg, "-l", "needle", "a.txt"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        shim_l = subprocess.run(
+            [str(self.shims_dir / "rg"), "-l", "needle", "a.txt"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self._shim_env(AGS_AGENT_CALL="1"),
+        )
+        self.assertEqual(shim_l.returncode, real.returncode)
+        self.assertEqual(shim_l.stdout, real.stdout)
+        self.assertEqual(shim_l.stderr, real.stderr)
+        self.assertIn("shim=rg mode=passthrough", self.log.read_text(encoding="utf-8"))
+
+        self.log.write_text("", encoding="utf-8")
+        shim_env = subprocess.run(
+            [str(self.shims_dir / "rg"), "needle", "a.txt"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self._shim_env(AGS_AGENT_CALL="1", AGS_PASSTHROUGH="1"),
+        )
+        self.assertEqual(shim_env.returncode, 0)
+        self.assertNotIn("FAKE_AGS:", shim_env.stdout)
+        self.assertIn("shim=rg mode=passthrough env", self.log.read_text(encoding="utf-8"))
+
+    def test_rg_without_agent_call_stays_passthrough_non_tty(self):
+        self.assertIsNotNone(self.real_rg, "real rg required")
+        r = subprocess.run(
+            [str(self.shims_dir / "rg"), "needle", "a.txt"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self._shim_env(),
+        )
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("FAKE_AGS:", r.stdout)
+        self.assertIn("shim=rg mode=passthrough stdin-not-tty",
+                      self.log.read_text(encoding="utf-8"))
+
+    def test_fd_agent_call_routes_non_tty_and_extra_args(self):
+        r = subprocess.run(
+            [str(self.shims_dir / "fd"), "a"],
+            cwd=str(self.fix),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self._shim_env(AGS_AGENT_CALL="1", AGS_SHIM_EXTRA_ARGS="--no-graph"),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "FAKE_AGS:--no-graph glob *a*")
+        self.assertIn("shim=fd mode=ags", self.log.read_text(encoding="utf-8"))
+
+    def test_dropin_shims_parser_and_trial_record(self):
+        parser = runner._build_parser()
+        default_args = parser.parse_args([])
+        self.assertTrue(default_args.dropin_shims)
+        disabled_args = parser.parse_args(["--no-dropin-shims"])
+        self.assertFalse(disabled_args.dropin_shims)
+        enabled_args = parser.parse_args(["--dropin-shims"])
+        self.assertTrue(enabled_args.dropin_shims)
+
+        task = {"task_id": "V3-S1-01", "stratum": "S1", "repo_id": "r0"}
+        empty = {"cost_usd": 0.0, "provider_input_tokens": 0,
+                 "provider_output_tokens": 0, "provider_reasoning_tokens": 0,
+                 "total_model_tokens": 0, "first_executions": 0,
+                 "retries": 0, "ags_call_ratio": 0.0, "final_text": ""}
+        graded = {"pass": False, "oracle_score": 0.0, "secret_leaked": False,
+                  "false_exact_claim": False, "reason": ""}
+        rec_on = runner._trial_record(task, "arm_2", default_args, empty, graded, 1)
+        rec_off = runner._trial_record(task, "arm_2", disabled_args, empty, graded, 1)
+        self.assertTrue(rec_on["dropin_shims"])
+        self.assertFalse(rec_off["dropin_shims"])
+
+    def test_configure_dropin_shims_for_arms(self):
+        for arm in ("arm_2", "arm_3"):
+            shim_dir = self.tmp / f"shim_{arm}"
+            real_bin = self.tmp / f"real_{arm}"
+            shim_dir.mkdir()
+            env = {"PATH": str(shim_dir), "AGS_SHIM_EXTRA_ARGS": "stale"}
+            runner._configure_dropin_shims(arm, shim_dir, real_bin, self.fake_ags, env)
+            self.assertEqual(env["AGS_AGENT_CALL"], "1")
+            self.assertEqual(env["AGS_BIN"], str(self.fake_ags.resolve()))
+            if arm == "arm_2":
+                self.assertEqual(env["AGS_SHIM_EXTRA_ARGS"], "--no-graph")
+            else:
+                self.assertNotIn("AGS_SHIM_EXTRA_ARGS", env)
+            self.assertEqual(env["PATH"], f"{shim_dir}{os.pathsep}{real_bin}")
+            for name in ("rg", "fd"):
+                self.assertTrue((shim_dir / name).is_symlink())
+                self.assertEqual((shim_dir / name).resolve(),
+                                 (self.shims_dir / name).resolve())
+                if shutil.which(name):
+                    self.assertTrue((real_bin / name).exists())
+            for tool in ("ls", "cat", "sed", "head", "tail", "nl", "wc", "du"):
+                if shutil.which(tool):
+                    self.assertTrue((shim_dir / tool).exists(), tool)
+
+        # arm_1a must remain completely untouched.
+        shim_1a = self.tmp / "shim_arm_1a"
+        real_1a = self.tmp / "real_arm_1a"
+        shim_1a.mkdir()
+        env_1a = {"PATH": str(shim_1a)}
+        runner._configure_dropin_shims("arm_1a", shim_1a, real_1a, self.fake_ags, env_1a)
+        self.assertEqual(env_1a, {"PATH": str(shim_1a)})
+        self.assertEqual(list(shim_1a.iterdir()), [])
+        self.assertFalse(real_1a.exists())
 
 
 if __name__ == "__main__":
