@@ -29,6 +29,7 @@ import os
 import platform
 import random
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -97,7 +98,7 @@ def time_cmd_python(cmd, warmup_n, runs_n):
 
 def time_cmd_hyperfine(name, cmd, warmup_n, runs_n):
     hj = os.path.join(out_dir, f"hyperfine_{name}.json")
-    quoted = " ".join(cmd)
+    cmd_str = shlex.join(cmd)
     p = subprocess.run(
         [
             "hyperfine",
@@ -105,7 +106,7 @@ def time_cmd_hyperfine(name, cmd, warmup_n, runs_n):
             "--runs", str(runs_n),
             "--shell=none",
             "--export-json", hj,
-            "--", *cmd,
+            cmd_str,
         ],
         cwd=root,
         stdout=subprocess.DEVNULL,
@@ -116,7 +117,10 @@ def time_cmd_hyperfine(name, cmd, warmup_n, runs_n):
         raise RuntimeError(f"hyperfine failed for {name}: {p.stderr[:200]}")
     data = json.load(open(hj))
     res = data["results"][0]
-    times = sorted(t * 1000.0 for t in res["times"])
+    if "times" in res:
+        times = sorted(t * 1000.0 for t in res["times"])
+    else:
+        times = sorted(m["time_wall_clock"]["value"] * 1000.0 for m in res["measurements"])
     p95_idx = max(0, min(len(times) - 1, math.ceil(len(times) * 0.95) - 1))
     return round(statistics.median(times), 2), round(times[0], 2), round(times[p95_idx], 2)
 
