@@ -74,7 +74,7 @@ jobs:
           blood pkg fetch
           blood check
           blood test
-          blood build agent_search.main --release -o "./agent-search${{ matrix.ext }}"
+          blood build agent_search.main --release --opt 3 -o "./agent-search${{ matrix.ext }}"
 
       - name: Verify dynamic-dependency allowlist (macOS)
         if: runner.os == 'macOS'

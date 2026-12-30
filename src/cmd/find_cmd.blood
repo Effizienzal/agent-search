@@ -36,7 +36,6 @@ pub struct FindCand {
     pub have_content: bool = false
     pub metadata: Option<FileMeta> = .None
     pub path_tokens: Set<str> = Set.new<str>()
-    pub tokens: Set<str> = Set.new<str>()
     pub token_lines: Map<str,u64> = Map.new<str,u64>()
     pub content_anchor: u64 = 1
     pub content_hit: bool = false
@@ -195,27 +194,41 @@ fn find_is_digit_byte(b: u8) -> bool {
     b >= 0x30 && b <= 0x39
 }
 
+fn find_lower_fast(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < s.len() {
+        let x = b[i]
+        if (x >= 0x41 && x <= 0x5a) || x >= 0x80 {
+            return std.text.lower(s)
+        }
+        i = i + 1
+    }
+    s.clone()
+}
+
 fn find_split_camel(seg: str, camel: bool, mut out: Vec<str>) {
     if seg.is_empty() {
         return
     }
-    let whole = std.text.lower(seg)
+    let whole = find_lower_fast(seg)
     out.push(whole.clone())
     if !camel {
         return
     }
+    let b: [u8] = seg
     let start: u64 = 0
     let i: u64 = 1
     while i < seg.len() {
-        let b = seg.byte(i)
-        if find_is_upper_byte(b) {
-            let prev = seg.byte(i - 1)
+        let x = b[i]
+        if find_is_upper_byte(x) {
+            let prev = b[i - 1]
             let prev_lower_digit = find_is_lower_byte(prev) || find_is_digit_byte(prev)
             let prev_upper = find_is_upper_byte(prev)
-            let next_lower = i + 1 < seg.len() && find_is_lower_byte(seg.byte(i + 1))
+            let next_lower = i + 1 < seg.len() && find_is_lower_byte(b[i + 1])
             if prev_lower_digit || (prev_upper && next_lower) {
                 if i > start {
-                    let piece = std.text.lower(seg[start..i])
+                    let piece = find_lower_fast(seg[start..i].clone())
                     if !piece.is_empty() && piece != whole {
                         out.push(piece)
                     }
@@ -226,32 +239,75 @@ fn find_split_camel(seg: str, camel: bool, mut out: Vec<str>) {
         i = i + 1
     }
     if start < seg.len() {
-        let tail = std.text.lower(seg[start..seg.len()])
+        let tail = find_lower_fast(seg[start..seg.len()].clone())
         if !tail.is_empty() && tail != whole {
             out.push(tail)
         }
     }
 }
 
+fn find_is_alnum_byte(b: u8) -> bool {
+    (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b >= 0x80
+}
+
 fn find_tokenize(s: str, camel: bool) -> Vec<str> {
     let out = Vec.new<str>()
-    let seg = ""
+    let b: [u8] = s
+    let start: u64 = 0
     let i: u64 = 0
     while i < s.len() {
-        let d = std.text.decode_char(s, i)
-        let c = d.c
-        if find_is_alnum_scalar(c) {
-            seg.push(s[i..i + d.len])
-        } else if !seg.is_empty() {
-            find_split_camel(seg.clone(), camel, mut out)
-            seg.clear()
+        if !find_is_alnum_byte(b[i]) {
+            if i > start {
+                find_split_camel(s[start..i].clone(), camel, mut out)
+            }
+            start = i + 1
         }
-        i = i + d.len
+        i = i + 1
     }
-    if !seg.is_empty() {
-        find_split_camel(seg.clone(), camel, mut out)
+    if start < s.len() {
+        find_split_camel(s[start..s.len()].clone(), camel, mut out)
     }
     out
+}
+
+fn find_scan_text_tokens(text: str, camel: bool, mut c: FindCand, mut vocab: Set<str>) {
+    let tmp = Vec.new<str>()
+    let b: [u8] = text
+    let line_no: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let x = b[i]
+        if !find_is_alnum_byte(x) {
+            if i > start {
+                tmp.clear()
+                find_split_camel(text[start..i].clone(), camel, mut tmp)
+                for ti in 0..tmp.len() {
+                    let tok = tmp[ti]
+                    if !c.token_lines.contains(tok) {
+                        c.token_lines.insert(tok.clone(), line_no)
+                    }
+                    vocab.insert(tok.clone())
+                }
+            }
+            start = i + 1
+            if x == 0x0a {
+                line_no = line_no + 1
+            }
+        }
+        i = i + 1
+    }
+    if start < text.len() {
+        tmp.clear()
+        find_split_camel(text[start..text.len()].clone(), camel, mut tmp)
+        for ti in 0..tmp.len() {
+            let tok = tmp[ti]
+            if !c.token_lines.contains(tok) {
+                c.token_lines.insert(tok.clone(), line_no)
+            }
+            vocab.insert(tok.clone())
+        }
+    }
 }
 
 fn find_camel_for_rel(rel: str) -> bool {
@@ -393,7 +449,22 @@ fn find_stems_share(a: Vec<str>, b: Vec<str>) -> bool {
     false
 }
 
-fn find_expand_round(mut terms: Vec<QueryTerm>, vocab: Vec<str>) {
+fn find_build_stem_index(vocab: Vec<str>) -> Map<str,Vec<str>> {
+    let idx = Map.new<str,Vec<str>>()
+    for i in 0..vocab.len() {
+        let word = vocab[i]
+        let stems = find_stems(word)
+        for si in 0..stems.len() {
+            let st = stems[si]
+            let cur = idx.lookup(st) ?? Vec.new<str>()
+            cur.push(word.clone())
+            idx.insert(st.clone(), cur)
+        }
+    }
+    idx
+}
+
+fn find_expand_round(mut terms: Vec<QueryTerm>, stem_index: Map<str,Vec<str>>) {
     for ti in 0..terms.len() {
         let sources = terms[ti].variants.clone()
         for si in 0..sources.len() {
@@ -401,17 +472,18 @@ fn find_expand_round(mut terms: Vec<QueryTerm>, vocab: Vec<str>) {
             let syns = Vec.new<str>()
             find_synonym_variants(v, mut syns)
             for xi in 0..syns.len() {
-                find_add_unique(mut terms[ti].variants, syns[xi].clone())
+                find_add_unique(mut terms[ti].variants, syns[xi])
             }
             let vstems = find_stems(v)
-            for ki in 0..vocab.len() {
-                let cand = vocab[ki]
-                if cand == v {
-                    continue
-                }
-                let cstems = find_stems(cand)
-                if find_stems_share(vstems.clone(), cstems) {
-                    find_add_unique(mut terms[ti].variants, cand.clone())
+            for vi in 0..vstems.len() {
+                if stem_index.lookup(vstems[vi]) is .Some(words) {
+                    for ki in 0..words.len() {
+                        let cand = words[ki]
+                        if cand == v {
+                            continue
+                        }
+                        find_add_unique(mut terms[ti].variants, cand)
+                    }
                 }
             }
         }
@@ -421,7 +493,7 @@ fn find_expand_round(mut terms: Vec<QueryTerm>, vocab: Vec<str>) {
 fn find_term_present(c: FindCand, variants: Vec<str>) -> bool {
     for i in 0..variants.len() {
         let v = variants[i]
-        if c.path_tokens.contains(v) || c.tokens.contains(v) {
+        if c.path_tokens.contains(v) || c.token_lines.contains(v) {
             return true
         }
     }
@@ -431,7 +503,7 @@ fn find_term_present(c: FindCand, variants: Vec<str>) -> bool {
 fn find_matched_count(c: FindCand, terms: Vec<QueryTerm>) -> u64 {
     let matched: u64 = 0
     for ti in 0..terms.len() {
-        if find_term_present(c, terms[ti].variants.clone()) {
+        if find_term_present(c, terms[ti].variants) {
             matched = matched + 1
         }
     }
@@ -441,7 +513,7 @@ fn find_matched_count(c: FindCand, terms: Vec<QueryTerm>) -> u64 {
 fn find_positive_count(cands: Vec<FindCand>, terms: Vec<QueryTerm>) -> u64 {
     let n: u64 = 0
     for i in 0..cands.len() {
-        if find_matched_count(cands[i], terms.clone()) > 0 {
+        if find_matched_count(cands[i], terms) > 0 {
             n = n + 1
         }
     }
@@ -457,7 +529,7 @@ fn find_is_config_ext(rel: str) -> bool {
 
 fn find_is_test_path(rel: str) -> bool {
     let base = std.text.lower(basename(rel))
-    if base.contains(".test.") || base.contains(".spec.") || base.contains("_test.") || base.starts_with("test_") || base.ends_with("_test") {
+    if base.contains(".test.") || base.contains(".spec.") || base.contains("_test.") || base.contains("_tests.") || base.contains(".tests.") || base.starts_with("test_") || base.ends_with("_test") {
         return true
     }
     let low = std.text.lower(rel)
@@ -1100,17 +1172,7 @@ fn find_is_minified(text: str) -> bool {
     text.len() / n > 110
 }
 
-fn find_tokens_add(mut s: Set<str>, toks: Vec<str>, mut vocab: Vec<str>) {
-    for i in 0..toks.len() {
-        let t = toks[i]
-        if !s.contains(t) {
-            s.insert(t.clone())
-        }
-        vocab.push(t.clone())
-    }
-}
-
-fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers: Vec<regex.Matcher>, mut warnings: Vec<str>, mut counts: SkipCounts, mut files_scanned: u64, mut vocab: Vec<str>) -> Option<FindCand> needs { std.sys.Fs } {
+fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers: Vec<regex.Matcher>, mut warnings: Vec<str>, mut counts: SkipCounts, mut files_scanned: u64, mut vocab: Set<str>) -> Option<FindCand> needs { std.sys.Fs } {
     let has_query = o.args.len() > 0
     let has_content_preds = o.content_filters.len() > 0
     let level = if o.level_bits == 0 { 1 } else { o.level_bits }
@@ -1129,7 +1191,7 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
         skip_add(mut counts, 6)
         return .None
     }
-    let sp = spool_file(e.abs, o.max_file_bytes)
+    let sp = spool_file_fast(e.abs, o.max_file_bytes, o.metadata, false)
     if !sp.ok {
         if sp.permission_denied || sp.denied {
             skip_add(mut counts, 7)
@@ -1156,7 +1218,17 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
     if src.fallback {
         warnings.push("fallback:encoding".clone())
     }
-    let lines = split_raw_lines(src.text)
+    let content_hit = false
+    let content_anchor: u64 = 1
+    if has_content_preds {
+        let lines = split_raw_lines(src.text)
+        let check = find_check_content(lines, src.text, o.content_filters, matchers, o.content_regex, o.content_same_line)
+        if !check.ok {
+            return .None
+        }
+        content_hit = true
+        content_anchor = check.anchor
+    }
     let sens = e.sensitive || is_sensitive_path(e.rel)
     let meta_opt: Option<FileMeta> = if o.metadata {
         .Some(FileMeta {
@@ -1176,18 +1248,12 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
         rel: e.rel.clone(),
         abs: e.abs.clone(),
         size: e.size,
-        content: src.text.clone(),
-        have_content: true,
+        content: if need_content { src.text.clone() } else { "".clone() },
+        have_content: need_content,
         metadata: meta_opt,
+        content_anchor: content_anchor,
+        content_hit: content_hit,
         is_pred_only: !has_query && !has_content_preds,
-    }
-    if has_content_preds {
-        let check = find_check_content(lines.clone(), src.text, o.content_filters.clone(), matchers.clone(), o.content_regex, o.content_same_line)
-        if !check.ok {
-            return .None
-        }
-        c.content_hit = true
-        c.content_anchor = check.anchor
     }
     if need_content {
         let camel = find_camel_for_rel(e.rel)
@@ -1197,19 +1263,9 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
             if !c.path_tokens.contains(t) {
                 c.path_tokens.insert(t.clone())
             }
-            vocab.push(t.clone())
+            vocab.insert(t.clone())
         }
-        for li in 0..lines.len() {
-            let line_toks = find_tokenize(strip_cr(lines[li]), camel)
-            for ti in 0..line_toks.len() {
-                let tok = line_toks[ti]
-                if !c.tokens.contains(tok) {
-                    c.tokens.insert(tok.clone())
-                    c.token_lines.insert(tok.clone(), li + 1)
-                }
-                vocab.push(tok.clone())
-            }
-        }
+        find_scan_text_tokens(src.text, camel, mut c, mut vocab)
     }
     .Some(c)
 }
@@ -1237,7 +1293,7 @@ fn find_anchor_for_query(c: FindCand, terms: Vec<QueryTerm>) -> u64 {
 
 fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64, pred_flags: Vec<str>, include_zero: bool) -> Option<FindRow> {
     let has_query = terms.len() > 0
-    let matched = if has_query { find_matched_count(c, terms.clone()) } else { 0 }
+    let matched = if has_query { find_matched_count(c, terms) } else { 0 }
     let score: f64 = if has_query {
         if num_terms == 0 { 0.0 } else { matched.to_f64() / num_terms.to_f64() }
     } else {
@@ -1249,7 +1305,7 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
     let lines = split_raw_lines(c.content)
     let line: u64 = 1
     if has_query {
-        line = find_anchor_for_query(c, terms.clone())
+        line = find_anchor_for_query(c, terms)
     } else if c.content_hit {
         line = c.content_anchor
     }
@@ -1275,7 +1331,7 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
             let vars = terms[ti].variants
             for vi in 0..vars.len() {
                 let v = vars[vi]
-                if v != src && (c.path_tokens.contains(v) || c.tokens.contains(v)) {
+                if v != src && (c.path_tokens.contains(v) || c.token_lines.contains(v)) {
                     reasons.push("expanded:${src}→${v}")
                 }
             }
@@ -1334,13 +1390,13 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
         row.reason = .None
         row.truncated = false
         row.untrusted_repo_content = !snip.is_empty() && lines.len() > 0
-        let sc = find_scope_range(lines.clone(), line)
+        let sc = find_scope_range(lines, line)
         if sc.found {
             row.scope = .Some("${sc.start}-${sc.end}")
             row.scope_method = "heuristic".clone()
         }
     } else if level == 3 && c.have_content {
-        let b = find_boundary(lines.clone(), line)
+        let b = find_boundary(lines, line)
         if b.verified {
             let us = b.unit_start
             let ue = b.unit_end
@@ -1381,7 +1437,7 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
             row.untrusted_repo_content = !anchor_text.is_empty()
         }
     } else if level <= 1 && c.have_content && !c.is_pred_only && lines.len() > 0 {
-        let sc = find_scope_range(lines.clone(), line)
+        let sc = find_scope_range(lines, line)
         if sc.found {
             row.scope = .Some("${sc.start}-${sc.end}")
             row.scope_method = "heuristic".clone()
@@ -1395,6 +1451,8 @@ fn find_cmp_row(a: FindRow, b: FindRow) -> Ordering {
         .Less
     } else if a.score < b.score {
         .Greater
+    } else if find_is_test_path(a.path) != find_is_test_path(b.path) {
+        if !find_is_test_path(a.path) { .Less } else { .Greater }
     } else if a.path != b.path {
         std.text.cmp(a.path, b.path)
     } else if a.line < b.line {
@@ -1561,7 +1619,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             reasons.sort()
             let meta_opt: Option<FileMeta> = if o.metadata {
                 let abs = abs_join(root, tr.path)
-                let sp = spool_file(abs, 1048576)
+                let sp = spool_file_fast(abs, 1048576, true, false)
                 if sp.ok && !sp.overflow {
                     let src = decode_source(sp.data.view_of())
                     let st_m: i64 = try { std.sys.Fs.stat(abs)?.modified.ns } catch { _ => 0 }
@@ -1855,7 +1913,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
 
     // Content/metadata pass.
     let cands = Vec.new<FindCand>()
-    let vocab_raw = Vec.new<str>()
+    let vocab_set = Set.new<str>()
     for ii in 0..idxs.len() {
         if timed_out || std.perf.now_ns() >= deadline_ns {
             timed_out = true
@@ -1866,30 +1924,26 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             skip_add(mut counts, 3)
             continue
         }
-        let opt_c = find_cand_from_entry(e, o, o.content_filters.clone(), matchers.clone(), mut warnings, mut counts, mut files_scanned, mut vocab_raw)
+        let opt_c = find_cand_from_entry(e, o, o.content_filters, matchers, mut warnings, mut counts, mut files_scanned, mut vocab_set)
         if opt_c is .Some(c) {
             cands.push(c)
         }
     }
 
-    // Deduplicate and sort repo vocabulary for deterministic expansion.
-    vocab_raw.sort()
-    let vocab = Vec.new<str>()
-    for i in 0..vocab_raw.len() {
-        if vocab.len() == 0 || vocab[vocab.len() - 1] != vocab_raw[i] {
-            vocab.push(vocab_raw[i].clone())
-        }
-    }
+    // Sort unique repo vocabulary for deterministic expansion.
+    let vocab = vocab_set.items()
+    vocab.sort()
+    let stem_index = if has_query { find_build_stem_index(vocab) } else { Map.new<str,Vec<str>>() }
 
     // Iterative deterministic expansion targeting the 5..15 result band.
     let active_terms = terms.clone()
     if has_query {
-        let count = find_positive_count(cands.clone(), active_terms.clone())
+        let count = find_positive_count(cands, active_terms)
         let rounds: u64 = 0
         while !(count >= 5 && count <= 15) && rounds < 3 {
-            find_expand_round(mut active_terms, vocab.clone())
+            find_expand_round(mut active_terms, stem_index.clone())
             rounds = rounds + 1
-            count = find_positive_count(cands.clone(), active_terms.clone())
+            count = find_positive_count(cands, active_terms)
         }
     }
     let num_terms = active_terms.len()
@@ -1899,7 +1953,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     let all_rows = Vec.new<FindRow>()
     for i in 0..cands.len() {
         let c = cands[i]
-        let row_opt = find_build_row(c, o, active_terms.clone(), num_terms, pred_flags.clone(), include_zero)
+        let row_opt = find_build_row(c, o, active_terms, num_terms, pred_flags, include_zero)
         if row_opt is .Some(r) {
             all_rows.push(r)
         }

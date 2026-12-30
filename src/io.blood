@@ -20,6 +20,12 @@ pub struct SpoolOutcome {
 /// Open one descriptor, stream the whole file through BLAKE3, and retain at
 /// most `spool_cap` bytes in memory.
 pub fn spool_file(path: str, spool_cap: u64) -> SpoolOutcome needs { std.sys.Fs } {
+    spool_file_fast(path, spool_cap, true, true)
+}
+
+/// Like `spool_file`, but callers that do not need the content hash or EOL
+/// line counts can skip BLAKE3 hashing and byte-by-byte LF/CRLF scanning.
+pub fn spool_file_fast(path: str, spool_cap: u64, need_hash: bool, need_eol: bool) -> SpoolOutcome needs { std.sys.Fs } {
     let fd_res: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, .Read)?) } catch {
         e => {
             let out = SpoolOutcome { ok: false }
@@ -69,19 +75,23 @@ pub fn spool_file(path: str, spool_cap: u64) -> SpoolOutcome needs { std.sys.Fs 
             break
         }
         let view = chunk.view_of()
-        h.update(view)
-        for k in 0..view.len() {
-            let b = view[k]
-            if b == 0x0a {
-                if (k > 0 && view[k - 1] == 0x0d) || (k == 0 && prev_cr) {
-                    crlf_count = crlf_count + 1
-                } else {
-                    lf_count = lf_count + 1
+        if need_hash {
+            h.update(view)
+        }
+        if need_eol {
+            for k in 0..view.len() {
+                let b = view[k]
+                if b == 0x0a {
+                    if (k > 0 && view[k - 1] == 0x0d) || (k == 0 && prev_cr) {
+                        crlf_count = crlf_count + 1
+                    } else {
+                        lf_count = lf_count + 1
+                    }
                 }
+                prev_cr = b == 0x0d
+                last_byte = b
+                has_bytes = true
             }
-            prev_cr = b == 0x0d
-            last_byte = b
-            has_bytes = true
         }
         total = total + got
         if data.len() < spool_cap {
@@ -100,10 +110,12 @@ pub fn spool_file(path: str, spool_cap: u64) -> SpoolOutcome needs { std.sys.Fs 
     if read_failed {
         return SpoolOutcome { ok: false, stat: st, total_bytes: total }
     }
-    let digest = h.finish()
     let hash = ""
-    hash.push("b3:")
-    hash.push(bytes_hex(digest))
+    if need_hash {
+        let digest = h.finish()
+        hash.push("b3:")
+        hash.push(bytes_hex(digest))
+    }
     SpoolOutcome {
         ok: true,
         data: data,

@@ -1,0 +1,85 @@
+{
+  "version": "1.0.2-opt3",
+  "date": "2026-12-30",
+  "model": "opencode / vercel/deepseek/deepseek-v4.1-flash-1214 (variant: low)",
+  "note": "Paired T1-T5 rerun on post-F2/F3 binary (sha256:3dc7fa0d94d3). H1-H5 prompts are not committed in repo; held-out >=10-task suite still recommended before claiming significance.",
+  "tasks": [
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "T5"
+  ],
+  "pass_rate": {
+    "arm1_shell": 1.0,
+    "v102_ags": 1.0
+  },
+  "calls_by_arm": {
+    "arm1_shell": {
+      "T1": [
+        1
+      ],
+      "T2": [
+        4
+      ],
+      "T3": [
+        4
+      ],
+      "T4": [
+        1
+      ],
+      "T5": [
+        3
+      ]
+    },
+    "v102_ags": {
+      "T1": [
+        1
+      ],
+      "T2": [
+        2
+      ],
+      "T3": [
+        3
+      ],
+      "T4": [
+        5
+      ],
+      "T5": [
+        5
+      ]
+    }
+  },
+  "total_calls": {
+    "arm1_shell": 13,
+    "v102_ags": 16
+  },
+  "v01_e1_grammar_total_calls": 25,
+  "answers": {
+    "v102_ags": {
+      "T1": "src/main.blood:152 u8 (calls=1)",
+      "T2": "src/cli.blood:940 200 (calls=2)",
+      "T3": "src/cli.blood:972 2000 (calls=3)",
+      "T4": "src/config.blood:201 3 (calls=5)",
+      "T5": "src/mcp/mcp_cmd.blood:15 2025-06-18 (calls=5)"
+    },
+    "arm1_shell": {
+      "T1": "src/main.blood:152 u8 (calls=1)",
+      "T2": "src/cli.blood:940 200 (calls=4)",
+      "T3": "src/cli.blood:972 2000 (calls=4)",
+      "T4": "src/config.blood:200 3 (calls=1)",
+      "T5": "src/mcp/mcp_cmd.blood:15 2025-06-18 (calls=3)"
+    }
+  },
+  "bootstrap_delta_ags_minus_shell": {
+    "tasks": 5,
+    "observed_mean_delta": 0.6,
+    "ci95_low": -1.2,
+    "ci95_high": 2.6
+  },
+  "mcnemar_exact": {
+    "discordant_a_only": 0,
+    "discordant_b_only": 0,
+    "p_value": 1.0
+  }
+}

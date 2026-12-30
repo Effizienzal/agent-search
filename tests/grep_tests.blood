@@ -212,6 +212,31 @@ test "grep levels metadata scope and kind" {
     }
 }
 
+test "grep ranks production files ahead of test files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/tests")?
+        std.sys.Fs.write("/repo/src/foo.ts", std.bytes.of_str("needle\n"))?
+        std.sys.Fs.write("/repo/tests/a.ts", std.bytes.of_str("needle\n"))?
+        std.sys.Fs.write("/repo/alpha_tests.blood", std.bytes.of_str("needle\n"))?
+        std.sys.Fs.write("/repo/zeta.blood", std.bytes.of_str("needle\n"))?
+        std.sys.Fs.write("/repo/pkg.tests.ts", std.bytes.of_str("needle\n"))?
+
+        let rc = run_grep_args(["grep", "needle", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = cap_out_grep()?
+        let i_foo = out.find("src/foo.ts") catch { std.NotFound { .. } => 99999 }
+        let i_a = out.find("tests/a.ts") catch { std.NotFound { .. } => 99999 }
+        let i_alpha = out.find("alpha_tests.blood") catch { std.NotFound { .. } => 99999 }
+        let i_zeta = out.find("zeta.blood") catch { std.NotFound { .. } => 99999 }
+        let i_pkg = out.find("pkg.tests.ts") catch { std.NotFound { .. } => 99999 }
+        assert i_foo < i_a
+        assert i_zeta < i_alpha
+        assert i_zeta < i_pkg
+        cap_clear_grep()
+    }
+}
+
 test "grep counts filters limits and budget" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/repo/src")?
