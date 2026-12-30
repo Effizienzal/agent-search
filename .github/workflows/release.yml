@@ -42,7 +42,7 @@ jobs:
           # publish a prebuilt Windows arm64 host toolchain yet.
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Blood 0.0.25 (Unix)
         if: runner.os != 'Windows'
@@ -121,7 +121,7 @@ jobs:
             7z a "dist/agent-search-${{ matrix.target }}.zip" agent-search.exe LICENSE README.md
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agent-search-${{ matrix.target }}
           path: dist/*
@@ -131,7 +131,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -144,7 +144,7 @@ jobs:
           sha256sum agent-search-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true

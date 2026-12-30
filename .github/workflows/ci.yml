@@ -37,7 +37,7 @@ jobs:
           # is not published yet.
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Blood 0.0.25 (Unix)
         if: runner.os != 'Windows'
