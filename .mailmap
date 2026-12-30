@@ -1,0 +1,5 @@
+# Collapse the unlinked local identities git auto-derived from the macOS
+# account/hostname into the one GitHub-linked identity, so history shows a
+# single author instead of several unlinked "Effizienzal" entries.
+Effizienzal <339495501+Effizienzal@users.noreply.github.com> <effizienzal@Mac.lan>
+Effizienzal <339495501+Effizienzal@users.noreply.github.com> <effizienzal@EffiziecBookNeo.lan>

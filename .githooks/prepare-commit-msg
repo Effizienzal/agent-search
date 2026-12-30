@@ -1,0 +1,61 @@
+#!/bin/sh
+# Append a Co-authored-by trailer naming the committing agent/model, so
+# GitHub shows "Effizienzal and Muse Ember" instead of attributing every
+# agent commit to the human author alone.
+#
+# Name resolution, in order:
+#   1. $AGENT_AUTHOR_NAME (set by the agent; it knows its own model name,
+#      e.g. AGENT_AUTHOR_NAME="Muse Ember" git commit ...)
+#   2. Harness environment (CLAUDECODE, OPENCODE, AI_AGENT=...)
+#   3. Neither set -> human commit, no trailer added.
+#
+# Activate with: git config core.hooksPath .githooks
+set -u
+
+msg_file=$1
+source=${2:-}
+
+# Skip merges, squashes, and amends/rebase rewrites of existing messages.
+case "$source" in
+  merge|squash|commit) exit 0 ;;
+esac
+
+# Never add a second agent trailer if the message already has one
+# (e.g. Claude Code adds its own Co-authored-by).
+if grep -qi '^Co-authored-by:' "$msg_file"; then
+  exit 0
+fi
+
+name=${AGENT_AUTHOR_NAME:-}
+if [ -z "$name" ]; then
+  ai_agent=$(printf '%s' "${AI_AGENT:-}" | tr '[:upper:]' '[:lower:]')
+  case "$ai_agent" in
+    *claude*) name=Claude ;;
+    *codex*) name=Codex ;;
+    *cursor*) name=Cursor ;;
+    *copilot*) name=Copilot ;;
+    *opencode*) name=OpenCode ;;
+  esac
+fi
+if [ -z "$name" ]; then
+  if [ -n "${CLAUDECODE:-}" ] || [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ]; then
+    name=Claude
+  elif [ -n "${OPENCODE:-}" ]; then
+    name=OpenCode
+  else
+    exit 0
+  fi
+fi
+
+case "$name" in
+  Claude) email='noreply@anthropic.com' ;;
+  *)
+    slug=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-')
+    slug=$(printf '%s' "$slug" | sed 's/^-*//; s/-*$//')
+    email="${slug:-agent}@users.noreply.github.com"
+    ;;
+esac
+
+git interpret-trailers --trailer "Co-authored-by: $name <$email>" \
+  --in-place "$msg_file" 2>/dev/null || true
+exit 0

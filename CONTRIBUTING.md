@@ -13,6 +13,7 @@ Thanks for your interest in improving agent-search!
 ```sh
 git clone https://github.com/Effizienzal/agent-search
 cd agent-search
+git config core.hooksPath .githooks
 blood pkg fetch
 blood build agent_search.main -o ./agent-search
 ```
@@ -32,6 +33,20 @@ sh tools/compat_smoke.sh
 3. Add or update tests for behaviour changes.
 4. Ensure the test suite passes and the diff is clean.
 5. Describe the *why* in the PR body, not just the *what*.
+
+## Commit attribution
+
+Commits are authored by the human maintainer; agent-made commits also carry a
+`Co-authored-by: <agent/model>` trailer (added by `.githooks/prepare-commit-msg`
+after the setup step above), so GitHub shows e.g. “Effizienzal and Muse Ember”
+or “… and Claude” instead of attributing agent work to the human alone.
+Agents should set `AGENT_AUTHOR_NAME` to their own model name when committing
+(`AGENT_AUTHOR_NAME="Muse Ember" git commit ...`); otherwise the hook falls
+back to the harness (`Claude`, `OpenCode`, `Codex`, …) from the environment,
+and adds nothing for plain human commits. Author `user.email` should be the
+GitHub-linked noreply address — an unlinked local email (as in old
+`@Mac.lan` commits, mapped in `.mailmap`) makes GitHub show duplicate,
+avatar-less copies of the same name.
 
 ## Licensing of contributions
 
