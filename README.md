@@ -7,6 +7,23 @@ Search code, find files, and read exact ranges in compact output sized for LLM c
 
 > **Pre-alpha toolchain notice:** `agent-search` is compiled with Blood `0.0.25`, a pre-alpha compiler; verify builds against the pinned hashes in `blood.lock`. The `find` command is **provisional** (ranking heuristics and flags may evolve).
 
+## Hi, I'm Effizienzal
+
+I'm 16, and I've been using coding agents for a long time. I kept noticing the same problem: agents burn most of their context window on huge, noisy search and read output, then have to re-read files over and over to find the one line that matters. Generic `grep`/`cat` output is built for humans in a terminal, not for an agent with a limited token budget.
+
+So I built `agent-search` to fix that: one fast, native, offline binary (`ags grep`, `ags glob`, `ags read`, `ags find`) that respects the usual ignore files by default, reads exact ranges and symbols in batches, and renders results in a compact `grammar` format sized for LLM context instead of terminal screens.
+
+## Benchmarks (brief)
+
+The numbers in `benchmarks/` are pilot results, recorded 2026-12-28, and directional only (5-task suites, no significance claims yet):
+
+- **Output size (E1, 6 queries):** `grammar` used 8,405 bytes (about 2,104 tokens) vs `textual` 8,697 bytes and `terminal` 9,312 bytes. That is why `--render` is locked to `grammar` (see [DECISIONS.md](DECISIONS.md)).
+- **Live tasks (T1-T5, DeepSeek V4.1 Flash, low):** the `grammar` arm passed 1.00 of tasks in 25 calls.
+- **Hard zero-shot tasks (H1-H5):** `grammar` passed 1.00 vs `textual` at 0.80.
+- **Warm latency (30 runs, median):** `ags grep --loc` about 8.6 ms returning 537 bytes vs `rg` at about 5.8 ms returning 1,122 bytes; `ags glob` and exact `ags read` land in the low single-digit ms range.
+
+Full methodology, raw results, and what is still pending live in [`benchmarks/README.md`](benchmarks/README.md).
+
 ## Install
 
 Checksum-verified prebuilt binaries from GitHub Releases (zero Node/`npx` required):
