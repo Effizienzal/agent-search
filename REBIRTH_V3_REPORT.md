@@ -101,9 +101,13 @@ Fixed slice: `T1.1, T1.4, T2.4, T3.1, T4.1, T5.3, T6.2, T6.3` (`arm_1a` vs `arm_
 | :--- | :--- | :--- | :--- | :--- | ---: | :---: |
 | **GLM (`vercel/zai/glm-5.3-flash`)** | **Completed (3 paired)** | `2/3` (`66.7%`) / `$0.00399` / `15,408` / `4.67` | `2/3` (`66.7%`) / `$0.00423` / **`14,184` (`−7.9%`)** / `6.67` | `1.061×` (`[0.423, 2.532]`) | `$0.016449` | `0 / 0` |
 | **OpenAI (`vercel/openai/gpt-5.4-nano`)** | **Completed (3 paired)** | `2/3` (`66.7%`) / `$0.00366` / `12,156` / `4.33` | `1/3` (`33.3%`) / `$0.02585` / `53,681` / `24.00` | `7.068×` (`[0.669, 7.068]`) | `$0.033161` | `0 / 0` |
+| **Codex (`gpt-6-luna`, `reasoningEffort=high` via T3 `delegate_task`)** | **Completed (3 paired)** | **`3/3` (`100.0%`)** / n/a / n/a / **`1.33`** (`0` retries) | `2/3` (`66.7%`) / n/a / n/a / `2.33` (`2` retries) | n/a (call ratio `1.75×`) | T3 sub | `0 / 0` |
+| **Antigravity (`gemini-helium`, `thought_level=medium` via T3 `delegate_task`)** | **Completed (3 paired)** | **`3/3` (`100.0%`)** / n/a / n/a / **`2.33`** (`3` retries*) | **`3/3` (`100.0%`)** / n/a / n/a / `4.67` (`6` retries) | n/a (call ratio `2.00×`) | T3 sub | `0 / 0` |
 | **Free OpenCode (`muse-ember-1.1-free`, `deepseek-v4.1-flash-free`, `auto-coding-free`, `nemotron-3.5-lightning-free`)** | Skipped cleanly | Unauthenticated / empty output in isolated `OPENCODE_CONFIG_DIR` | — | n/a | `$0.000000` | — |
-| **Codex CLI (`codex exec`, `gpt-5.4-mini`)** | Skipped cleanly | Empty output in isolated temp dir after adding `--skip-git-repo-check` | — | n/a | `$0.000000` | — |
-| **Antigravity (`gemini-4-neon` / `gemini-helium`)** | Skipped cleanly | Runs via T3 `delegate_task` without isolated shell shim PATH or billed USD telemetry | — | n/a | `$0.000000` | — |
+
+*Notes on T3-delegated canaries (`grade.py` blinded out-of-sandbox grading against `v3_oracles.json`; saved in `benchmarks/competitive/results/v3_canary_codex_luna6_high/trials.jsonl` and `v3_canary_antigravity_helium_med/trials.jsonl`):*
+- **Codex (`gpt-6-luna#high`):** Passed `3/3` on `arm_1a` (`1, 1, 2` calls) and `2/3` on `arm_2` (`2, 3, 2` calls). The single `arm_2` miss (`V3-S1-01`) exposed a real UX issue: passing `--root /tmp/...` while `cwd` is inside the repo triggers `PATH_ESCAPE` unless the agent first `cd`s into `/tmp/...` (which it did on `V3-S2-11` and `V3-S5-37`). On `V3-S2-11`, `arm_2` followed the `probe:` oversized-file hint cleanly and ignored the minified decoy.
+- **Antigravity (`gemini-helium#medium`):** Passed `3/3` on both `arm_1a` (`2, 2, 3` calls; *each `arm_1a` trial hit 1 retry because the local Antigravity pre-tool hook blocks `rg`, falling back to `python3`) and `arm_2` (`3, 5, 6` calls). On `V3-S2-11`, `arm_2` followed the `probe:` hint to `--no-ignore --max-file-bytes 5000000` and returned exact definitions.
 
 ---
 
