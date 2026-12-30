@@ -31,14 +31,14 @@ If no prebuilt binary exists (e.g. non-Rosetta Intel macOS), build from source w
 
 ## 3. Detect harness and install `SKILL.md`
 
-Check for `.agents/`, `.claude/`, `~/.hermes/`, `.opencode/`, `.cursor/`. Ensure `SKILL.md` is copied as a **real directory (no symlinks)** into each detected harness skill directory:
+Check for `.agents/`, `.claude/`, `~/.hermes/`, `.opencode/`, `.cursor/`. Copy `SKILL.md` as a **real directory (no symlinks)** into each detected harness skill directory:
 
 - `.agents/skills/ags/` (Antigravity, OpenCode, Codex CLI, Pi, Cursor)
 - `.claude/skills/ags/` (Claude Code; OpenCode fallback)
 - `~/.hermes/skills/ags/` (Hermes)
 - `.opencode/skills/ags/`, `.cursor/skills/ags/` if those dirs exist
 
-`[optional]` `ags mcp` is stdio MCP for shell-restricted setups; prefer the native CLI when shell or Code Mode is available. See `docs/harnesses.md`.
+`[optional]` `ags mcp` is stdio MCP for shell-restricted setups. Prefer the native CLI when shell or Code Mode is available. See `docs/harnesses.md`.
 
 ## 4. Verify
 
@@ -47,4 +47,4 @@ ags --version
 ags glob '*' --limit 5
 ```
 
-Report the installed binary path and harness skill path(s). Exit codes: `0` ok/results, `1` exhaustive zero/missing symbol/zero-verified graph stop, `2` error or resource-cap stop.
+Report the installed binary path and harness skill path(s). Exit code `0` means ok or results, `1` means exhaustive zero or missing symbol or zero-verified graph stop, and `2` means error or resource-cap stop.

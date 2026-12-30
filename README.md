@@ -26,7 +26,7 @@ irm https://raw.githubusercontent.com/Effizienzal/agent-search/main/install.ps1 
 
 Ensure `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\Programs\agent-search\bin` (Windows) is on your `PATH`. Intel macOS is cross-compile only in Blood `0.0.25`, and Windows arm64 is not published yet.
 
-Harness setup and `[optional]` `ags mcp` details: [docs/harnesses.md](docs/harnesses.md).
+See [docs/harnesses.md](docs/harnesses.md) for harness setup and `[optional]` `ags mcp` details.
 
 ## Quick start
 
@@ -70,7 +70,7 @@ ags mcp
 
 ### Language support
 
-Tier-1 support covers **TypeScript/JavaScript** (incl. TSX/JSX), **Python**, **Go**, and **Rust**. Other file extensions (including `.blood`) are searched lexically only.
+Tier-1 support covers TypeScript/JavaScript (including TSX/JSX), Python, Go, and Rust. Other file extensions (including `.blood`) are searched lexically only.
 
 ## Output formats
 
@@ -96,25 +96,25 @@ Run `ags --help` for the full flag list.
 - Binary files, oversized files, and sensitive paths (e.g., `.env`, private keys).
 
 **Explicit non-goals:**
-- Not an LLM or semantic embeddings database (no cloud indexing, no vector store, no hidden ranking magic).
-- Not a full compiler/LSP replacement — structural CodeGraph is best-effort and `[optional]`, and explicitly reports unresolved edges (`# cliffs:`).
-- Not an auto-editor — `ags` is read-only over your repository (except optional cache/graph index files outside the repo).
+- Not an LLM or semantic embeddings database (no cloud indexing, no vector store, no hidden ranking).
+- Not a full compiler/LSP replacement. Structural CodeGraph is best-effort and `[optional]`, and it reports unresolved edges (`# cliffs:`).
+- Not an auto-editor. `ags` is read-only over your repository (except optional cache/graph index files outside the repo).
 
-## Security & honesty
+## Security and privacy
 
-- **Offline by default:** no network calls and no telemetry.
-- **Sensitive-file skipping:** secret-like paths (e.g., `.env`, private keys) are skipped by default; `skip` counts are reported explicitly.
-- **Untrusted content framing:** repository text emitted by `grep`, `read`, and `find` is fenced with `UNTRUSTED REPOSITORY CONTENT BEGIN/END <nonce>` markers so agents can treat file contents as data rather than instructions.
+- `ags` runs offline by default with no network calls and no telemetry.
+- `ags` skips secret-like paths (e.g., `.env`, private keys) by default and reports `skip` counts explicitly.
+- `grep`, `read`, and `find` fence repository text with `UNTRUSTED REPOSITORY CONTENT BEGIN/END <nonce>` markers so agents can treat file contents as data rather than instructions.
 
 ## License & Telemetry FAQ
 
 1. **Does `ags` make any network calls?**
    No. `ags` runs 100% offline by default with no remote index, update check, or API calls.
 2. **Does `ags` collect telemetry or analytics?**
-   No. There is zero telemetry, zero phone-home, and no account required.
+   No. No telemetry, no network calls, and no account required.
 3. **Will the local CLI stay free?**
    Yes. The local `ags` CLI is MIT-licensed ([LICENSE](LICENSE)) and stays free forever.
-4. **Are there any AI-lab restrictions or copyleft claws?**
+4. **Are there any AI-lab restrictions or copyleft requirements?**
    No. `MIT` permits commercial, internal, and open-source use without AGPLv3-style copyleft obligations or AI-lab restrictions.
 
 ## Build from source
@@ -122,6 +122,7 @@ Run `ags --help` for the full flag list.
 Requires Blood `0.0.25` (see `blood.lock` for the pinned commit and probe hashes):
 
 ```sh
+blood pkg fetch
 blood build agent_search.main -o ./agent-search
 ln -sf agent-search ags
 mkdir -p ~/.local/bin
@@ -131,17 +132,19 @@ ln -sf "$(pwd)/ags" ~/.local/bin/ags
 
 ## Layout & verification
 
-- `src/` — Blood source files (`namespace agent_search`: core at `src/`, commands in `src/cmd/`, CodeGraph in `src/graph/`, MCP wrapper in `src/mcp/`)
-- `tests/` — Blood test suites (`*_tests.blood`)
-- `probes/` — compiler conformance probe (`core_probe.sh` / `core_probe.out`)
-- `tools/` — verification and local utilities (`tools/verify.sh`, `tools/ags-report`, `tools/ags_logger_shim.c`)
-- `benchmarks/` — reproducible benchmark scripts and recorded results
+- `src/`: Blood source files (`namespace agent_search`: core at `src/`, commands in `src/cmd/`, CodeGraph in `src/graph/`, MCP wrapper in `src/mcp/`)
+- `tests/`: Blood test suites (`*_tests.blood`)
+- `probes/`: compiler conformance probe (`core_probe.sh` / `core_probe.out`)
+- `tools/`: verification and local utilities (`tools/verify.sh`, `tools/ags-report`, `tools/ags_logger_shim.c`)
+- `benchmarks/`: reproducible benchmark scripts and recorded results
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood lint
 sh tools/verify.sh
+sh tools/compat_smoke.sh
 ```
 
 `blood.lock` pins the exact Blood `0.0.25` compiler commit hash (`427981f4d5a53da52eaa1f70b75170bd23c2de46`), dependency commits/blake3 hashes (matching `package.lock`), probe harness SHA-256 (`probes/core_probe.sh`), and passing probe output SHA-256 (`probes/core_probe.out`). Locked intentional overrides live in [DECISIONS.md](DECISIONS.md).

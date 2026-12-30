@@ -157,7 +157,9 @@ test "cache status prune and clear track delta entries" {
         assert rcp == 0
         let outp = cache_cap_out()?
         assert outp.contains("\"type\":\"cache_prune_entry\"")
-        assert outp.contains("\"path\":\"$old_file\"")
+        let old_file_json = "\"path\":"
+        old_file_json.push(json_str(old_file.clone()))
+        assert outp.contains(old_file_json)
         assert outp.contains("\"removed\":true")
         assert outp.contains("\"freed_bytes\":${old_data.len()}")
         assert outp.contains("\"total\":1")

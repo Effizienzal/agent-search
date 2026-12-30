@@ -242,5 +242,94 @@ else
     fail "mcp initialize check failed: err=$(cat "$TMP/.mcp_err")"
 fi
 
+# 6. Repo hygiene & /correct enforcers: no hardcoded user-home paths, Blood version sync,
+#    blood pkg fetch before check, no raw path interpolation in tests, harness/installer drift.
+if python3 - "$ROOT" <<'PY'
+import pathlib, re, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+errors = []
+
+# 6a. No hardcoded machine-local home paths in tooling/scripts.
+home_re = re.compile(r'/(?:Users|home)/[^/\s"\')]+')
+scan_files = [
+    p for d in ("tools", "probes") if (root / d).is_dir()
+    for p in sorted((root / d).iterdir())
+    if p.is_file() and p.name != "verify.sh"
+]
+if (root / "install.sh").is_file():
+    scan_files.append(root / "install.sh")
+if (root / "benchmarks").is_dir():
+    scan_files.extend(sorted((root / "benchmarks").glob("*.py")))
+    scan_files.extend(sorted((root / "benchmarks").glob("*.sh")))
+
+for p in scan_files:
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        continue
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if home_re.search(line):
+            rel = p.relative_to(root)
+            errors.append(f"{rel}:{lineno}: hardcoded user-home path (resolve dynamically or pass via -DREAL_AGS_BIN/env)")
+
+# 6b. Single source of truth for Blood toolchain version + blood pkg fetch before blood check.
+lock_text = (root / "blood.lock").read_text(encoding="utf-8")
+m_tc = re.search(r'^toolchain\s*=\s*"([^"]+)"', lock_text, re.M)
+if not m_tc:
+    errors.append("blood.lock: missing toolchain = \"X.Y.Z\" pin")
+else:
+    tc = m_tc.group(1)
+    pkg_text = (root / "package.blood").read_text(encoding="utf-8")
+    if f'toolchain: "{tc}"' not in pkg_text:
+        errors.append(f"package.blood: toolchain does not match blood.lock ({tc})")
+    for wf_rel in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
+        wf_path = root / wf_rel
+        if not wf_path.is_file():
+            errors.append(f"{wf_rel}: missing workflow file")
+            continue
+        wf = wf_path.read_text(encoding="utf-8")
+        if f"BLOOD_VERSION={tc}" not in wf and f"--version {tc}" not in wf:
+            errors.append(f"{wf_rel}: Unix Blood installer must pin {tc} (from blood.lock)")
+        if f"-Version {tc}" not in wf:
+            errors.append(f"{wf_rel}: Windows Blood installer must pin {tc} (from blood.lock)")
+        if f'grep -q "{tc}"' not in wf:
+            errors.append(f"{wf_rel}: version check must assert {tc} (from blood.lock)")
+        idx_fetch = wf.find("blood pkg fetch")
+        idx_check = wf.find("blood check")
+        if idx_fetch == -1 or idx_check == -1 or idx_fetch > idx_check:
+            errors.append(f"{wf_rel}: must run 'blood pkg fetch' before 'blood check'")
+
+# 6c. No raw JSON/TOML interpolation of path-like variables in tests/.
+raw_path_re = re.compile(r'\\"\$[A-Za-z_]*(?:root|path|file|dir|cwd)[A-Za-z0-9_]*\\"')
+tests_dir = root / "tests"
+if tests_dir.is_dir():
+    for p in sorted(tests_dir.glob("*_tests.blood")):
+        text = p.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if raw_path_re.search(line):
+                rel = p.relative_to(root)
+                errors.append(f"{rel}:{lineno}: raw path interpolation in JSON/TOML string (use json_str())")
+
+# 6d. Installer CLI & 7-harness doc drift checks.
+harnesses = (root / "docs" / "harnesses.md").read_text(encoding="utf-8")
+for req in ("earendil-works/pi", "NousResearch/hermes-agent"):
+    if req not in harnesses:
+        errors.append(f"docs/harnesses.md: missing required harness reference '{req}'")
+
+for args, label in ((["--help"], "install.sh --help"), (["--dry-run"], "install.sh --dry-run")):
+    proc = subprocess.run(["sh", str(root / "install.sh"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        errors.append(f"{label}: exited {proc.returncode}: {proc.stderr.strip()}")
+
+if errors:
+    sys.exit("\n".join(errors))
+PY
+then
+    pass "hygiene checks (no user-home paths, blood.lock sync, pkg fetch order, test escaping, installer/harness)"
+else
+    fail "hygiene checks failed"
+fi
+
 echo "exit=$FAIL commit=$SHA"
 exit "$FAIL"
