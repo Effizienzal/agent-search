@@ -1,0 +1,187 @@
+namespace agent_search
+
+fn v3_run_read(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_read(move o, root)?
+}
+
+fn v3_run_graph(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_graph(move o, root)?
+}
+
+fn v3_rg_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn v3_rg_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "v3 read outline respects max_lines and max_bytes caps" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = ""
+        for i in 0..40 {
+            body.push("export function fn${i}(a: number): number {\n  return a + ${i};\n}\n")
+        }
+        std.sys.Fs.write("/repo/src/big.ts", std.bytes.of_str(body))?
+
+        let rc = v3_run_read(["read", "src/big.ts", "--outline", "--root", "/repo", "--format", "jsonl", "--max-lines", "5", "--cache", "off"], "/repo")?
+        assert rc == 0
+        let out = v3_rg_out()?
+        assert out.contains("\"truncated\":true")
+        assert out.contains("cap_reached:outline")
+        assert out.contains("\"shown\":5")
+        assert out.contains("\"omitted\":")
+        v3_rg_clear()
+
+        let rc2 = v3_run_read(["read", "src/big.ts", "--outline", "--root", "/repo", "--format", "jsonl", "--max-lines", "100", "--max-bytes", "200", "--cache", "off"], "/repo")?
+        assert rc2 == 0
+        let out2 = v3_rg_out()?
+        assert out2.contains("\"truncated\":true")
+        assert out2.contains("cap_reached:outline")
+        assert !out2.contains("\"shown\":40")
+        v3_rg_clear()
+    }
+}
+
+test "v3 read path#SYM line-scan fallback on skipped large file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let pad = "// "
+        for _i in 0..1200 {
+            pad.push("xxxxxxxxxx")
+        }
+        let body = ""
+        for _i in 0..25 {
+            body.push(pad.clone())
+            body.push("\n")
+        }
+        body.push("export function NeedleSym(): number { return 7; }\n")
+        std.sys.Fs.write("/repo/src/huge.ts", std.bytes.of_str(body))?
+
+        let _ = v3_run_graph(["graph", "index", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        v3_rg_clear()
+
+        let rc = v3_run_read(["read", "src/huge.ts#NeedleSym", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = v3_rg_out()?
+        assert out.contains("NeedleSym")
+        assert out.contains("\"type\":\"read\"")
+        v3_rg_clear()
+    }
+}
+
+test "v3 AGS_EXP_SLICE opt-in map on large TS file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = ""
+        for i in 0..140 {
+            body.push("export function s${i}(a: number): number {\n  return a + ${i};\n}\n")
+        }
+        std.sys.Fs.write("/repo/src/sliced.ts", std.bytes.of_str(body))?
+        std.sys.Env.Test.set("AGS_EXP_SLICE", "0")
+
+        let rc_off = v3_run_read(["read", "src/sliced.ts", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc_off == 0
+        let off = v3_rg_out()?
+        assert !off.contains("# slice complete_units=0/420")
+        v3_rg_clear()
+
+        std.sys.Env.Test.set("AGS_EXP_SLICE", "1")
+        let rc_on = v3_run_read(["read", "src/sliced.ts", "--root", "/repo", "--format", "jsonl", "--cache", "off"], "/repo")?
+        assert rc_on == 0
+        let on = v3_rg_out()?
+        assert on.contains("# slice complete_units=0/420")
+        assert on.contains("[L1-L3]")
+        assert on.len() < off.len()
+        std.sys.Env.Test.set("AGS_EXP_SLICE", "0")
+        v3_rg_clear()
+    }
+}
+
+test "v3 AGS_EXP_DELTA pointer hit and fail-open on edit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Env.Test.set("AGS_EXP_SLICE", "0")
+        std.sys.Env.Test.set("AGS_EXP_DELTA", "1")
+        std.sys.Env.Test.set("AGS_SESSION_ID", "sess-v3")
+        let body = ""
+        for i in 1..=25 {
+            body.push("original-line-${i}\n")
+        }
+        std.sys.Fs.write("/repo/src/changefile.txt", std.bytes.of_str(body))?
+
+        let rc1 = v3_run_read(["read", "src/changefile.txt", "--root", "/repo", "--format", "jsonl", "--cache-dir", "/cache"], "/repo")?
+        assert rc1 == 0
+        let out1 = v3_rg_out()?
+        assert out1.contains("original-line-1")
+        v3_rg_clear()
+
+        let rc2 = v3_run_read(["read", "src/changefile.txt", "--root", "/repo", "--format", "jsonl", "--cache-dir", "/cache"], "/repo")?
+        assert rc2 == 0
+        let out2 = v3_rg_out()?
+        assert out2.contains("@src/changefile.txt:1-25 unchanged sha8=")
+        assert out2.contains("use --raw")
+        assert !out2.contains("original-line-1")
+        v3_rg_clear()
+
+        let body2 = ""
+        for i in 1..=25 {
+            body2.push("changed-line-${i}\n")
+        }
+        std.sys.Fs.write("/repo/src/changefile.txt", std.bytes.of_str(body2))?
+
+        let rc3 = v3_run_read(["read", "src/changefile.txt", "--root", "/repo", "--format", "jsonl", "--cache-dir", "/cache"], "/repo")?
+        assert rc3 == 0
+        let out3 = v3_rg_out()?
+        assert out3.contains("changed-line-1")
+        assert !out3.contains("unchanged sha8=")
+        std.sys.Env.Test.set("AGS_EXP_DELTA", "0")
+        v3_rg_clear()
+    }
+}
+
+test "v3 graph index compact text and graph query payload cap" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = "export function target(): number { return 1; }\n"
+        for i in 0..120 {
+            body.push("export function caller${i}(): number { return target(); }\n")
+        }
+        std.sys.Fs.write("/repo/src/many.ts", std.bytes.of_str(body))?
+        let pad = "// "
+        for _i in 0..1400 {
+            pad.push("xxxxxxxxxx")
+        }
+        let huge = ""
+        for _i in 0..20 {
+            huge.push(pad.clone())
+            huge.push("\n")
+        }
+        std.sys.Fs.write("/repo/src/huge.ts", std.bytes.of_str(huge))?
+
+        let rc_idx = v3_run_graph(["graph", "index", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc_idx == 0
+        let idx_out = v3_rg_out()?
+        assert idx_out.contains("op=index")
+        assert idx_out.contains("# cliffs:")
+        assert split_raw_lines(idx_out).len() <= 3
+        v3_rg_clear()
+
+        let rc = v3_run_graph(["graph", "callers", "target", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc == 0
+        let out = v3_rg_out()?
+        assert out.contains("tr:true")
+        assert out.contains("caller0")
+        assert split_raw_lines(out).len() < 100
+        assert token_estimate(out) <= 620
+        v3_rg_clear()
+    }
+}

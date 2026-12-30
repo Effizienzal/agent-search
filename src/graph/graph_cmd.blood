@@ -2387,6 +2387,39 @@ fn gc_emit_rows(o: Options, fmt: str, style: str, rows_in: Vec<GraphRow>, base: 
     if budget_v > 0 && rows.len() > 0 && shown_rows.len() == 0 {
         fail err_hint("RESOURCE_LIMIT", "Token budget too small for any result row", "raise --budget or pass --budget 0")
     }
+    if fmt == "text" && !o.limit_set && !o.budget_set && shown_rows.len() > 0 {
+        let cap_op = shown_rows[0].op
+        let cap_tokens: u64 = if cap_op == "symbol" { 400 } else if cap_op == "callers" || cap_op == "callees" { 600 } else if cap_op == "impact" || cap_op == "path" { 800 } else { 0 }
+        if cap_tokens > 0 {
+            let total_n = if meta.total is .Some(t) { t } else { shown_rows.len() }
+            let footer_b = token_estimate(footer_text(meta.clone(), style)) + 60
+            let kept = Vec.new<GraphRow>()
+            let bytes: u64 = 0
+            if cap_op == "path" {
+                for i in 0..shown_rows.len() {
+                    let add = ctl_escape(shown_rows[i].node.clone()).len() + if i > 0 { 4 } else { 2 }
+                    let est = (bytes + add + 3) / 4 + footer_b
+                    if est > cap_tokens { break }
+                    bytes = bytes + add
+                    kept.push(shown_rows[i].clone())
+                }
+            } else {
+                for i in 0..shown_rows.len() {
+                    let s0 = gc_row_text(shown_rows[i].clone(), style)
+                    let add = s0.len() + 1
+                    let est = (bytes + add + 3) / 4 + footer_b
+                    if est > cap_tokens { break }
+                    bytes = bytes + add
+                    kept.push(shown_rows[i].clone())
+                }
+            }
+            if kept.len() < shown_rows.len() {
+                shown_rows = kept
+                meta.truncated = true
+                meta.omitted = if total_n > shown_rows.len() { total_n - shown_rows.len() } else { 0 }
+            }
+        }
+    }
     meta.shown = shown_rows.len()
     if shown_rows.len() == 0 {
         meta.cliffs = cliffs_json.clone()
@@ -2486,6 +2519,17 @@ fn gc_emit_admin_row(o: Options, fmt: str, style: str, kind: str, status: Status
         }
         gc_write_stderr(err)?
     } else {
+        if kind == "index" && !o.verbose {
+            let out = gc_index_text(idx)
+            out.push("\n")
+            if meta.cliffs is .Some(c) {
+                out.push("# cliffs: ")
+                out.push(c)
+                out.push("\n")
+            }
+            gc_write_stdout(out)?
+            return 0
+        }
         let out = ""
         if kind == "status" { out.push(gc_status_text(status)) }
         else if kind == "index" { out.push(gc_index_text(idx)) }
@@ -2511,43 +2555,66 @@ fn gc_emit_admin_row(o: Options, fmt: str, style: str, kind: str, status: Status
 }
 
 fn gc_emit_symbol_rows(o: Options, fmt: str, style: str, rows: Vec<SymbolRow>, meta_in: OutputMeta) -> u8 needs { std.sys.Stdio } fails { Error } {
+    let shown = rows.clone()
+    let mutmeta = meta_in.clone()
+    if fmt == "text" && !o.limit_set && !o.budget_set && shown.len() > 0 {
+        let total_n = shown.len()
+        let footer_b = token_estimate(footer_text(mutmeta.clone(), style)) + 60
+        let kept = Vec.new<SymbolRow>()
+        let bytes: u64 = 0
+        for i in 0..shown.len() {
+            let s0 = gc_symbol_text(shown[i].clone())
+            let add = s0.len() + 1
+            let est = (bytes + add + 3) / 4 + footer_b
+            if est > 400 { break }
+            bytes = bytes + add
+            kept.push(shown[i].clone())
+        }
+        let n = kept.len()
+        shown = kept
+        mutmeta.shown = n
+        if n < total_n {
+            mutmeta.truncated = true
+            mutmeta.omitted = total_n - n
+        }
+    }
     if fmt == "jsonl" {
         let out = ""
-        for i in 0..rows.len() {
-            out.push(gc_symbol_json(rows[i].clone()))
+        for i in 0..shown.len() {
+            out.push(gc_symbol_json(shown[i].clone()))
             out.push("\n")
         }
-        out.push(meta_record_jsonl(meta_in.clone()))
+        out.push(meta_record_jsonl(mutmeta.clone()))
         out.push("\n")
         gc_write_stdout(out)?
     } else if fmt == "tsv" {
         let out = ""
-        for i in 0..rows.len() {
-            out.push(gc_symbol_tsv(rows[i].clone()))
+        for i in 0..shown.len() {
+            out.push(gc_symbol_tsv(shown[i].clone()))
             out.push("\n")
         }
         if out.len() > 0 { gc_write_stdout(out)? }
         let err = "# meta: "
-        err.push(meta_json(meta_in))
+        err.push(meta_json(mutmeta))
         err.push("\n")
         gc_write_stderr(err)?
     } else {
         let out = ""
-        for i in 0..rows.len() {
-            out.push(gc_symbol_text(rows[i].clone()))
+        for i in 0..shown.len() {
+            out.push(gc_symbol_text(shown[i].clone()))
             out.push("\n")
         }
-        out.push(footer_text(meta_in.clone(), style))
+        out.push(footer_text(mutmeta.clone(), style))
         out.push("\n")
         if !o.no_hints && !o.quiet {
-            if hint_for(meta_in) is .Some(hs) {
+            if hint_for(mutmeta) is .Some(hs) {
                 out.push(hs)
                 out.push("\n")
             }
         }
         gc_write_stdout(out)?
     }
-    if meta_in.completed && meta_in.total is .Some(t) {
+    if mutmeta.completed && mutmeta.total is .Some(t) {
         if t == 0 { return 1 }
     }
     0

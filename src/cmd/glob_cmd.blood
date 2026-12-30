@@ -258,7 +258,93 @@ fn sorted_warnings(base: Vec<str>) -> Vec<str> {
     sort_dedup_warnings(base)
 }
 
-fn render_and_emit(o: Options, m: OutputMeta, rows: Vec<GlobRow>, tree_rows: Vec<GlobTreeRow>, tree_mode: bool) needs { std.sys.Stdio } fails { Error } {
+struct GlobDirHist {
+    pub path: str
+    pub files: u64
+    pub bytes: u64
+}
+
+fn glob_dir_key(rel: str) -> str {
+    let slashes: u64 = 0
+    let first: u64 = rel.len()
+    let second: u64 = rel.len()
+    let i: u64 = 0
+    while i < rel.len() {
+        if rel.byte(i) == 0x2f {
+            if slashes == 0 {
+                first = i
+            } else if slashes == 1 {
+                second = i
+            }
+            slashes = slashes + 1
+        }
+        i = i + 1
+    }
+    if slashes == 0 {
+        return ".".clone()
+    }
+    if slashes == 1 {
+        return rel[0..first].clone()
+    }
+    rel[0..second].clone()
+}
+
+fn glob_dir_hist_cmp(a: GlobDirHist, b: GlobDirHist) -> Ordering {
+    if a.files > b.files {
+        return .Less
+    }
+    if a.files < b.files {
+        return .Greater
+    }
+    if a.bytes > b.bytes {
+        return .Less
+    }
+    if a.bytes < b.bytes {
+        return .Greater
+    }
+    std.text.cmp(a.path, b.path)
+}
+
+fn glob_dir_hist_line(paths: Vec<GlobRow>, sizes: Vec<u64>) -> str {
+    let file_map = Map.new<str,u64>()
+    let byte_map = Map.new<str,u64>()
+    let keys = Vec.new<str>()
+    let total_bytes: u64 = 0
+    for i in 0..paths.len() {
+        if i >= sizes.len() {
+            break
+        }
+        let key = glob_dir_key(paths[i].path)
+        let cur = file_map.lookup(key.clone()) ?? 0
+        if cur == 0 {
+            keys.push(key.clone())
+        }
+        file_map.insert(key.clone(), cur + 1)
+        let cur_bytes = byte_map.lookup(key.clone()) ?? 0
+        byte_map.insert(key.clone(), cur_bytes + sizes[i])
+        total_bytes = total_bytes + sizes[i]
+    }
+    let hist = Vec.new<GlobDirHist>()
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        let n = file_map.lookup(k.clone()) ?? 0
+        let b = byte_map.lookup(k.clone()) ?? 0
+        hist.push(GlobDirHist { path: k.clone(), files: n, bytes: b })
+    }
+    hist.sort_by { (a, b) -> Ordering => glob_dir_hist_cmp(a, b) }
+    let out = "# dirs: "
+    let top = if hist.len() > 5 { 5 } else { hist.len() }
+    for hi in 0..top {
+        if hi > 0 {
+            out.push(", ")
+        }
+        out.push("${hist[hi].path}(${hist[hi].files} files, ~${hist[hi].bytes / 4} tok)")
+    }
+    out.push(" | total_est_tokens=${total_bytes / 4}\n")
+    out
+}
+
+fn render_and_emit(o: Options, m: OutputMeta, rows: Vec<GlobRow>, tree_rows: Vec<GlobTreeRow>, tree_mode: bool, dir_line: str) needs { std.sys.Stdio } fails { Error } {
     let fmt = o.format ?? "tsv"
     let style = o.render
     if fmt == "jsonl" {
@@ -308,6 +394,9 @@ fn render_and_emit(o: Options, m: OutputMeta, rows: Vec<GlobRow>, tree_rows: Vec
             for i in 0..rows.len() {
                 out.push(render_row(rows[i], fmt, style))
             }
+        }
+        if !dir_line.is_empty() {
+            out.push(dir_line)
         }
         out.push(footer_text(m, style))
         out.push("\n")
@@ -723,7 +812,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         if timed_out && shown == 0 {
             fail err_hint("RESOURCE_LIMIT", "Timed out before any results", "raise --timeout-ms")
         }
-        render_and_emit(opts, meta, Vec.new<GlobRow>(), shown_rows, true)?
+        render_and_emit(opts, meta, Vec.new<GlobRow>(), shown_rows, true, "")?
         emit_stats(opts, started, "")?
         if shown > 0 {
             return 0
@@ -783,6 +872,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     let files_scanned: u64 = if opts.metadata { 0 } else { st.entries_enumerated }
     let counts_local = counts_base
     let all_rows = Vec.new<GlobRow>()
+    let all_sizes = Vec.new<u64>()
     for ci in 0..cand.len() {
         let e = entries[cand[ci]]
         // Filter --ext / --type also on directories? Ext applies files only; directories already allowed.
@@ -838,8 +928,14 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             sensitive: e.sensitive || is_sensitive_path(e.rel),
             metadata: meta_opt,
         })
+        all_sizes.push(e.size)
     }
     let counts = counts_local
+    let dir_line = if fmt == "text" && !opts.raw && all_rows.len() > 50 {
+        glob_dir_hist_line(all_rows.clone(), all_sizes.clone())
+    } else {
+        "".clone()
+    }
     if has_control_in_rows(all_rows) {
         warnings.push("control_chars".clone())
     }
@@ -969,7 +1065,7 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             omitted = 0
         }
     }
-    render_and_emit(opts, meta, kept, Vec.new<GlobTreeRow>(), false)?
+    render_and_emit(opts, meta, kept, Vec.new<GlobTreeRow>(), false, dir_line)?
     emit_stats(opts, started, "")?
     if shown > 0 {
         return 0

@@ -11,6 +11,25 @@ pub struct ZoomOutput {
     pub truncated: bool = false
 }
 
+pub struct AutoL3Output {
+    pub text: str = ""
+    pub files: u64 = 0
+    pub complete_units: u64 = 0
+    pub total_units: u64 = 0
+    pub read_needed: bool = false
+    pub related: u64 = 0
+    pub prefetch: bool = false
+}
+
+struct AutoL3Unit {
+    pub path: str = ""
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub complete: bool = false
+    pub fallback: bool = false
+    pub hits: Vec<u64> = Vec.new<u64>()
+}
+
 pub fn select_zoom_level(hit_count: u64, requested: str) -> str {
     if requested == "L0" || requested == "L1" || requested == "L2" || requested == "L3" {
         return requested.clone()
@@ -22,6 +41,471 @@ pub fn select_zoom_level(hit_count: u64, requested: str) -> str {
         return "L1".clone()
     }
     "L2".clone()
+}
+
+fn zoom_strip_mods(line: str) -> str {
+    let cur = line.trim().clone()
+    loop {
+        let changed = false
+        for pref in ["export ", "default ", "pub ", "public ", "private ", "protected ", "static ", "async ", "extern ", "unsafe ", "abstract "] {
+            if cur.starts_with(pref) {
+                cur = cur[pref.len()..cur.len()].trim().clone()
+                changed = true
+            }
+        }
+        if cur.starts_with("pub(") {
+            let close = cur.find(")") catch { std.NotFound { .. } => cur.len() }
+            if close < cur.len() && close + 1 < cur.len() {
+                cur = cur[close + 1..cur.len()].trim().clone()
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+fn zoom_starts_word(t: str, kw: str) -> bool {
+    if !t.starts_with(kw) {
+        return false
+    }
+    if t.len() == kw.len() {
+        return true
+    }
+    let b = t.byte(kw.len())
+    if b >= 0x30 && b <= 0x39 {
+        return false
+    }
+    if b >= 0x41 && b <= 0x5a {
+        return false
+    }
+    if b >= 0x61 && b <= 0x7a {
+        return false
+    }
+    if b == 0x5f {
+        return false
+    }
+    true
+}
+
+pub fn zoom_is_def_line(line: str) -> bool {
+    let t = zoom_strip_mods(strip_cr(line))
+    for kw in ["def", "fn", "function", "func", "class", "struct", "interface", "enum", "type"] {
+        if zoom_starts_word(t, kw) {
+            return true
+        }
+    }
+    if t.ends_with("{") && t.contains("(") {
+        let control = zoom_starts_word(t, "if") || zoom_starts_word(t, "for") || zoom_starts_word(t, "while") || zoom_starts_word(t, "switch") || zoom_starts_word(t, "catch") || zoom_starts_word(t, "else") || zoom_starts_word(t, "return") || zoom_starts_word(t, "match") || zoom_starts_word(t, "with")
+        if !control && !t.starts_with("(") {
+            return true
+        }
+    }
+    false
+}
+
+fn zoom_line_indent(line: str) -> u64 {
+    let s = strip_cr(line)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x20 || b == 0x09 {
+            n = n + 1
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    n
+}
+
+fn zoom_count_braces(line: str) -> i64 {
+    let s = strip_cr(line)
+    let depth: i64 = 0
+    let in_q: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_q != 0 {
+            if b == 0x5c && i + 1 < s.len() {
+                i = i + 2
+                continue
+            }
+            if b == in_q {
+                in_q = 0
+            }
+            i = i + 1
+            continue
+        }
+        if b == 0x22 || b == 0x27 || b == 0x60 {
+            in_q = b
+            i = i + 1
+            continue
+        }
+        if b == 0x2f && i + 1 < s.len() && s.byte(i + 1) == 0x2f {
+            break
+        }
+        if b == 0x7b {
+            depth = depth + 1
+        } else if b == 0x7d {
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    depth
+}
+
+pub fn extract_enclosing_unit(lines: Vec<str>, hit_line: u64) -> (u64, u64, bool) {
+    if hit_line < 1 || hit_line > lines.len() {
+        return (hit_line, hit_line, false)
+    }
+    let hi = hit_line - 1
+    let c: i64 = -1
+    let k = hi + 1
+    while k > 0 {
+        k = k - 1
+        if zoom_is_def_line(lines[k]) {
+            c = k.to_i64()
+            break
+        }
+    }
+    if c < 0 {
+        return (hit_line, hit_line, false)
+    }
+    let ci = c.to_u64()
+    let start_raw = lines[ci]
+    let trimmed = strip_cr(start_raw).trim()
+    let indent_style = trimmed.ends_with(":") && !trimmed.ends_with("::")
+    if indent_style {
+        let base_ind = zoom_line_indent(start_raw)
+        let end_i = ci
+        let j = ci + 1
+        while j < lines.len() {
+            let raw = lines[j]
+            let tr = strip_cr(raw).trim()
+            if tr.is_empty() {
+                j = j + 1
+                continue
+            }
+            if zoom_line_indent(raw) <= base_ind {
+                break
+            }
+            end_i = j
+            j = j + 1
+        }
+        if hi > end_i {
+            return (hit_line, hit_line, false)
+        }
+        return (ci + 1, end_i + 1, true)
+    }
+    let d0 = zoom_count_braces(start_raw)
+    let end_i = ci
+    let found = true
+    let depth = d0
+    if d0 > 0 {
+        let j = ci + 1
+        let closed = false
+        while j < lines.len() {
+            depth = depth + zoom_count_braces(lines[j])
+            end_i = j
+            if depth <= 0 {
+                closed = true
+                break
+            }
+            j = j + 1
+        }
+        if !closed {
+            return (hit_line, hit_line, false)
+        }
+    } else {
+        let j = ci + 1
+        let opened = false
+        while j < lines.len() && j <= ci + 4 {
+            let tr = strip_cr(lines[j]).trim()
+            if tr.is_empty() {
+                j = j + 1
+                continue
+            }
+            if tr.contains("{") {
+                depth = zoom_count_braces(lines[j])
+                end_i = j
+                opened = true
+                let jj = j + 1
+                let closed = depth <= 0
+                while jj < lines.len() && !closed {
+                    depth = depth + zoom_count_braces(lines[jj])
+                    end_i = jj
+                    if depth <= 0 {
+                        closed = true
+                        break
+                    }
+                    jj = jj + 1
+                }
+                if !closed {
+                    return (hit_line, hit_line, false)
+                }
+                break
+            }
+            if !tr.contains("(") && !tr.contains(",") && !tr.contains(")") {
+                break
+            }
+            j = j + 1
+        }
+        if !opened {
+            end_i = ci
+        }
+    }
+    if !found || hi > end_i {
+        return (hit_line, hit_line, false)
+    }
+    (ci + 1, end_i + 1, true)
+}
+
+fn zoom_is_boilerplate(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("import ") || t.starts_with("from ") || t.starts_with("require(") || t.starts_with("export {")
+}
+
+fn zoom_row_text(r: GrepRow) -> str {
+    if r.text is .Some(t) {
+        return t.clone()
+    }
+    "".clone()
+}
+
+fn zoom_pick_identifier(line: str) -> str {
+    let s = strip_cr(line)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_start = (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x5f
+        if is_start {
+            let j = i
+            while j < s.len() {
+                let c = s.byte(j)
+                let ok = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c == 0x5f
+                if !ok {
+                    break
+                }
+                j = j + 1
+            }
+            let w = s[i..j].clone()
+            let low = std.text.lower(w.clone())
+            let kw = low == "function" || low == "return" || low == "const" || low == "export" || low == "import" || low == "class" || low == "struct" || low == "interface" || low == "string" || low == "number" || low == "public" || low == "private" || low == "static" || low == "this" || low == "true" || low == "false" || low == "null" || low == "none" || low == "from" || low == "require"
+            if w.len() >= 4 && !kw {
+                return w
+            }
+            i = j
+        } else {
+            i = i + 1
+        }
+    }
+    "".clone()
+}
+
+pub fn prefetch_flag() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("AGS_EXP_PREFETCH")
+    if v is .Some(s) {
+        return s == "1"
+    }
+    false
+}
+
+fn zoom_related_refs(root: str, rows: Vec<GrepRow>, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let out_bytes: u64 = 0
+    for fi in 0..files.len() {
+        if out.len() >= 2 || out_bytes >= 1000 {
+            break
+        }
+        let fpath = files[fi]
+        let abs = abs_join(root, fpath.clone())
+        let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(abs)?) } catch { _ => .None }
+        if txt_opt is .Some(txt) {
+            let flines = split_raw_lines(txt)
+            let ident = ""
+            for ri in 0..rows.len() {
+                if rows[ri].path == fpath && ident.is_empty() {
+                    let hl = rows[ri].line
+                    if hl >= 1 && hl <= flines.len() {
+                        ident = zoom_pick_identifier(strip_cr(flines[hl - 1]))
+                    }
+                    if ident.is_empty() {
+                        if rows[ri].text is .Some(t) {
+                            ident = zoom_pick_identifier(t)
+                        }
+                    }
+                }
+            }
+            if !ident.is_empty() {
+                let k: u64 = 0
+                while k < flines.len() && out.len() < 2 && out_bytes < 1000 {
+                    let line_no = k + 1
+                    let is_hit = false
+                    for ri in 0..rows.len() {
+                        if rows[ri].path == fpath && rows[ri].line == line_no {
+                            is_hit = true
+                        }
+                    }
+                    let content = strip_cr(flines[k])
+                    if !is_hit && content.contains(ident.clone()) && !zoom_is_boilerplate(content) {
+                        let rec = "${fpath}:${line_no}: "
+                        rec.push(content)
+                        if out_bytes + rec.len() <= 1000 {
+                            out.push(rec.clone())
+                            out_bytes = out_bytes + rec.len()
+                        }
+                    }
+                    k = k + 1
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn render_auto_l3_text(root: str, rows: Vec<GrepRow>, total_hits: u64, budget: u64) -> AutoL3Output needs { std.sys.Fs, std.sys.Env } {
+    let files_order = Vec.new<str>()
+    for i in 0..rows.len() {
+        let p = rows[i].path
+        if !files_order.contains(p.clone()) {
+            files_order.push(p.clone())
+        }
+    }
+    let body = ""
+    let complete_hits: u64 = 0
+    let read_needed = false
+    for fi in 0..files_order.len() {
+        let fpath = files_order[fi]
+        let frows = Vec.new<GrepRow>()
+        for ri in 0..rows.len() {
+            if rows[ri].path == fpath {
+                frows.push(rows[ri].clone())
+            }
+        }
+        body.push("== ${ctl_escape(fpath)} ==\n")
+        let abs = abs_join(root, fpath.clone())
+        let txt_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(abs)?) } catch { _ => .None }
+        if txt_opt is .None {
+            read_needed = true
+            for ri in 0..frows.len() {
+                let r = frows[ri].clone()
+                let content = ctl_escape(zoom_row_text(r.clone()))
+                body.push(">>> ${r.line}: ")
+                body.push(content)
+                body.push("\n")
+            }
+            continue
+        }
+        let lines = split_raw_lines(txt_opt ?? "")
+        let units = Vec.new<AutoL3Unit>()
+        for ri in 0..frows.len() {
+            let r = frows[ri].clone()
+            let ex = extract_enclosing_unit(lines.clone(), r.line)
+            let raw_ok = ex.2 && ex.1 >= ex.0 && (ex.1 - ex.0 + 1) <= 40
+            let complete_hit = raw_ok
+            let s = if raw_ok { ex.0 } else {
+                let fs = if r.line > 3 { r.line - 3 } else { 1 }
+                fs
+            }
+            let e = if raw_ok { ex.1 } else {
+                let fe_raw = r.line + 3
+                if fe_raw < lines.len() { fe_raw } else { lines.len() }
+            }
+            if !complete_hit {
+                read_needed = true
+            } else {
+                complete_hits = complete_hits + 1
+            }
+            let found_idx: i64 = -1
+            for ui in 0..units.len() {
+                if !(e < units[ui].start || s > units[ui].end) {
+                    found_idx = ui.to_i64()
+                    break
+                }
+            }
+            if found_idx >= 0 {
+                let ui = found_idx.to_u64()
+                let old = units[ui].clone()
+                let ns = if s < old.start { s } else { old.start }
+                let ne = if e > old.end { e } else { old.end }
+                let hs = old.hits.clone()
+                hs.push(r.line)
+                units[ui] = AutoL3Unit {
+                    path: fpath.clone(),
+                    start: ns,
+                    end: ne,
+                    complete: old.complete && complete_hit,
+                    fallback: old.fallback || !complete_hit,
+                    hits: hs,
+                }
+            } else {
+                let hs = Vec.new<u64>()
+                hs.push(r.line)
+                units.push(AutoL3Unit {
+                    path: fpath.clone(),
+                    start: s,
+                    end: e,
+                    complete: complete_hit,
+                    fallback: !complete_hit,
+                    hits: hs,
+                })
+            }
+        }
+        if units.len() == 0 {
+            for ri in 0..frows.len() {
+                let r = frows[ri].clone()
+                let content = ctl_escape(zoom_row_text(r.clone()))
+                body.push(">>> ${r.line}: ")
+                body.push(content)
+                body.push("\n")
+            }
+        }
+        units.sort_by { (a, b) -> Ordering => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+        for ui in 0..units.len() {
+            let u = units[ui].clone()
+            let mut_k = u.start
+            while mut_k <= u.end && mut_k <= lines.len() {
+                let content = ctl_escape(strip_cr(lines[mut_k - 1]))
+                if u.hits.contains(mut_k) {
+                    body.push(">>> ${mut_k}: ")
+                } else {
+                    body.push("    ${mut_k}: ")
+                }
+                body.push(content)
+                body.push("\n")
+                mut_k = mut_k + 1
+            }
+        }
+    }
+    let files_n = files_order.len()
+    let text = "# zoom=L3 hits=${total_hits} files=${files_n} complete_units=${complete_hits}/${total_hits} read_needed=${json_bool(read_needed)}\n"
+    text.push(body.clone())
+    let pf = prefetch_flag()
+    let related: u64 = 0
+    if pf && budget > 0 && ((text.len() + 3) / 4) * 100 < budget * 55 {
+        let refs = zoom_related_refs(root, rows.clone(), files_order.clone())
+        if refs.len() > 0 {
+            text.push("[related]\n")
+            for i in 0..refs.len() {
+                text.push(ctl_escape(refs[i].clone()))
+                text.push("\n")
+                related = related + 1
+            }
+        }
+    }
+    AutoL3Output {
+        text: text,
+        files: files_n,
+        complete_units: complete_hits,
+        total_units: total_hits,
+        read_needed: read_needed,
+        related: related,
+        prefetch: pf,
+    }
 }
 
 fn zoom_file_index(files: Vec<str>, p: str) -> u64 {
@@ -44,19 +528,40 @@ fn zoom_count_files(rows: Vec<GrepRow>) -> u64 {
     files.len()
 }
 
-fn zoom_l2_records(rows: Vec<GrepRow>, raw: bool) -> (Vec<str>, bool) {
+fn zoom_l2_records(rows: Vec<GrepRow>, raw: bool, total_hits: u64) -> (Vec<str>, bool) {
     let recs = Vec.new<str>()
     let any = false
-    for i in 0..rows.len() {
+    let i: u64 = 0
+    while i < rows.len() {
         let r = rows[i].clone()
-        let raw_text = if r.text is .Some(t) { t.clone() } else { "".clone() }
+        let raw_text = zoom_row_text(r.clone())
+        if total_hits > 20 && zoom_is_boilerplate(raw_text) {
+            let j = i
+            while j < rows.len() && rows[j].path == r.path && zoom_is_boilerplate(zoom_row_text(rows[j].clone())) {
+                j = j + 1
+            }
+            let run = j - i
+            if run >= 3 {
+                let cl = clamp_line_chars_bytes(raw_text.clone(), 160, 320, raw)
+                let rec = "${ctl_escape(r.path)}:${r.line}: "
+                rec.push(ctl_escape(cl.0))
+                recs.push(rec)
+                recs.push("(+${run - 1} boilerplate)")
+                if cl.1 || r.truncated {
+                    any = true
+                }
+                i = j
+                continue
+            }
+        }
         let cl = clamp_line_chars_bytes(raw_text, 160, 320, raw)
-        let rec = "${r.path}:${r.line}: "
-        rec.push(cl.0)
+        let rec = "${ctl_escape(r.path)}:${r.line}: "
+        rec.push(ctl_escape(cl.0))
         recs.push(rec)
         if cl.1 || r.truncated {
             any = true
         }
+        i = i + 1
     }
     (recs, any)
 }
@@ -69,8 +574,8 @@ fn zoom_l3_records(rows: Vec<GrepRow>, raw: bool) -> (Vec<str>, bool) {
         if r.render_lines.len() > 0 {
             for j in 0..r.render_lines.len() {
                 let cl = clamp_line_chars_bytes(r.render_lines[j], 160, 320, raw)
-                let rec = "${r.path}:${r.render_start + j}: "
-                rec.push(cl.0)
+                let rec = "${ctl_escape(r.path)}:${r.render_start + j}: "
+                rec.push(ctl_escape(cl.0))
                 recs.push(rec)
                 if cl.1 {
                     any = true
@@ -79,8 +584,8 @@ fn zoom_l3_records(rows: Vec<GrepRow>, raw: bool) -> (Vec<str>, bool) {
         } else {
             let raw_text = if r.text is .Some(t) { t.clone() } else { "".clone() }
             let cl = clamp_line_chars_bytes(raw_text, 160, 320, raw)
-            let rec = "${r.path}:${r.line}: "
-            rec.push(cl.0)
+            let rec = "${ctl_escape(r.path)}:${r.line}: "
+            rec.push(ctl_escape(cl.0))
             recs.push(rec)
             if cl.1 {
                 any = true
@@ -160,7 +665,7 @@ fn zoom_build_records(level: str, rows: Vec<GrepRow>, total_hits: u64, raw: bool
     if level == "L3" {
         return zoom_l3_records(rows, raw)
     }
-    zoom_l2_records(rows, raw)
+    zoom_l2_records(rows, raw, total_hits)
 }
 
 fn zoom_footer(level: str, total_hits: u64, files: u64, tokens: u64, budget: u64, tr: bool, rows: Vec<GrepRow>) -> str {

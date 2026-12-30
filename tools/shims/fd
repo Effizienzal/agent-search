@@ -42,6 +42,10 @@ passthrough() {
 }
 
 if [ "${AGS_PASSTHROUGH:-}" = "1" ]; then passthrough "env"; fi
+if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
+    if [ "${AGS_AGENT_CALL:-}" != "1" ]; then passthrough "exp-no-agent-call"; fi
+    if [ ! -t 1 ]; then passthrough "exp-not-tty-out"; fi
+fi
 if [ ! -t 0 ]; then passthrough "stdin-not-tty"; fi
 if [ -z "$AGS" ] || [ ! -x "$AGS" ]; then passthrough "no-ags"; fi
 
@@ -53,6 +57,14 @@ END_OPTS=0
 while [ $# -gt 0 ]; do
     a=$1
     shift
+    if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
+        case "$a" in
+            -l|--files-with-matches|-c|--count|--json|-0|--null|--files|--vimgrep|-q|--quiet)
+                passthrough "exp-machine-flag" ;;
+            -[lcq0]*)
+                passthrough "exp-machine-flag" ;;
+        esac
+    fi
     if [ "$END_OPTS" = 1 ]; then
         if [ -z "$PATTERN" ]; then PATTERN=$a
         elif [ "$HAVE_ROOT" = 0 ]; then ROOT=$a; HAVE_ROOT=1

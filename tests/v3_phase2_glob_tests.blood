@@ -1,0 +1,68 @@
+namespace agent_search
+
+fn v3p2_run_glob(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_glob(move o, root)?
+}
+
+fn v3p2_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn v3p2_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "v3 phase2 glob text directory histogram over 50 files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src/core")?
+        std.sys.Fs.make_dir_all("/repo/src/ui")?
+        std.sys.Fs.make_dir_all("/repo/docs")?
+        for i in 0..60 {
+            let p = if i < 30 {
+                "/repo/src/core/f${i}.txt".clone()
+            } else if i < 50 {
+                "/repo/src/ui/f${i}.txt".clone()
+            } else {
+                "/repo/docs/f${i}.txt".clone()
+            }
+            std.sys.Fs.write(p, std.bytes.of_str("0123456789"))?
+        }
+        let rc = v3p2_run_glob(["glob", "**/*.txt", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc == 0
+        let out = v3p2_out()?
+        assert out.contains("# dirs: ")
+        assert out.contains("src/core(30 files, ~")
+        assert out.contains("src/ui(20 files, ~")
+        assert out.contains("docs(10 files, ~")
+        assert out.contains("| total_est_tokens=")
+        let di = out.find("# dirs: ") catch { std.NotFound { .. } => 99999 }
+        let done_i = out.find("#done ") catch { std.NotFound { .. } => 99999 }
+        assert di < done_i
+        v3p2_clear()
+
+        let rc_json = v3p2_run_glob(["glob", "**/*.txt", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc_json == 0
+        assert !v3p2_out()?.contains("# dirs:")
+        v3p2_clear()
+    }
+}
+
+test "v3 phase2 glob text directory histogram at 50 files omitted" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        for i in 0..50 {
+            std.sys.Fs.write("/repo/src/f${i}.txt", std.bytes.of_str("0123456789"))?
+        }
+        let rc = v3p2_run_glob(["glob", "**/*.txt", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc == 0
+        let out = v3p2_out()?
+        assert !out.contains("# dirs:")
+        assert !out.contains("total_est_tokens=")
+        assert out.contains("#done c:true t:50")
+        v3p2_clear()
+    }
+}

@@ -538,7 +538,87 @@ fn finalize_error_outcome(out: ReadOutcome, move e: Error, style_status: str) ->
     res
 }
 
-fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bool, remaining_total: u64, cd: str, expect_single: bool) -> ReadOutcome needs { std.sys.Fs } {
+
+fn read_sym_scan_range(root: str, o: Options, rel_raw: str, sym_name: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let rt = resolve_target(root, rel_raw, o)
+    if !rt.ok { return .None }
+    let sp = spool_file(rt.abs, 16777216)
+    if !sp.ok { return .None }
+    let src = decode_source(sp.data.view_of())
+    if src.binary { return .None }
+    let lines = split_raw_lines(src.text)
+    let total = lines.len()
+    let decl: u64 = 0
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if !ln.contains(sym_name.clone()) { continue }
+        let t = ln.trim()
+        if t.starts_with("interface ") || t.starts_with("type ") || t.starts_with("class ") || t.starts_with("function ") || t.starts_with("def ") || t.starts_with("fn ") || t.starts_with("struct ") || t.starts_with("const ") || t.starts_with("export ") {
+            decl = i + 1
+            break
+        }
+    }
+    if decl == 0 { return .None }
+    let start = if decl > 10 { decl - 10 } else { 1 }
+    let raw_end = start + 39
+    let end = if raw_end > total { total } else { raw_end }
+    if end < start { return .None }
+    .Some((start, end))
+}
+
+fn read_v3_slice_map(rel: str, lang: str, text: str, total_lines: u64) -> str {
+    let out = "# slice ${rel} lines=${total_lines}\n"
+    let x = extract_tier1(rel, lang, text)
+    let max_show: u64 = 80
+    let shown: u64 = 0
+    for i in 0..x.nodes.len() {
+        if shown >= max_show { break }
+        let nd = x.nodes[i]
+        let sig = if !nd.signature.is_empty() { nd.signature.clone() } else { "${nd.kind} ${nd.qname}" }
+        out.push("[L${nd.start_line}-L${nd.end_line}] ${sig}\n")
+        shown = shown + 1
+    }
+    out.push("# slice complete_units=0/${total_lines} omitted=${total_lines}\n")
+    out
+}
+
+fn read_v3_sha8(h: str) -> str {
+    let hex = if h.starts_with("b3:") { h[3..h.len()].clone() } else { h.clone() }
+    if hex.len() > 8 { hex[0..8].clone() } else { hex }
+}
+
+fn read_v3_delta_log_path(cd: str, session: str) -> str {
+    let out = cd.clone()
+    out.push("/v3_delta_")
+    out.push(session)
+    out.push(".log")
+    out
+}
+
+fn read_v3_delta_match(cd: str, session: str, key: str) -> bool needs { std.sys.Fs } {
+    let path = read_v3_delta_log_path(cd, session)
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    if text is .None { return false }
+    let t = text ?? ""
+    let ls = split_raw_lines(t)
+    for i in 0..ls.len() {
+        if strip_cr(ls[i]).trim() == key { return true }
+    }
+    false
+}
+
+fn read_v3_delta_record(cd: str, session: str, key: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(cd.clone())? } catch { _ => () }
+    let path = read_v3_delta_log_path(cd, session)
+    let prev: Option<str> = try { Option.Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
+    let out = prev ?? ""
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push(key)
+    out.push("\n")
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(out))? } catch { _ => () }
+}
+
+fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bool, remaining_total: u64, cd: str, expect_single: bool) -> ReadOutcome needs { std.sys.Fs, std.sys.Env } {
     let out = ReadOutcome {}
     out.row.entry_index = entry_index
     out.row.path = spec.path.clone()
@@ -852,6 +932,16 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
         line_no = line_no + 1
     }
     let content = join_lines(emitted)
+    let sliced = false
+    let slice_ext = std.text.lower(path_extension(rt.rel.clone()))
+    let slice_excluded = slice_ext == "json" || slice_ext == "yaml" || slice_ext == "yml" || slice_ext == "toml" || slice_ext == "sql" || slice_ext == "md" || slice_ext == "txt"
+    if spec.kind == "whole" && !o.raw && !sensitive_path && total_lines > 400 && tier1_lang(extension_lang(rt.rel.clone())) && !slice_excluded {
+        if std.sys.Env.var("AGS_EXP_SLICE") == .Some("1") {
+            let full_text = join_lines(lines.clone())
+            content = read_v3_slice_map(rt.rel.clone(), extension_lang(rt.rel.clone()), full_text, total_lines)
+            sliced = true
+        }
+    }
     if sp.overflow && cut_line is .None && emit_end < target_end {
         cut_line = .Some(emit_end + 1)
         if o.force {
@@ -917,7 +1007,7 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
     }
     // Delta handling.
     let ret_string = if returned_str is .Some(v) { "$v" } else { "".clone() }
-    let delta_eligible = !out.row.truncated && !line_clamped_any && !o.raw && !sensitive_path && returned_str is .Some(_)
+    let delta_eligible = !out.row.truncated && !line_clamped_any && !o.raw && !sensitive_path && !sliced && returned_str is .Some(_)
     let full_token = if delta_eligible {
         delta_token_for(rt.rel, ret_string, content)
     } else {
@@ -953,6 +1043,20 @@ fn read_one(root: str, o: Options, spec: TargetSpec, entry_index: u64, batch: bo
     if delta_eligible && !sensitive_path && o.cache == "auto" {
         delta_token_out = .Some(full_token.clone())
         delta_store_write(cd, o, full_token, rt.rel, ret_string, content)
+    }
+    let v3_delta_active = std.sys.Env.var("AGS_EXP_DELTA") == .Some("1") && !cd.is_empty() && o.cache != "off" && !o.raw && !sensitive_path && !sliced && o.delta_from is .None && returned_str is .Some(_) && emitted_n >= 20
+    if v3_delta_active {
+        let sess = std.sys.Env.var("AGS_SESSION_ID") ?? ""
+        if !sess.is_empty() {
+            let ret_key = returned_str ?? ""
+            let sha8 = read_v3_sha8(row_hash.clone())
+            let key = "${sha8}\t${rt.rel}\t${ret_key}"
+            if read_v3_delta_match(cd.clone(), sess.clone(), key.clone()) {
+                final_content = "@${rt.rel}:${ret_key} unchanged sha8=${sha8} lines=${emitted_n}; use --raw\n# delta: unchanged\n"
+            } else {
+                read_v3_delta_record(cd.clone(), sess.clone(), key)
+            }
+        }
     }
     if delta_applied {
         out.row.content = final_content.clone()
@@ -1981,8 +2085,21 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             base_warnings.push("cap_reached:ast_budget".clone())
         }
         let rows = Vec.new<ReadRow>()
+        let max_rows = if o.limit is .Some(lm) && lm < o.max_lines { lm } else { o.max_lines }
+        let outline_byte_cap: u64 = if o.raw { 18446744073709551615 } else { o.max_bytes }
+        let rows_bytes: u64 = 0
         for i in 0..keep_n {
-            rows.push(outline_row(i, rt.rel.clone(), extracted.nodes[i].clone()))
+            if rows.len() >= max_rows { break }
+            let nr = outline_row(i, rt.rel.clone(), extracted.nodes[i].clone())
+            let add = nr.content.len() + nr.path.len() + (nr.unit_range ?? "").len() + 4
+            if rows_bytes + add > outline_byte_cap && rows.len() > 0 { break }
+            if rows_bytes + add > outline_byte_cap && rows.len() == 0 && outline_byte_cap < 18446744073709551615 { break }
+            rows_bytes = rows_bytes + add
+            rows.push(nr)
+        }
+        let outline_trunc = capped || rows.len() < keep_n
+        if outline_trunc {
+            base_warnings.push("cap_reached:outline".clone())
         }
         let meta = OutputMeta {
             command: "read".clone(),
@@ -1992,7 +2109,7 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             shown: rows.len(),
             omitted: total_nodes - rows.len(),
             files_scanned: 1,
-            truncated: capped,
+            truncated: outline_trunc,
             timed_out: false,
             stale: 0,
             skipped: outline_skipped,
@@ -2061,6 +2178,56 @@ pub fn run_read(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             let r = graph_resolve_symbol_in_file(g.clone(), wid.clone(), target_path.clone(), sym_name.clone())
             if !r.found && !r.ambiguous && has_hash_sym {
                 r = graph_resolve_symbol_in_file(g.clone(), wid.clone(), target_path.clone(), raw_target.clone())
+            }
+            if !r.found && !r.ambiguous && has_hash_sym {
+                let scan = read_sym_scan_range(root.clone(), o.clone(), target_path.clone(), sym_name.clone())
+                if scan is .Some(rg) {
+                    let sr = rg.0
+                    let er = rg.1
+                    let scan_spec = TargetSpec { path: target_path.clone(), kind: "range".clone(), start: sr, end: er, open_end: false }
+                    let scan_out = read_one(root.clone(), o.clone(), scan_spec, 0, false, o.max_total_bytes, cd.clone(), true)
+                    if scan_out.error is .None {
+                        let srow = scan_out.row
+                        for wi in 0..scan_out.warnings.len() { base_warnings.push(scan_out.warnings[wi].clone()) }
+                        srow.unit_range = .Some("${sr}-${er}".clone())
+                        let smeta = OutputMeta {
+                            command: "read".clone(),
+                            mode: "entries".clone(),
+                            completed: true,
+                            total: .Some(1),
+                            shown: 1,
+                            files_scanned: 1,
+                            truncated: srow.truncated,
+                            omitted: 0,
+                            timed_out: false,
+                            stale: lg.stale,
+                            skipped: scan_out.skipped,
+                            warnings: sort_dedup_warnings(base_warnings),
+                        }
+                        if fmt == "jsonl" {
+                            let out = read_row_json(srow)
+                            out.push("\n")
+                            out.push(meta_record_jsonl(smeta))
+                            out.push("\n")
+                            write_stdout_read(out)?
+                        } else if fmt == "tsv" {
+                            let out = read_row_tsv(srow)
+                            out.push("\n")
+                            write_stdout_read(out)?
+                            let err = "# meta: "
+                            err.push(meta_json(smeta))
+                            err.push("\n")
+                            write_stderr_read(err)?
+                        } else {
+                            let out = render_read_single_text(srow, style, o.raw)
+                            out.push(footer_text(smeta, style))
+                            out.push("\n")
+                            write_stdout_read(out)?
+                        }
+                        emit_stats_read(o, started)?
+                        return 0
+                    }
+                }
             }
             if !r.found && !r.ambiguous {
                 // Spec II.4 rule 1 / §6.1: read --symbol miss emits 1 not_found row + meta (total:1, shown:1) and exits 1.

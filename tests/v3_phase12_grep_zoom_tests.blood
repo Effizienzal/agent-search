@@ -1,0 +1,155 @@
+namespace agent_search
+
+fn v3_run_grep(args: Vec<str>, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
+    let o = parse_args(args)?
+    validate_command(o)?
+    finalize_options(mut o, false)?
+    run_grep(move o, root)?
+}
+
+fn v3_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn v3_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+fn v3_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.stderr_text()?
+}
+
+test "v3 phase12 zero hit probe skipped and verified empty" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let mini = ""
+        for _i in 0..4 {
+            let line = "x"
+            for _j in 0..1200 {
+                line.push("x")
+            }
+            mini.push(line.clone())
+            mini.push("\n")
+        }
+        std.sys.Fs.write("/repo/src/compact.js", std.bytes.of_str(mini))?
+        v3_clear()
+        let rc = v3_run_grep(["grep", "needle", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 1
+        let err = v3_err()?
+        assert err.contains("probe:")
+        assert err.contains("minified=1")
+        assert err.contains("retry:")
+        assert err.contains("--no-ignore")
+        v3_clear()
+
+        std.sys.Fs.make_dir_all("/repo2/src")?
+        std.sys.Fs.write("/repo2/src/a.ts", std.bytes.of_str("alpha\nbeta\n"))?
+        let rc2 = v3_run_grep(["grep", "needle", "--root", "/repo2", "--format", "jsonl"], "/repo2")?
+        assert rc2 == 1
+        let err2 = v3_err()?
+        assert err2.contains("ags:empty verified_empty=true complete=true exact=true skipped=0")
+        v3_clear()
+    }
+}
+
+test "v3 phase12 auto l3 enclosing dedup and fallback" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let code = "function alpha() {\n  const needle = 1;\n  return needle;\n}\n\nfunction beta() {\n  return 0;\n}\n"
+        std.sys.Fs.write("/repo/src/code.ts", std.bytes.of_str(code))?
+        v3_clear()
+        let rc = v3_run_grep(["grep", "needle", "--root", "/repo", "--format", "text"], "/repo")?
+        assert rc == 0
+        let out = v3_out()?
+        assert out.contains("# zoom=L3 hits=2 files=1 complete_units=2/2 read_needed=false")
+        assert out.contains("== src/code.ts ==")
+        assert out.contains(">>> 2:   const needle = 1;")
+        assert out.contains(">>> 3:   return needle;")
+        assert out.contains("   1: function alpha() {")
+        assert out.contains("   4: }")
+        assert out.contains("#done c:true")
+        assert out.split("== src/code.ts ==").len() == 2
+        assert out.split("function alpha()").len() == 2
+        v3_clear()
+
+        std.sys.Fs.make_dir_all("/repo2/src")?
+        let big = "function longfunc() {\n"
+        for i in 0..45 {
+            if i == 8 {
+                big.push("  const needle = 1;\n")
+            } else {
+                big.push("  const v${i} = ${i};\n")
+            }
+        }
+        big.push("}\n")
+        std.sys.Fs.write("/repo2/src/big.ts", std.bytes.of_str(big))?
+        let rc2 = v3_run_grep(["grep", "needle", "--root", "/repo2", "--format", "text"], "/repo2")?
+        assert rc2 == 0
+        let out2 = v3_out()?
+        assert out2.contains("# zoom=L3 hits=1 files=1 complete_units=0/1 read_needed=true")
+        assert out2.contains(">>> 10:   const needle = 1;")
+        assert out2.contains("   7: ")
+        assert out2.contains("   13: ")
+        assert !out2.contains("function longfunc")
+        v3_clear()
+    }
+}
+
+test "v3 phase12 def first ranking" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = "const a = target();\nexport function target() {\n  return target;\n}\n"
+        std.sys.Fs.write("/repo/src/rank.ts", std.bytes.of_str(body))?
+        v3_clear()
+        let rc = v3_run_grep(["grep", "target", "--root", "/repo", "--format", "jsonl"], "/repo")?
+        assert rc == 0
+        let out = v3_out()?
+        let i_def = out.find("\"line\":2") catch { std.NotFound { .. } => 99999 }
+        let i_use1 = out.find("\"line\":1") catch { std.NotFound { .. } => 99999 }
+        let i_use3 = out.find("\"line\":3") catch { std.NotFound { .. } => 99999 }
+        assert i_def < i_use1
+        assert i_def < i_use3
+        v3_clear()
+    }
+}
+
+test "v3 phase12 boilerplate clustering" {
+    let rows = Vec.new<GrepRow>()
+    rows.push(GrepRow { path: "src/a.ts", line: 1, col: 1, text: .Some("import a from \"a\"".clone()) })
+    rows.push(GrepRow { path: "src/a.ts", line: 2, col: 1, text: .Some("import b from \"b\"".clone()) })
+    rows.push(GrepRow { path: "src/a.ts", line: 3, col: 1, text: .Some("import c from \"c\"".clone()) })
+    rows.push(GrepRow { path: "src/a.ts", line: 4, col: 1, text: .Some("const x = 1".clone()) })
+    let z = render_zoom_text(rows.clone(), 30, 0, "L2", false)
+    assert z.text.contains("import a from")
+    assert z.text.contains("(+2 boilerplate)")
+    assert !z.text.contains("import b")
+    assert !z.text.contains("import c")
+}
+
+test "v3 phase12 prefetch opt in" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let body = "function alpha() {\n  const needle = 1;\n  return needle;\n}\n"
+        std.sys.Fs.write("/repo/src/a.ts", std.bytes.of_str(body))?
+        let rows = Vec.new<GrepRow>()
+        rows.push(GrepRow { path: "src/a.ts", line: 2, col: 9, text: .Some("  const needle = 1;".clone()) })
+
+        std.sys.Env.Test.set("AGS_EXP_PREFETCH", "0")
+        let off = render_auto_l3_text("/repo", rows.clone(), 1, 100000)
+        assert !off.text.contains("[related]")
+        assert !off.prefetch
+
+        std.sys.Env.Test.set("AGS_EXP_PREFETCH", "1")
+        let on = render_auto_l3_text("/repo", rows.clone(), 1, 100000)
+        assert on.prefetch
+        assert on.text.contains("[related]")
+        assert on.text.contains("src/a.ts:3:")
+        assert on.related >= 1
+
+        let on0 = render_auto_l3_text("/repo", rows.clone(), 1, 0)
+        assert !on0.text.contains("[related]")
+
+        std.sys.Env.Test.set("AGS_EXP_PREFETCH", "0")
+    }
+}
