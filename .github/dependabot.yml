@@ -1,0 +1,9 @@
+# Blood is not a Dependabot ecosystem; toolchain/deps are pinned in
+# blood.lock / package.lock and updated deliberately with those files.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

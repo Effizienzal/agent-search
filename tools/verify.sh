@@ -76,19 +76,17 @@ else
     fail "blood.lock verification failed"
 fi
 
-# 3. Cross-check DECISIONS.md, README.md, and --help.
+# 3. Cross-check README.md and --help.
 if python3 - "$ROOT" "$BIN" <<'PY'
 import pathlib, subprocess, sys
 
 root = pathlib.Path(sys.argv[1])
 bin_path = sys.argv[2]
-decisions = (root / "DECISIONS.md").read_text(encoding="utf-8")
 readme = (root / "README.md").read_text(encoding="utf-8")
 help_out = subprocess.run([bin_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
 
 checks = [
-    ("DECISIONS.md records E1", "## E1" in decisions and "--render" in decisions and "grammar" in decisions),
-    ("README documents E1 grammar lock", "--render` is locked to `grammar`" in readme and "DECISIONS.md" in readme),
+    ("README documents E1 grammar lock", "--render` is locked to `grammar`" in readme),
     ("--help advertises --render grammar", "--render grammar" in help_out),
     ("README uses 'respects' ignore wording", "respects .gitignore/.ignore/.agent-searchignore/.gitattributes" in readme),
     ("README avoids 'ignores .gitignore' inversion", "ignores .gitignore" not in readme),
@@ -102,11 +100,10 @@ checks = [
     ("README documents pre-alpha and find provisional", "pre-alpha" in readme and "provisional" in readme),
     ("README documents UNTRUSTED framing", "UNTRUSTED REPOSITORY CONTENT" in readme),
     ("README does not combine --complete-unit and --around", "--complete-unit --around" not in readme),
-    ("README links INSTRUCTIONS.md", "INSTRUCTIONS.md" in readme),
     ("README has default-skip / non-goal box", "What `ags` skips by default & non-goals" in readme and "Explicit non-goals" in readme),
     ("README has 4-question License & Telemetry FAQ", "License & Telemetry FAQ" in readme and "Does `ags` collect telemetry" in readme and "MIT" in readme),
     ("LICENSE is MIT for Effizienzal", (root / "LICENSE").is_file() and "MIT License" in (root / "LICENSE").read_text(encoding="utf-8") and "Effizienzal" in (root / "LICENSE").read_text(encoding="utf-8")),
-    ("INSTRUCTIONS.md and install scripts present", (root / "INSTRUCTIONS.md").is_file() and (root / "install.sh").is_file() and (root / "install.ps1").is_file()),
+    ("install scripts present", (root / "install.sh").is_file() and (root / "install.ps1").is_file()),
     ("release workflow present", (root / ".github/workflows/release.yml").is_file()),
 ]
 bad = [name for name, ok in checks if not ok]
@@ -116,9 +113,9 @@ if bad:
     sys.exit(1)
 PY
 then
-    pass "DECISIONS.md / README.md / --help contracts verified"
+    pass "README.md / --help contracts verified"
 else
-    fail "DECISIONS.md / README.md / --help contract check failed"
+    fail "README.md / --help contract check failed"
 fi
 
 # 4. Execute README Quick Start commands against a self-contained temp fixture.
@@ -311,11 +308,7 @@ if tests_dir.is_dir():
                 rel = p.relative_to(root)
                 errors.append(f"{rel}:{lineno}: raw path interpolation in JSON/TOML string (use json_str())")
 
-# 6d. Installer CLI & 7-harness doc drift checks.
-harnesses = (root / "docs" / "harnesses.md").read_text(encoding="utf-8")
-for req in ("earendil-works/pi", "NousResearch/hermes-agent"):
-    if req not in harnesses:
-        errors.append(f"docs/harnesses.md: missing required harness reference '{req}'")
+# 6d. Installer CLI drift checks.
 
 for args, label in ((["--help"], "install.sh --help"), (["--dry-run"], "install.sh --dry-run")):
     proc = subprocess.run(["sh", str(root / "install.sh"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -326,7 +319,7 @@ if errors:
     sys.exit("\n".join(errors))
 PY
 then
-    pass "hygiene checks (no user-home paths, blood.lock sync, pkg fetch order, test escaping, installer/harness)"
+    pass "hygiene checks (no user-home paths, blood.lock sync, pkg fetch order, test escaping, installer)"
 else
     fail "hygiene checks failed"
 fi

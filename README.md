@@ -4,8 +4,6 @@
 
 A fast, native, offline-by-default, agent-oriented retrieval CLI built in Blood.
 
-> **Install with your AI Agent:** Point your coding agent to [INSTRUCTIONS.md](INSTRUCTIONS.md) for a zero-Node, checksum-verified setup and smoke check.
-
 > **Pre-alpha toolchain notice:** `agent-search` is compiled with Blood `0.0.25`, a pre-alpha compiler. Verify builds against the pinned hashes in `blood.lock`. The `find` command is **provisional** (ranking heuristics and flags may evolve).
 
 ## Install
@@ -26,7 +24,7 @@ irm https://raw.githubusercontent.com/Effizienzal/agent-search/main/install.ps1 
 
 Ensure `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\Programs\agent-search\bin` (Windows) is on your `PATH`. Intel macOS is cross-compile only in Blood `0.0.25`, and Windows arm64 is not published yet.
 
-See [docs/harnesses.md](docs/harnesses.md) for harness setup and `[optional]` `ags mcp` details.
+See `[optional]` `ags mcp` for shell-restricted agent setups; prefer the native CLI when shell or Code Mode is available.
 
 ## Quick start
 
@@ -74,7 +72,7 @@ Tier-1 support covers TypeScript/JavaScript (including TSX/JSX), Python, Go, and
 
 ## Output formats
 
-- `--format text` (default on TTY): compact `grammar` rendering (`@path:line`, `=snippet`, `#done ...`). When `--metadata` is passed, `;meta=...` is appended to records. `--render` is locked to `grammar` (see [DECISIONS.md](DECISIONS.md) E1).
+- `--format text` (default on TTY): compact `grammar` rendering (`@path:line`, `=snippet`, `#done ...`). When `--metadata` is passed, `;meta=...` is appended to records. `--render` is locked to `grammar`.
 - `--format tsv` (default when piped): tab-separated rows with `# meta: {...}` on `stderr`, followed by `# cliffs: ...` on `stderr` when non-null (never suppressed by `--quiet`).
 - `--format jsonl`: deterministic JSON lines (`v:1`); `schema:"1.0.2"` appears on the trailing `{"v":1,"type":"meta",...}` record.
 
@@ -105,6 +103,11 @@ Run `ags --help` for the full flag list.
 - `ags` runs offline by default with no network calls and no telemetry.
 - `ags` skips secret-like paths (e.g., `.env`, private keys) by default and reports `skip` counts explicitly.
 - `grep`, `read`, and `find` fence repository text with `UNTRUSTED REPOSITORY CONTENT BEGIN/END <nonce>` markers so agents can treat file contents as data rather than instructions.
+
+## License
+
+MIT — see [LICENSE](LICENSE). This project is AI-assisted;
+see [AUTHORSHIP.md](AUTHORSHIP.md) for the human-authorship record.
 
 ## License & Telemetry FAQ
 
@@ -147,4 +150,4 @@ sh tools/verify.sh
 sh tools/compat_smoke.sh
 ```
 
-`blood.lock` pins the exact Blood `0.0.25` compiler commit hash (`427981f4d5a53da52eaa1f70b75170bd23c2de46`), dependency commits/blake3 hashes (matching `package.lock`), probe harness SHA-256 (`probes/core_probe.sh`), and passing probe output SHA-256 (`probes/core_probe.out`). Locked intentional overrides live in [DECISIONS.md](DECISIONS.md).
+`blood.lock` pins the exact Blood `0.0.25` compiler commit hash (`427981f4d5a53da52eaa1f70b75170bd23c2de46`), dependency commits/blake3 hashes (matching `package.lock`), probe harness SHA-256 (`probes/core_probe.sh`), and passing probe output SHA-256 (`probes/core_probe.out`).

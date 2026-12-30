@@ -3,3 +3,8 @@
 /ags
 __pycache__/
 .DS_Store
+/AGENTS.md
+/DECISIONS.md
+/INSTRUCTIONS.md
+/.agents/
+/docs/
