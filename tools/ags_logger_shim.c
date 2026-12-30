@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #ifndef REAL_AGS_BIN
-#define REAL_AGS_BIN "/Users/effizienzal/.t3/projects/agent-search/agent-search"
+#define REAL_AGS_BIN "/Users/effizienzal/Documents/Projects/agent-search/agent-search"
 #endif
 
 static uint64_t monotonic_ns(void) {

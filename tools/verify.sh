@@ -1,0 +1,240 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+BIN="${AGS_BIN:-$ROOT/agent-search}"
+SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+FAIL=0
+
+fail() {
+    echo "FAIL: $*" >&2
+    FAIL=1
+}
+
+pass() {
+    echo "OK: $*"
+}
+
+if [ ! -x "$BIN" ]; then
+    echo "FAIL: binary not executable at $BIN (run: blood build agent_search.main -o ./agent-search)" >&2
+    echo "exit=2 commit=$SHA"
+    exit 2
+fi
+
+# 1. Compiled binaries must not be tracked in git.
+if git -C "$ROOT" ls-files --error-unmatch agent-search >/dev/null 2>&1 || \
+   git -C "$ROOT" ls-files --error-unmatch ags >/dev/null 2>&1; then
+    fail "compiled binary tracked in git index"
+else
+    pass "no compiled binaries tracked in git"
+fi
+
+# 2. Verify blood.lock pins 40-hex compiler commit + probe harness/output hashes and live probe output.
+if python3 - "$ROOT" <<'PY'
+import hashlib, pathlib, re, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+lock = (root / "blood.lock").read_text(encoding="utf-8")
+
+m_commit = re.search(r'compiler\s*=\s*\{[^}]*commit\s*=\s*"([0-9a-f]{40})"', lock)
+if not m_commit:
+    sys.exit("blood.lock missing 40-hex compiler commit hash")
+
+m_harness = re.search(r'harness\s*=\s*"([^"]+)"', lock)
+m_hsha = re.search(r'harness_sha256\s*=\s*"([0-9a-f]{64})"', lock)
+m_output = re.search(r'output\s*=\s*"([^"]+)"', lock)
+m_osha = re.search(r'output_sha256\s*=\s*"([0-9a-f]{64})"', lock)
+if not (m_harness and m_hsha and m_output and m_osha):
+    sys.exit("blood.lock missing probe harness/output path or sha256")
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+h_path = root / m_harness.group(1)
+o_path = root / m_output.group(1)
+if not h_path.is_file() or not o_path.is_file():
+    sys.exit("blood.lock probe file missing on disk")
+
+actual_h = sha256_bytes(h_path.read_bytes())
+if actual_h != m_hsha.group(1):
+    sys.exit(f"harness_sha256 mismatch: lock={m_hsha.group(1)} actual={actual_h}")
+
+actual_o = sha256_bytes(o_path.read_bytes())
+if actual_o != m_osha.group(1):
+    sys.exit(f"output_sha256 mismatch: lock={m_osha.group(1)} actual={actual_o}")
+
+proc = subprocess.run(["sh", str(h_path)], cwd=str(h_path.parent), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if proc.returncode != 0:
+    sys.exit(f"probe exited {proc.returncode}: {proc.stderr.decode('utf-8', 'replace')}")
+live_o = sha256_bytes(proc.stdout)
+if live_o != m_osha.group(1):
+    sys.exit(f"live probe output_sha256 mismatch: lock={m_osha.group(1)} live={live_o}")
+PY
+then
+    pass "blood.lock compiler commit and probe hashes verified"
+else
+    fail "blood.lock verification failed"
+fi
+
+# 3. Cross-check DECISIONS.md, README.md, and --help.
+if python3 - "$ROOT" "$BIN" <<'PY'
+import pathlib, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+bin_path = sys.argv[2]
+decisions = (root / "DECISIONS.md").read_text(encoding="utf-8")
+readme = (root / "README.md").read_text(encoding="utf-8")
+help_out = subprocess.run([bin_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+
+checks = [
+    ("DECISIONS.md records E1", "## E1" in decisions and "--render" in decisions and "grammar" in decisions),
+    ("README documents E1 grammar lock", "--render` is locked to `grammar`" in readme and "DECISIONS.md" in readme),
+    ("--help advertises --render grammar", "--render grammar" in help_out),
+    ("README uses 'respects' ignore wording", "respects .gitignore/.ignore/.agent-searchignore/.gitattributes" in readme),
+    ("README avoids 'ignores .gitignore' inversion", "ignores .gitignore" not in readme),
+    ("README avoids '--type blood' example", "--type blood" not in readme),
+    ("README tags graph and mcp as [optional]", "# [optional] Structural CodeGraph" in readme and "# [optional] Stdio MCP" in readme),
+    ("README notes native CLI preferred over mcp", "Prefer the native CLI when shell or Code Mode is available." in readme),
+    ("README specifies --metadata for ;meta=", "`--metadata`" in readme and ";meta=..." in readme),
+    ("README specifies trailing meta record for schema", 'schema:"1.0.2"' in readme and '"type":"meta"' in readme),
+    ("README documents # cliffs: on stderr", "# cliffs:" in readme and "stderr" in readme),
+    ("README documents exit codes 0/1/2", "## Exit codes" in readme and "`0`:" in readme and "`1`:" in readme and "`2`:" in readme),
+    ("README documents pre-alpha and find provisional", "pre-alpha" in readme and "provisional" in readme),
+    ("README documents UNTRUSTED framing", "UNTRUSTED REPOSITORY CONTENT" in readme),
+    ("README does not combine --complete-unit and --around", "--complete-unit --around" not in readme),
+]
+bad = [name for name, ok in checks if not ok]
+if bad:
+    for name in bad:
+        print(f"  missing/invalid: {name}", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    pass "DECISIONS.md / README.md / --help contracts verified"
+else
+    fail "DECISIONS.md / README.md / --help contract check failed"
+fi
+
+# 4. Execute README Quick Start commands against a self-contained temp fixture.
+TMP="$(mktemp -d)"
+CACHE_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP" "$CACHE_DIR"' EXIT
+
+mkdir -p "$TMP/src"
+cat > "$TMP/src/main.ts" <<'EOF'
+import { validateSession } from "./auth";
+
+export function parseConfig(raw: string): Record<string, string> {
+  // TODO: validate config schema
+  const out: Record<string, string> = {};
+  for (const line of raw.split("\n")) {
+    const idx = line.indexOf("=");
+    if (idx > 0) {
+      out[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+  }
+  return out;
+}
+
+export function runSession(token: string): boolean {
+  const cfg = parseConfig("mode=strict");
+  if (!cfg.mode) {
+    return false;
+  }
+  return validateSession(token);
+}
+
+export function function_helper(): string {
+  return "ok";
+}
+
+export function sessionExpiry(): number {
+  return 3600;
+}
+
+function validate(input: string): boolean {
+  return input.length > 0;
+}
+
+export function main(token: string): boolean {
+  if (!validate(token)) {
+    return false;
+  }
+  return runSession(token);
+}
+EOF
+
+cat > "$TMP/src/auth.ts" <<'EOF'
+export function validateSession(token: string): boolean {
+  return token.startsWith("tok_");
+}
+EOF
+
+cat > "$TMP/src/lib.rs" <<'EOF'
+pub fn parse_args(args: &[&str]) -> usize {
+    args.len()
+}
+EOF
+
+cat > "$TMP/paths.txt" <<'EOF'
+src/main.ts:1-10
+src/auth.ts:1-3
+EOF
+
+git -C "$TMP" init -q
+git -C "$TMP" config user.email "verify@local"
+git -C "$TMP" config user.name "Verify"
+git -C "$TMP" add .
+git -C "$TMP" commit -q -m "fixture"
+printf '// TODO: session expiry check\n' >> "$TMP/src/auth.ts"
+
+run_expect() {
+    expected="$1"
+    label="$2"
+    shift 2
+    set +e
+    (cd "$TMP" && "$@") >"$TMP/.out" 2>"$TMP/.err"
+    rc=$?
+    set -e
+    if [ "$rc" -ne "$expected" ]; then
+        fail "$label (expected exit $expected, got $rc): $(head -n 2 "$TMP/.err")"
+    else
+        pass "$label (exit $rc)"
+    fi
+}
+
+run_expect 0 "grep validateSession" "$BIN" grep "validateSession" --cache-dir "$CACHE_DIR"
+run_expect 0 "grep -E fn\\s+parse --type rust --snippet" "$BIN" grep -E "fn\s+parse" --type rust --snippet --cache-dir "$CACHE_DIR"
+run_expect 0 "grep -E function\\s+validate --type ts --snippet" "$BIN" grep -E "function\s+validate" --type ts --snippet --cache-dir "$CACHE_DIR"
+run_expect 0 "glob **/*.ts --depth ..3" "$BIN" glob "**/*.ts" --depth ..3 --cache-dir "$CACHE_DIR"
+run_expect 0 "glob --tree-summary" "$BIN" glob --tree-summary --cache-dir "$CACHE_DIR"
+run_expect 0 "read src/main.ts:10-40" "$BIN" read src/main.ts:10-40 --cache-dir "$CACHE_DIR"
+run_expect 0 "read src/main.ts:15 --complete-unit" "$BIN" read src/main.ts:15 --complete-unit --cache-dir "$CACHE_DIR"
+run_expect 0 "read src/main.ts:15 --around 2" "$BIN" read src/main.ts:15 --around 2 --cache-dir "$CACHE_DIR"
+run_expect 2 "read without :LINE rejected" "$BIN" read src/main.ts --complete-unit --cache-dir "$CACHE_DIR"
+run_expect 0 "read --stdin < paths.txt" sh -c "'$BIN' read --stdin --cache-dir '$CACHE_DIR' < paths.txt"
+run_expect 0 "find session expiry --type ts" "$BIN" find session expiry --type ts --cache-dir "$CACHE_DIR"
+run_expect 0 "find --content TODO --changed" "$BIN" find --content "TODO" --changed --cache-dir "$CACHE_DIR"
+run_expect 0 "cache status" "$BIN" cache status --cache-dir "$CACHE_DIR"
+# Fresh temp cache has no entries older than 30 days, so exhaustive zero removed exits 1.
+run_expect 1 "cache prune --max-age-days 30 (nothing aged out)" "$BIN" cache prune --max-age-days 30 --cache-dir "$CACHE_DIR"
+run_expect 0 "cache clear" "$BIN" cache clear --cache-dir "$CACHE_DIR"
+run_expect 0 "graph index" "$BIN" graph index --cache-dir "$CACHE_DIR"
+run_expect 0 "graph symbol parse_args" "$BIN" graph symbol parse_args --cache-dir "$CACHE_DIR"
+run_expect 0 "graph callers validateSession" "$BIN" graph callers validateSession --cache-dir "$CACHE_DIR"
+run_expect 0 "graph impact src/auth.ts" "$BIN" graph impact src/auth.ts --cache-dir "$CACHE_DIR"
+
+# 5. Verify mcp initializes cleanly with valid JSON-RPC 2.0 under env -i.
+if (cd "$TMP" && env -i PATH=/usr/bin:/bin "$BIN" mcp <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}
+EOF
+) >"$TMP/.mcp_out" 2>"$TMP/.mcp_err" && \
+   python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).read().strip().splitlines()[0]); assert d["jsonrpc"]=="2.0" and d["id"]==1 and "protocolVersion" in d["result"]' "$TMP/.mcp_out" && \
+   [ ! -s "$TMP/.mcp_err" ]; then
+    pass "mcp initialize JSON-RPC 2.0 (env -i, clean stderr)"
+else
+    fail "mcp initialize check failed: err=$(cat "$TMP/.mcp_err")"
+fi
+
+echo "exit=$FAIL commit=$SHA"
+exit "$FAIL"
