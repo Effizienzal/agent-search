@@ -71,6 +71,7 @@ jobs:
         shell: sh
         run: |
           set -eu
+          blood pkg fetch
           blood check
           blood test
           blood build agent_search.main --release -o "./agent-search${{ matrix.ext }}"
