@@ -6,8 +6,11 @@
 # Name resolution, in order:
 #   1. $AGENT_AUTHOR_NAME (set by the agent; it knows its own model name,
 #      e.g. AGENT_AUTHOR_NAME="Muse Ember" git commit ...)
-#   2. Harness environment (CLAUDECODE, OPENCODE, AI_AGENT=...)
+#   2. Harness environment (CLAUDECODE, AI_AGENT=...)
 #   3. Neither set -> human commit, no trailer added.
+# OpenCode sessions intentionally get no trailer: its slugified noreply
+# email resolved to an unrelated GitHub user named OpenCode, crediting a
+# stranger as contributor (observed 2027-01-01).
 #
 # Email resolution: $AGENT_AUTHOR_EMAIL if set, else Claude ->
 # noreply@anthropic.com (links github.com/claude), else the machine-account
@@ -39,14 +42,11 @@ if [ -z "$name" ]; then
     *codex*) name=Codex ;;
     *cursor*) name=Cursor ;;
     *copilot*) name=Copilot ;;
-    *opencode*) name=OpenCode ;;
   esac
 fi
 if [ -z "$name" ]; then
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ]; then
     name=Claude
-  elif [ -n "${OPENCODE:-}" ]; then
-    name=OpenCode
   else
     exit 0
   fi
