@@ -107,7 +107,8 @@ try {
                 @((Join-Path $env:USERPROFILE ".hermes"), "skills\ags"),
                 @((Join-Path $env:USERPROFILE ".config\opencode"), "skills\ags"),
                 @((Join-Path $env:USERPROFILE ".cursor"), "skills\ags"),
-                @((Join-Path $env:USERPROFILE ".gemini"), "skills\ags")
+                @((Join-Path $env:USERPROFILE ".gemini"), "skills\ags"),
+                @((Join-Path $env:USERPROFILE ".gemini\config"), "skills\ags")
             )) {
                 if (Test-Path $Pair[0] -PathType Container) {
                     $Targets += (Join-Path $Pair[0] $Pair[1])

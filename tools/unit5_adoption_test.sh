@@ -191,6 +191,48 @@ check_hook piped 'rg needle . | head -1' untouched
 check_hook redirected 'rg needle . > out.txt' untouched
 check_hook chained 'rg needle . && echo yes' untouched
 check_hook semicolon 'grep needle a.txt; echo done' untouched
+
+# Regression: find/fd flag rewrites.
+hook_cmd() {
+    _cmd=$1
+    _json=$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$_cmd")
+    printf '%s' "$_json" | "$HOOK" | python3 -c 'import json,sys
+s=sys.stdin.read()
+print("" if not s.strip() else json.loads(s)["hookSpecificOutput"]["updatedInput"]["command"])'
+}
+_re=$(hook_cmd 'find . -type f -name "*.txt"')
+case "$_re" in
+    "ags find "*) _ok=1 ;;
+    *) _ok=0 ;;
+esac
+case "$_re" in *--type*) _ok=0 ;; esac
+if [ "$_ok" = 1 ]; then
+    pass "find -type f rewrites to ags find without --type file"
+    _args=${_re#ags }
+    _out=$(cd "$FIX" && eval "\"\$AGS\" $_args" 2>&1)
+    _rc=$?
+    if [ "$_rc" -eq 0 ] && printf '%s' "$_out" | grep -q 'a\.txt' &&
+       printf '%s' "$_out" | grep -q 'b\.txt' &&
+       printf '%s' "$_out" | grep -q 'c\.txt'; then
+        pass "rewritten find -type f command matches .txt files in fixture"
+    else
+        fail "rewritten find -type f command failed (rc=$_rc): $_out"
+    fi
+else
+    fail "find -type f bad rewrite: $_re"
+fi
+check_hook find_type_d 'find . -type d' untouched
+check_hook find_maxdepth 'find . -maxdepth 2 -name "*.txt"' 'ags find '
+_re=$(hook_cmd 'find . -maxdepth 2 -name "*.txt"')
+case "$_re" in *"--depth ..2"*) pass "find -maxdepth 2 rewrites to --depth ..2" ;; *) fail "find -maxdepth 2 bad rewrite: $_re" ;; esac
+_re=$(hook_cmd 'find . -mindepth 1 -maxdepth 2 -name "*.txt"')
+case "$_re" in *"--depth 1..2"*) pass "find -mindepth 1 -maxdepth 2 rewrites to --depth 1..2" ;; *) fail "find depth range bad rewrite: $_re" ;; esac
+_re=$(hook_cmd 'fd -e txt')
+case "$_re" in
+    *"--ext txt"*) case "$_re" in *" -e "*|-e) fail "fd -e not mapped away: $_re" ;; *) pass "fd -e txt rewrites to --ext txt" ;; esac ;;
+    *) fail "fd -e txt bad rewrite: $_re" ;;
+esac
+check_hook fd_type_d 'fd -t d' untouched
 # Non-Bash tool must be ignored.
 _nonbash=$(printf '%s' '{"tool_name":"Read","tool_input":{"command":"rg x ."}}' | "$HOOK")
 if [ -z "$_nonbash" ]; then pass "hook ignores non-Bash tools"; else fail "hook acted on non-Bash tool: $_nonbash"; fi

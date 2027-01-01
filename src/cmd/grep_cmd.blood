@@ -40,21 +40,23 @@ pub struct GrepFile {
     pub sensitive: bool = false
 }
 
-const FALLBACK_MAX_BYTES: u64 = 5242880
-const FALLBACK_MAX_CANDS: u64 = 256
+pub const FALLBACK_MAX_BYTES: u64 = 5242880
+pub const FALLBACK_MAX_CANDS: u64 = 50
+pub const FALLBACK_MAX_BYTES_TOTAL: u64 = 16777216
+pub const FALLBACK_MAX_MS: u64 = 2000
 
 pub struct GrepWalkState {
     pub files: Vec<GrepFile> = Vec.new<GrepFile>()
-    pub seen: Vec<str> = Vec.new<str>()
+    pub seen: Set<str> = Set.new<str>()
     pub counts: SkipCounts = SkipCounts {}
     pub ignore: IgnoreSet = IgnoreSet {}
     pub timed_out: bool = false
     pub deadline_ns: u64 = 0
     pub timed: bool = false
-    pub visited_dirs: Vec<str> = Vec.new<str>()
+    pub visited_dirs: Set<str> = Set.new<str>()
     pub skipped_paths: Vec<str> = Vec.new<str>()
     pub fallback_cands: Vec<GrepFile> = Vec.new<GrepFile>()
-    pub fallback_seen: Vec<str> = Vec.new<str>()
+    pub fallback_seen: Set<str> = Set.new<str>()
 }
 
 pub struct GrepOperand {
@@ -103,19 +105,14 @@ fn g_deadline_hit(st: GrepWalkState) -> bool {
 }
 
 fn g_has_seen(st: GrepWalkState, rel: str) -> bool {
-    for i in 0..st.seen.len() {
-        if st.seen[i] == rel {
-            return true
-        }
-    }
-    false
+    st.seen.contains(rel)
 }
 
 fn g_add_file(mut st: GrepWalkState, rel: str, abs: str, size: u64, mtime_ns: i64, sensitive: bool) {
     if g_has_seen(st, rel) {
         return
     }
-    st.seen.push(rel.clone())
+    let _ = st.seen.insert(rel.clone())
     st.files.push(GrepFile {
         rel: rel.clone(),
         abs: abs.clone(),
@@ -154,7 +151,7 @@ fn g_is_vendor_dir(name: str) -> bool {
         || name == "coverage"
 }
 
-fn g_add_fallback_vec(mut cands: Vec<GrepFile>, mut seen: Vec<str>, rel: str, abs: str, size: u64, mtime_ns: i64) {
+pub fn g_add_fallback_vec(mut cands: Vec<GrepFile>, mut seen: Set<str>, rel: str, abs: str, size: u64, mtime_ns: i64) {
     if cands.len() >= FALLBACK_MAX_CANDS {
         return
     }
@@ -167,7 +164,14 @@ fn g_add_fallback_vec(mut cands: Vec<GrepFile>, mut seen: Vec<str>, rel: str, ab
     if seen.contains(rel.clone()) {
         return
     }
-    seen.push(rel.clone())
+    let total: u64 = size
+    for i in 0..cands.len() {
+        total = total + cands[i].size
+    }
+    if total > FALLBACK_MAX_BYTES_TOTAL {
+        return
+    }
+    let _ = seen.insert(rel.clone())
     cands.push(GrepFile {
         rel: rel.clone(),
         abs: abs.clone(),
@@ -243,7 +247,7 @@ fn g_collect_generated_dir(dir_rel: str, dir_abs: str, o: Options, mut st: GrepW
             if g_is_vendor_dir(name) || st.visited_dirs.contains(abs) {
                 continue
             }
-            st.visited_dirs.push(abs.clone())
+            let _ = st.visited_dirs.insert(abs.clone())
             g_collect_generated_dir(rel, abs, o, mut st)
         } else {
             g_add_fallback_vec(mut st.fallback_cands, mut st.fallback_seen, rel, abs, sstat.len, sstat.modified.ns)
@@ -266,6 +270,9 @@ fn g_walk_dir(root: str, dir_rel: str, dir_abs: str, o: Options, walk_o: Options
         return
     }
     let es = lo.entries
+    if !explicit_dir && !o.no_ignore && dir_rel.len() > 0 {
+        load_ignore_dir_entries(mut st.ignore, dir_abs, dir_rel, es.clone())
+    }
     for k in 0..es.len() {
         if g_deadline_hit(st) {
             st.timed_out = true
@@ -344,10 +351,7 @@ fn g_walk_dir(root: str, dir_rel: str, dir_abs: str, o: Options, walk_o: Options
                     st.counts.ignored = st.counts.ignored + 1
                     continue
                 }
-                st.visited_dirs.push(target.clone())
-                if !explicit_dir && !o.no_ignore {
-                    load_ignore_dir(mut st.ignore, target, rel)
-                }
+                let _ = st.visited_dirs.insert(target.clone())
                 g_walk_dir(root, rel, target, o, walk_o, mut st, explicit_dir)
             } else {
                 g_add_file(mut st, rel, target, sstat.len, sstat.modified.ns, sens)
@@ -380,32 +384,23 @@ fn g_walk_dir(root: str, dir_rel: str, dir_abs: str, o: Options, walk_o: Options
                     g_note_walk_skip(mut st, rel.clone())
                     let so_fb = g_stat_safe(abs)
                     if so_fb.ok && so_fb.stat.kind is .Dir && !st.visited_dirs.contains(abs) {
-                        st.visited_dirs.push(abs.clone())
+                        let _ = st.visited_dirs.insert(abs.clone())
                         g_collect_generated_dir(rel, abs, o, mut st)
                     }
                 }
             }
             continue
         }
-        let so = g_stat_safe(abs)
-        if !so.ok {
-            if so.denied { st.counts.permission_denied = st.counts.permission_denied + 1 } else { st.counts.ignored = st.counts.ignored + 1 }
-            continue
-        }
-        let sstat = so.stat
         if is_dir {
             if st.visited_dirs.contains(abs) {
                 st.counts.ignored = st.counts.ignored + 1
                 continue
             }
-            st.visited_dirs.push(abs.clone())
-            if !explicit_dir && !o.no_ignore {
-                load_ignore_dir(mut st.ignore, abs, rel)
-            }
+            let _ = st.visited_dirs.insert(abs.clone())
             g_walk_dir(root, rel, abs, o, walk_o, mut st, explicit_dir)
         } else {
-            let sens = is_sensitive_path(rel)
-            g_add_file(mut st, rel, abs, sstat.len, sstat.modified.ns, sens)
+            let sens = if explicit_dir { is_sensitive_path(rel) } else { false }
+            g_add_file(mut st, rel, abs, 0, 0, sens)
         }
     }
 }
@@ -487,7 +482,7 @@ fn g_collect_files(root: str, o: Options, path_args: Vec<str>) -> GrepWalkState 
             add_config_patterns(mut st.ignore, o.ignore_patterns)
             load_ignore_dir(mut st.ignore, root, "")
         }
-        st.visited_dirs.push(root.clone())
+        let _ = st.visited_dirs.insert(root.clone())
         let opts = o.clone()
         g_walk_dir(root, "", root, o, opts, mut st, false)
         return st
@@ -515,7 +510,7 @@ fn g_collect_files(root: str, o: Options, path_args: Vec<str>) -> GrepWalkState 
             if st.visited_dirs.contains(op.abs) {
                 continue
             }
-            st.visited_dirs.push(op.abs.clone())
+            let _ = st.visited_dirs.insert(op.abs.clone())
             g_walk_dir(root, op.rel, op.abs, o, walk_o, mut st, true)
         } else {
             g_add_file(mut st, op.rel, op.abs, op.size, op.mtime_ns, op.sensitive)
@@ -731,6 +726,25 @@ fn g_check_regex_complexity(pattern: str) -> () fails { Error } {
     }
 }
 
+fn g_is_ascii_regex(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x >= 0x80 {
+            return false
+        }
+        if x == 0x5c && i + 1 < b.len() {
+            let nx = b[i + 1]
+            if nx == 0x70 || nx == 0x50 || nx == 0x75 || nx == 0x55 || nx == 0x78 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
 fn g_build_regex(pattern: str, o: Options) -> str fails { Error } {
     let body = ""
     if o.fixed {
@@ -741,7 +755,7 @@ fn g_build_regex(pattern: str, o: Options) -> str fails { Error } {
     }
     let ignore = o.ignore_case || (o.smart_case && !g_pattern_has_upper(pattern))
     if ignore {
-        let out = "(?i)"
+        let out = if g_is_ascii_regex(body) { "(?i-u)" } else { "(?i)" }
         out.push(body)
         return out
     }
@@ -1111,6 +1125,28 @@ fn g_decode_utf16_g(raw: [u8], big: bool) -> str {
         }
     }
     out
+}
+
+fn g_decode_source_owned(move data: std.bytes.Bytes, mode: str, abs: str, cap_bytes: u64) -> Source needs { std.sys.Fs } {
+    let try_fast = {
+        let raw = data.view_of()
+        let no_bom = !(raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf)
+            && !(raw.len() >= 2 && raw[0] == 0xff && raw[1] == 0xfe)
+            && !(raw.len() >= 2 && raw[0] == 0xfe && raw[1] == 0xff)
+        let mode_ok = mode == "auto" || mode == "utf-8"
+        let sniff_len: u64 = if raw.len() < 8192 { raw.len() } else { 8192 }
+        mode_ok && no_bom && !has_nul(raw[0..sniff_len])
+    }
+    if try_fast {
+        let ok_str: Option<str> = try { Option.Some(std.bytes.Bytes.into_str(move data)?) } catch { _ => .None }
+        if ok_str is .Some(t) {
+            return Source { text: t, encoding: "utf-8".clone(), binary: false, fallback: false }
+        }
+        let sp2 = spool_file_fast(abs, cap_bytes, false, false)
+        return g_decode_source(sp2.data.view_of(), mode)
+    }
+    let raw2 = data.view_of()
+    g_decode_source(raw2, mode)
 }
 
 fn g_decode_source(raw: [u8], mode: str) -> Source {
@@ -1512,7 +1548,7 @@ fn g_emit_stats(o: Options, start_ns: u64) needs { std.sys.Stdio } fails { Error
     }
 }
 
-fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, counts: Vec<GrepCountRow>, matched_files: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Error } {
+fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, counts: Vec<GrepCountRow>, matched_files: u64, all_rows: Vec<GrepRow>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Error } {
     let fmt = o.format ?? "tsv"
     if fmt == "jsonl" {
         let out = ""
@@ -1569,18 +1605,27 @@ fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, count
         let rg_shim = std.sys.Env.var("AGS_RG_SHIM") == .Some("1")
         let rg_shim_compact = rg_shim && !o.counts && !o.metadata && !o.raw && o.level_bits == 0 && o.zoom.is_empty() && o.shape != "ast" && o.shape != "none" && !o.complete_unit && rows.len() > 0 && total_hits <= 25
         if rg_shim_compact {
+            let any_sensitive = false
+            for ri in 0..rows.len() {
+                if rows[ri].sensitive {
+                    any_sensitive = true
+                }
+            }
             let out = render_rg_shim_compact(rows, o.raw)
             if fallback_used {
                 out.push("# fallback: included generated/large\n")
             }
-            out.push(footer_text(m, o.render))
-            out.push("\n")
+            let clean_compact = m.completed && m.omitted == 0 && m.warnings.is_empty() && skip_total(m.skipped) == 0 && !any_sensitive && !fallback_used
+            if !clean_compact {
+                out.push(footer_text(m, o.render))
+                out.push("\n")
+            }
             g_write_stdout(out)?
             return
         }
         let auto_l3 = m.completed && !o.metadata && !o.counts && !o.raw && o.level_bits == 0 && o.zoom.is_empty() && o.shape != "none" && !o.render_set && rows.len() > 0 && total_hits >= 1 && total_hits <= 5
         if auto_l3 {
-            let al = render_auto_l3_text(root.clone(), rows.clone(), total_hits, budget_val)
+            let al = render_auto_l3_text(root.clone(), rows, total_hits, budget_val)
             let full = al.text
             if fallback_used {
                 full.push("# fallback: included generated/large\n")
@@ -1600,7 +1645,7 @@ fn g_emit_result(root: str, o: Options, m: OutputMeta, rows: Vec<GrepRow>, count
         }
         let use_zoom = !o.counts && o.shape != "none" && !o.raw && (total_hits > 25 || !o.zoom.is_empty() || o.shape == "ast" || exceeds)
         if use_zoom {
-            let zr = render_zoom_text(rows, total_hits, budget_val, zoom_req, o.raw)
+            let zr = render_zoom_text(all_rows, total_hits, budget_val, zoom_req, o.raw)
             let zout = zr.text
             if fallback_used {
                 zout.push("# fallback: included generated/large\n")
@@ -1663,7 +1708,7 @@ fn g_cmp_file(a: GrepFile, b: GrepFile) -> Ordering {
 }
 
 fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kind_opt: Option<str>, o: Options,
-    lines: Vec<str>, li: u64, meta_tpl: Option<FileMeta>, sensitive: bool, mut warnings: Vec<str>) -> GrepRow {
+    lines: Vec<str>, li: u64, cur_line: str, meta_tpl: Option<FileMeta>, sensitive: bool, mut warnings: Vec<str>) -> GrepRow {
     let row = GrepRow { path: rel.clone(), line: line_no, col: col, scope: scope_opt.clone(), scope_method: if scope_opt is .Some(_) { "heuristic".clone() } else { "none".clone() }, kind: kind_opt.clone(), kind_method: if kind_opt is .Some(_) { "heuristic".clone() } else { "none".clone() }, metadata: meta_tpl.clone(), sensitive: sensitive }
     if o.level_bits == 2 {
         let n: u64 = o.snippet_lines
@@ -1776,19 +1821,21 @@ fn g_make_row_text(rel: str, line_no: u64, col: u64, scope_opt: Option<str>, kin
         row.truncated = false
         row.payload_kind = "none".clone()
         if (o.format ?? "") == "text" && o.shape != "none" {
-            let cl = g_clamp_line(lines[li], o)
+            let cl = g_clamp_line(cur_line.clone(), o)
             row.text = .Some(cl.0.clone())
             if cl.1 {
                 row.truncated = true
                 warnings.push("cap_reached:max_line_len".clone())
             }
         }
-        if has_control(rel) || (li < lines.len() && has_control_content(strip_cr(lines[li]))) {
+        if has_control(rel) || has_control_content(strip_cr(cur_line)) {
             warnings.push("control_chars".clone())
         }
     }
-    if li < lines.len() {
+    if o.level_bits >= 2 && li < lines.len() {
         row.is_def = g_is_def_line(lines[li])
+    } else {
+        row.is_def = g_is_def_line(cur_line)
     }
     row
 }
@@ -1804,6 +1851,20 @@ fn g_load_patterns_file(root: str, raw: str) -> str needs { std.sys.Fs, std.sys.
         fail err_hint("PATH_NOT_FOUND", "Patterns file not found: $raw", "check --patterns-file path")
     }
     text ?? ""
+}
+
+fn g_literal_prefix_len(pattern: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == 0x2e || b == 0x2a || b == 0x2b || b == 0x3f || b == 0x5b || b == 0x5d || b == 0x28 || b == 0x29 || b == 0x7b || b == 0x7d || b == 0x7c || b == 0x5e || b == 0x24 || b == 0x5c {
+            break
+        }
+        n = n + 1
+        i = i + 1
+    }
+    n
 }
 
 pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error } {
@@ -1872,7 +1933,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     cliffs: cj,
                     compact_envelope: o.agent_call,
                 }
-                g_emit_result(root.clone(), o, meta, Vec.new<GrepRow>(), Vec.new<GrepCountRow>(), 0)?
+                g_emit_result(root.clone(), o, meta, Vec.new<GrepRow>(), Vec.new<GrepCountRow>(), 0, Vec.new<GrepRow>())?
                 g_emit_stats(o, started)?
                 return 1
             }
@@ -1901,7 +1962,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 let scope_s: Option<str> = .Some("${n.unit_start_line}-${n.end_line}")
                 let kind_s: Option<str> = .Some("def".clone())
                 let row = if lines.len() > li {
-                    g_make_row_text(f.rel_path, n.start_line, n.start_col, scope_s, kind_s, o, lines, li, meta_row, is_sensitive_path(f.rel_path), mut warns)
+                    g_make_row_text(f.rel_path, n.start_line, n.start_col, scope_s, kind_s, o, lines, li, lines[li].clone(), meta_row, is_sensitive_path(f.rel_path), mut warns)
                 } else {
                     GrepRow {
                         path: f.rel_path.clone(),
@@ -1951,7 +2012,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 cliffs: cj,
                 compact_envelope: o.agent_call,
             }
-            g_emit_result(root.clone(), o, meta, kept, Vec.new<GrepCountRow>(), 0)?
+            g_emit_result(root.clone(), o, meta, kept.clone(), Vec.new<GrepCountRow>(), 0, kept)?
             g_emit_stats(o, started)?
             if meta.shown > 0 { return 0 }
             return 1
@@ -2075,11 +2136,26 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     let total_matches: u64 = 0
     let files_scanned: u64 = 0
     let early_stop = false
+    let fb_literal_ok = if multi_mode {
+        let any_ok = false
+        for pi in 0..patterns.len() {
+            if g_literal_prefix_len(patterns[pi]) >= 3 {
+                any_ok = true
+                break
+            }
+        }
+        any_ok
+    } else if effective_fixed {
+        pattern.len() >= 3
+    } else {
+        g_literal_prefix_len(pattern.clone()) >= 3
+    }
+    let fb_cut = false
 
     for scan_pass in 0..2 {
         let is_fb = scan_pass == 1
         if is_fb {
-            if total_matches > 0 || timed_hit || early_stop || !o.agent_call || o.no_ignore || fallback_cands.len() == 0 {
+            if total_matches > 0 || timed_hit || early_stop || !o.agent_call || o.no_ignore || fallback_cands.len() == 0 || !fb_literal_ok {
                 break
             }
             fallback_cands.sort_by { (a, b) -> Ordering => g_cmp_file(a, b) }
@@ -2088,7 +2164,11 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         let cap_bytes: u64 = if is_fb { FALLBACK_MAX_BYTES } else { o.max_file_bytes }
 
         for fi in 0..cur_len {
-            if timed_hit {
+            if timed_hit || fb_cut {
+                break
+            }
+            if is_fb && std.perf.now_ns() >= started + FALLBACK_MAX_MS * 1000000 {
+                fb_cut = true
                 break
             }
             if o.timeout_ms > 0 && std.perf.now_ns() >= deadline {
@@ -2136,7 +2216,14 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 continue
             }
             files_scanned = files_scanned + 1
-            let src = g_decode_source(sp.data.view_of(), o.encoding)
+            let meta_tpl: Option<FileMeta> = .None
+            let src: Source = if o.metadata {
+                let sm = g_decode_source(sp.data.view_of(), o.encoding)
+                meta_tpl = .Some(g_meta_for(f.rel, sp.clone(), sm, f.sensitive))
+                sm
+            } else {
+                g_decode_source_owned(move sp.data, o.encoding, f.abs.clone(), cap_bytes)
+            }
             if src.fallback && !is_fb {
                 warnings.push("fallback:encoding".clone())
                 if src.encoding == "fallback" {
@@ -2160,7 +2247,17 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             }
         // Whole-file prefilter: skip splitting and per-line regex work when nothing can match.
         let file_hit = true
-        if multi_mode {
+        let whole_spans = Vec.new<u64>()
+        let use_whole = !multi_mode && !empty_pat && g_regex_prefilter_safe(pattern)
+            && !pattern.contains("\\n") && !pattern.contains("\\r")
+            && !pattern.contains("\n") && !pattern.contains("\r")
+        if use_whole {
+            let ws = regex.find_all(matcher, src.text)
+            for wi in 0..ws.len() {
+                whole_spans.push(ws.get(wi).lo)
+            }
+            file_hit = whole_spans.len() > 0
+        } else if multi_mode {
             file_hit = false
             for pi in 0..patterns.len() {
                 let fp = patterns[pi]
@@ -2179,28 +2276,59 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
         if !file_hit {
             continue
         }
-        let lines = split_raw_lines(src.text)
-        let meta_tpl: Option<FileMeta> = if o.metadata {
-            .Some(g_meta_for(f.rel, sp.clone(), src, f.sensitive))
-        } else {
-            .None
-        }
+        let lines = Vec.new<str>()
+        let lines_ready = false
+        let need_full_lines = o.level_bits >= 2 || o.scope
         let file_count: u64 = 0
         let kept_in_file: u64 = 0
         let li: u64 = 0
-        while li < lines.len() {
-            if o.timeout_ms > 0 && std.perf.now_ns() >= deadline {
-                timed_hit = true
-                break
+        let btext: [u8] = src.text
+        let nbytes: u64 = src.text.len()
+        let pos: u64 = 0
+        let hit_idx: u64 = 0
+        while pos < nbytes {
+            if (li & 255) == 0 {
+                if o.timeout_ms > 0 && std.perf.now_ns() >= deadline {
+                    timed_hit = true
+                    break
+                }
+                if is_fb && std.perf.now_ns() >= started + FALLBACK_MAX_MS * 1000000 {
+                    fb_cut = true
+                    break
+                }
             }
-            let raw_line = lines[li]
-            let line = strip_cr(raw_line)
-            if line.len() > 65536 {
+            if use_whole {
+                while hit_idx < whole_spans.len() && whole_spans[hit_idx] < pos {
+                    hit_idx = hit_idx + 1
+                }
+            }
+            let line_end_raw = pos
+            while line_end_raw < nbytes && btext[line_end_raw] != 0x0a {
+                line_end_raw = line_end_raw + 1
+            }
+            let line_end = line_end_raw
+            let trimmed_end = line_end
+            if trimmed_end > pos && btext[trimmed_end - 1] == 0x0d {
+                trimmed_end = trimmed_end - 1
+            }
+            if trimmed_end - pos > 65536 {
                 warnings.push("cap_reached:line_buffer".clone())
             }
             let offs = Vec.new<u64>()
             let matched_line_pats = Vec.new<str>()
-            if multi_mode {
+            let line_may_hit = if use_whole {
+                hit_idx < whole_spans.len() && whole_spans[hit_idx] <= line_end
+            } else {
+                true
+            }
+            let line = if line_may_hit {
+                src.text[pos..trimmed_end]
+            } else {
+                ""
+            }
+            if !line_may_hit {
+                // Skip regex work for lines with no whole-file match span.
+            } else if multi_mode {
                 let first_off: u64 = 0
                 let have_off = false
                 for pidx in 0..patterns.len() {
@@ -2254,6 +2382,10 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                 }
             }
             if offs.len() > 0 {
+                if need_full_lines && !lines_ready {
+                    lines = split_raw_lines(src.text)
+                    lines_ready = true
+                }
                 let scope_opt: Option<str> = if o.scope {
                     g_scope_for_line(lines, li + 1)
                 } else {
@@ -2301,7 +2433,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     } else {
                         .None
                     }
-                    let row = g_make_row_text(f.rel, li + 1, col, scope_opt, kind_opt, o, lines, li, meta_for_row, f.sensitive, mut warnings)
+                    let row = g_make_row_text(f.rel, li + 1, col, scope_opt, kind_opt, o, lines, li, line.clone(), meta_for_row, f.sensitive, mut warnings)
                     if multi_mode {
                         row.matched_patterns = matched_line_pats.clone()
                     }
@@ -2338,10 +2470,17 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                     }
                 }
             }
-            if early_stop {
+            if early_stop || fb_cut {
                 break
             }
             li = li + 1
+            if line_end >= nbytes {
+                break
+            }
+            pos = line_end + 1
+        }
+        if fb_cut {
+            break
         }
         if o.counts && file_count > 0 {
             let meta_for_row: Option<FileMeta> = if meta_tpl is .Some(mt) {
@@ -2603,7 +2742,7 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if literal_fallback && shown == 0 && completed {
         fail err_hint(fallback_code, fallback_message, fallback_hint)
     }
-    g_emit_result(root.clone(), o, meta, selected_rows, selected_counts, count_rows.len())?
+    g_emit_result(root.clone(), o, meta, selected_rows, selected_counts, count_rows.len(), rows)?
     g_emit_stats(o, started)?
     if literal_fallback && shown > 0 {
         if !o.no_hints && !o.quiet {
@@ -2645,15 +2784,20 @@ pub fn run_grep(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
                         }
                     }
                 }
-                probe.push(" retry:")
-                if counts.too_large > 0 {
-                    probe.push(" --max-file-bytes 5000000")
-                }
-                if counts.generated > 0 || counts.minified > 0 || counts.ignored > 0 || counts.hidden > 0 {
-                    probe.push(" --no-ignore")
-                }
-                if counts.hidden > 0 {
-                    probe.push(" --hidden")
+                let is_shim_probe = std.sys.Env.var("AGS_RG_SHIM") == .Some("1")
+                if is_shim_probe && counts.minified > 0 && counts.too_large == 0 && counts.generated == 0 {
+                    probe.push(" (minified bundles excluded by default)")
+                } else {
+                    probe.push(" retry:")
+                    if counts.too_large > 0 {
+                        probe.push(" --max-file-bytes 5000000")
+                    }
+                    if counts.generated > 0 || counts.minified > 0 || counts.ignored > 0 || counts.hidden > 0 {
+                        probe.push(" --no-ignore")
+                    }
+                    if counts.hidden > 0 {
+                        probe.push(" --hidden")
+                    }
                 }
                 g_write_stderr(probe)?
                 g_write_stderr("\n".clone())?

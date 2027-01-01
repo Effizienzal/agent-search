@@ -173,7 +173,7 @@ detect_skill_dirs() {
         fi
     done
     # User-global harness directories (only when parent harness dir exists).
-    for pair in "$HOME/.agents:skills/ags" "$HOME/.claude:skills/ags" "$HOME/.hermes:skills/ags" "$HOME/.config/opencode:skills/ags" "$HOME/.cursor:skills/ags" "$HOME/.gemini:skills/ags"; do
+    for pair in "$HOME/.agents:skills/ags" "$HOME/.claude:skills/ags" "$HOME/.hermes:skills/ags" "$HOME/.config/opencode:skills/ags" "$HOME/.cursor:skills/ags" "$HOME/.gemini:skills/ags" "$HOME/.gemini/config:skills/ags"; do
         base="${pair%%:*}"
         sub="${pair#*:}"
         if [ -d "$base" ]; then

@@ -43,47 +43,63 @@ pub fn skip_total(c: SkipCounts) -> u64 {
 }
 
 pub fn looks_minified(rel: str, text: str) -> bool {
+    let n = text.len()
+    if n <= 1000 {
+        return false
+    }
+    if rel.ends_with(".md") || rel.ends_with(".json") || rel.ends_with(".jsonl")
+        || rel.ends_with(".txt") || rel.ends_with(".yaml") || rel.ends_with(".yml")
+        || rel.ends_with(".toml") || rel.ends_with(".csv") || rel.ends_with(".tsv")
+        || rel.ends_with(".log") {
+        return false
+    }
     let ext = std.text.lower(path_extension(rel))
     if ext == "md" || ext == "mdx" || ext == "txt" || ext == "rst" || ext == "adoc"
         || ext == "csv" || ext == "tsv" || ext == "json" || ext == "jsonl"
         || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "log" {
         return false
     }
-    let nlines = line_count(text)
-    if nlines == 0 {
-        return false
-    }
-    let scalars = scalar_count(text)
-    if scalars / nlines <= 110 {
-        return false
-    }
-    if nlines < 2 && text.len() <= 2048 {
-        return false
-    }
     let b: [u8] = text
-    let i: u64 = 0
+    let nlines: u64 = 0
+    let scalars: u64 = 0
     let line_chars: u64 = 0
     let has_long = false
-    while i < text.len() {
+    let i: u64 = 0
+    while i < n {
         let c = b[i]
         if c == 0x0a {
+            nlines = nlines + 1
+            scalars = scalars + 1
             if line_chars > 1000 {
                 has_long = true
-                break
             }
             line_chars = 0
             i = i + 1
         } else if c < 0x80 {
             line_chars = line_chars + 1
+            scalars = scalars + 1
             i = i + 1
         } else {
-            let d = std.text.decode_char(text, i)
+            let clen: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
             line_chars = line_chars + 1
-            i = i + d.len
+            scalars = scalars + 1
+            i = i + clen
         }
+    }
+    if n > 0 && b[n - 1] != 0x0a {
+        nlines = nlines + 1
     }
     if line_chars > 1000 {
         has_long = true
+    }
+    if nlines == 0 {
+        return false
+    }
+    if scalars / nlines <= 110 {
+        return false
+    }
+    if nlines < 2 && n <= 2048 {
+        return false
     }
     has_long
 }
@@ -199,17 +215,62 @@ pub fn load_ignore_dir(mut set: IgnoreSet, dir_abs: str, base: str) needs { std.
     }
 }
 
+pub fn load_ignore_dir_entries(mut set: IgnoreSet, dir_abs: str, base: str, entries: Vec<std.sys.DirEntry>) needs { std.sys.Fs } {
+    let has_gitignore = false
+    let has_ignore = false
+    let has_agent = false
+    let has_attrs = false
+    for i in 0..entries.len() {
+        let n = entries[i].name
+        if n == ".gitignore" {
+            has_gitignore = true
+        } else if n == ".ignore" {
+            has_ignore = true
+        } else if n == ".agent-searchignore" {
+            has_agent = true
+        } else if n == ".gitattributes" {
+            has_attrs = true
+        }
+    }
+    if has_gitignore {
+        let p = dir_abs.clone()
+        p.push("/.gitignore")
+        if read_small(p) is .Some(t) {
+            parse_ignore_lines(mut set, base.clone(), t)
+        }
+    }
+    if has_ignore {
+        let p = dir_abs.clone()
+        p.push("/.ignore")
+        if read_small(p) is .Some(t) {
+            parse_ignore_lines(mut set, base.clone(), t)
+        }
+    }
+    if has_agent {
+        let p = dir_abs.clone()
+        p.push("/.agent-searchignore")
+        if read_small(p) is .Some(t) {
+            parse_ignore_lines(mut set, base.clone(), t)
+        }
+    }
+    if has_attrs {
+        let p = dir_abs.clone()
+        p.push("/.gitattributes")
+        if read_small(p) is .Some(t) {
+            parse_gitattributes(mut set, base.clone(), t)
+        }
+    }
+}
+
 fn rule_matches(r: IgnoreRule, rel: str, is_dir: bool) -> bool {
-    let sub = ""
+    let opts = GlobOptions { hidden: true }
     if r.base.is_empty() {
-        sub = rel.clone()
-    } else if rel.len() > r.base.len() && rel.starts_with(r.base) && rel.byte(r.base.len()) == 0x2f {
-        sub = rel[r.base.len() + 1..rel.len()].clone()
-    } else {
+        return glob_matches(r.pattern, rel, is_dir, opts)
+    }
+    if !(rel.len() > r.base.len() && rel.starts_with(r.base) && rel.byte(r.base.len()) == 0x2f) {
         return false
     }
-    let opts = GlobOptions { hidden: true }
-    glob_matches(r.pattern, sub, is_dir, opts)
+    glob_matches(r.pattern, rel[r.base.len() + 1..rel.len()], is_dir, opts)
 }
 
 fn is_vendor_dir(name: str) -> bool {
@@ -347,8 +408,9 @@ pub struct WalkState {
     pub timed_out: bool = false
     pub deadline_ns: u64 = 0
     pub timed: bool = false
-    pub visited_dirs: Vec<str> = Vec.new<str>()
+    pub visited_dirs: Set<str> = Set.new<str>()
     pub exclude_sensitive: bool = false
+    pub skip_file_stat: bool = false
 }
 
 fn deadline_hit(state: WalkState) -> bool {
@@ -373,6 +435,9 @@ fn walk_dir(root: str, dir_rel: str, dir_abs: str, dir_depth: u64, o: Options, m
         return
     }
     let es = lo.entries
+    if !o.no_ignore && dir_rel.len() > 0 {
+        load_ignore_dir_entries(mut state.ignore, dir_abs, dir_rel, es.clone())
+    }
     for k in 0..es.len() {
         if deadline_hit(state) {
             state.timed_out = true
@@ -436,11 +501,8 @@ fn walk_dir(root: str, dir_rel: str, dir_abs: str, dir_depth: u64, o: Options, m
                     state.counts.ignored = state.counts.ignored + 1
                     continue
                 }
-                state.visited_dirs.push(target.clone())
+                state.visited_dirs.insert(target.clone())
                 state.entries.push(WalkedEntry { rel: rel.clone(), abs: target.clone(), size: st.len, mtime_ns: st.modified.ns, is_dir: true, sensitive: is_sensitive_path(rel) })
-                if !o.no_ignore {
-                    load_ignore_dir(mut state.ignore, target, rel)
-                }
                 walk_dir(root, rel, target, entry_depth, o, mut state)
             } else {
                 let sens = is_sensitive_path(rel) || is_sensitive_path(target)
@@ -470,30 +532,38 @@ fn walk_dir(root: str, dir_rel: str, dir_abs: str, dir_depth: u64, o: Options, m
                 state.counts.ignored = state.counts.ignored + 1
                 continue
             }
-            state.visited_dirs.push(abs.clone())
+            state.visited_dirs.insert(abs.clone())
             state.entries.push(WalkedEntry { rel: rel.clone(), abs: abs.clone(), size: st.len, mtime_ns: st.modified.ns, is_dir: true, sensitive: is_sensitive_path(rel) })
             if !o.depth.unbounded && entry_depth >= o.depth.max {
                 continue
             }
-            if !o.no_ignore {
-                load_ignore_dir(mut state.ignore, abs, rel)
-            }
             walk_dir(root, rel, abs, entry_depth, o, mut state)
         } else {
-            let so = stat_safe(abs)
-            if !so.ok {
-                if so.denied { state.counts.permission_denied = state.counts.permission_denied + 1 } else { state.counts.ignored = state.counts.ignored + 1 }
-                continue
+            if state.skip_file_stat {
+                state.entries.push(WalkedEntry {
+                    rel: rel.clone(),
+                    abs: abs.clone(),
+                    size: 0,
+                    mtime_ns: 0,
+                    is_dir: false,
+                    sensitive: is_sensitive_path(rel),
+                })
+            } else {
+                let so = stat_safe(abs)
+                if !so.ok {
+                    if so.denied { state.counts.permission_denied = state.counts.permission_denied + 1 } else { state.counts.ignored = state.counts.ignored + 1 }
+                    continue
+                }
+                let st = so.stat
+                state.entries.push(WalkedEntry {
+                    rel: rel.clone(),
+                    abs: abs.clone(),
+                    size: st.len,
+                    mtime_ns: st.modified.ns,
+                    is_dir: false,
+                    sensitive: is_sensitive_path(rel),
+                })
             }
-            let st = so.stat
-            state.entries.push(WalkedEntry {
-                rel: rel.clone(),
-                abs: abs.clone(),
-                size: st.len,
-                mtime_ns: st.modified.ns,
-                is_dir: false,
-                sensitive: is_sensitive_path(rel),
-            })
         }
     }
 }
@@ -505,6 +575,6 @@ pub fn walk_tree(root: str, o: Options, mut state: WalkState) needs { std.sys.Fs
     }
     state.timed = o.timeout_ms > 0
     state.deadline_ns = std.perf.now_ns() + o.timeout_ms * 1000000
-    state.visited_dirs.push(root.clone())
+    state.visited_dirs.insert(root.clone())
     walk_dir(root, "", root, 0, o, mut state)
 }

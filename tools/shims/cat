@@ -1,0 +1,82 @@
+#!/bin/sh
+# ags drop-in shim for cat: routes read-only dumps of large regular files
+# (> 400 lines) to `ags read`, otherwise passes through to real cat.
+set -u
+
+AGS="${AGS_BIN:-$(command -v ags 2>/dev/null || true)}"
+case "$0" in
+    */*) _self_d=${0%/*} ;;
+    *) _self_d=. ;;
+esac
+SELF_DIR=$(CDPATH= cd -- "$_self_d" && pwd -P)
+NEW_PATH=
+OLD_IFS=$IFS
+IFS=:
+for d in ${PATH:-}; do
+    [ -n "$d" ] || continue
+    rd=$(CDPATH= cd -- "$d" 2>/dev/null && pwd -P) || rd="$d"
+    [ "$rd" = "$SELF_DIR" ] && continue
+    NEW_PATH="${NEW_PATH:+$NEW_PATH:}$d"
+done
+IFS=$OLD_IFS
+REAL=$(PATH=$NEW_PATH command -v cat 2>/dev/null || true)
+
+ORIG_ARGS="$*"
+
+log_line() {
+    [ -n "${AGS_SHIM_LOG:-}" ] || return 0
+    printf 'shim=cat mode=%s %s\n' "$1" "$2" >> "$AGS_SHIM_LOG" 2>/dev/null || true
+}
+
+passthrough() {
+    _reason=$1
+    shift
+    log_line passthrough "$_reason"
+    if [ -z "$REAL" ] || [ ! -x "$REAL" ]; then
+        printf 'cat shim: real cat not found on PATH\n' >&2
+        exit 127
+    fi
+    exec "$REAL" "$@"
+}
+
+if [ "${AGS_PASSTHROUGH:-}" = "1" ]; then
+    passthrough "env" "$@"
+fi
+if [ "${AGS_EXP_REWRITE:-}" = "1" ]; then
+    if [ "${AGS_AGENT_CALL:-}" != "1" ]; then passthrough "exp-no-agent-call" "$@"; fi
+    if [ ! -t 1 ]; then passthrough "exp-not-tty-out" "$@"; fi
+    if [ ! -t 0 ]; then passthrough "stdin-not-tty" "$@"; fi
+elif [ "${AGS_AGENT_CALL:-}" != "1" ]; then
+    if [ ! -t 0 ]; then passthrough "stdin-not-tty" "$@"; fi
+fi
+if [ -z "$AGS" ] || [ ! -x "$AGS" ]; then
+    passthrough "no-ags" "$@"
+fi
+
+# Any flag, or not exactly one regular file operand: real cat owns it.
+if [ "$#" -ne 1 ]; then
+    passthrough "unsupported-arity" "$@"
+fi
+FILE=$1
+case "$FILE" in
+    -*) passthrough "flag-or-stdin" "$@" ;;
+esac
+if [ ! -f "$FILE" ] || [ ! -r "$FILE" ]; then
+    passthrough "non-regular-file" "$@"
+fi
+
+_wc=/usr/bin/wc
+[ -x "$_wc" ] || _wc=wc
+LINES=$("$_wc" -l < "$FILE" 2>/dev/null || printf '0')
+LINES=${LINES#"${LINES%%[! 	]*}"}
+LINES=${LINES%"${LINES##*[! 	]}"}
+case "$LINES" in
+    ''|*[!0-9]*) passthrough "line-count-unknown" "$@" ;;
+esac
+if [ "$LINES" -le 400 ]; then
+    passthrough "small-file" "$@"
+fi
+
+log_line ags "args=$ORIG_ARGS"
+AGS_EXP_SLICE=1 AGS_EXP_PREFETCH="${AGS_EXP_PREFETCH:-1}" AGS_EXP_DELTA=0 \
+    exec "$AGS" read --max-file-bytes 16777216 "$FILE" --format text

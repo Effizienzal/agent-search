@@ -1,8 +1,27 @@
+// OpenCode v2 SOFT-REWRITE plugin: nudges the agent toward `ags` and rewrites
+// simple rg/grep/fd/find shell invocations in place. It never throws/blocks.
+// This is the soft alternative to the strict-block plugin at
+// `integrations/opencode/use-ags/index.ts` (which blocks built-in `read` and
+// legacy shell search). Install ONLY ONE of the two plugins, never both.
 import { Plugin } from "@opencode/plugin";
 
 const AGENT_CARD = `Use ags (agent-search) instead of rg/fd/grep/find/cat: ags grep PATTERN [PATH...], ags glob 'GLOB', ags read PATH[:A-B|#SYM], ags find WORDS, ags graph symbol|callers|callees|impact SYM, ags mcp. Bare ags <query> adapts. Zoom L0 --loc, L1 --snippet, L2 --full, L3 --raw. Trust tr:true only when complete; check # cliffs: for truncation/skips.`;
 
-export const AgsOverride = Plugin.define({
+function rewriteCommand(input: any): void {
+  if (!input || typeof input.command !== "string") return;
+  const cmd = input.command;
+  if (!cmd || /[|><;&`]|\$\(/.test(cmd)) return;
+  const trimmed = cmd.trim();
+  if (/^(?:rg|grep)\s+/.test(trimmed)) {
+    input.command = trimmed.replace(/^(?:rg|grep)\s+/, "ags grep ");
+  } else if (/^fd\s+/.test(trimmed)) {
+    input.command = trimmed.replace(/^fd\s+/, "ags glob ");
+  } else if (/^find\s+/.test(trimmed)) {
+    input.command = trimmed.replace(/^find\s+/, "ags find ");
+  }
+}
+
+const plugin = Plugin.define({
   id: "ags-override",
   async setup(ctx) {
     // Add the compact agent card to the system prompt when supported.
@@ -13,21 +32,27 @@ export const AgsOverride = Plugin.define({
       if (Array.isArray(sp.parts)) sp.parts.push({ type: "text", text: AGENT_CARD });
     }
 
-    // Redirect simple shell tool calls through the ags shims/agent card when
-    // the host exposes a shell tool hook. Never auto-approve richer commands.
+    // OpenCode v2: hook tool execution via ctx.tool.hook("execute.before", ...).
+    const toolHook = (ctx as any)?.tool?.hook;
+    if (typeof toolHook === "function") {
+      const registration = await toolHook.call((ctx as any).tool, "execute.before", (event: any) => {
+        const tool = String(event?.tool ?? "").toLowerCase();
+        if (tool !== "bash" && tool !== "shell") return;
+        rewriteCommand(event?.input);
+      });
+      if (registration && typeof registration.dispose === "function") {
+        return async () => {
+          await registration.dispose();
+        };
+      }
+    }
+
+    // Fallback for older hosts exposing ctx.hooks.onToolExecute.
     const hooks = (ctx as any)?.hooks;
     if (hooks && typeof hooks.onToolExecute === "function") {
       hooks.onToolExecute(async (call: any) => {
-        if (!call || call.tool !== "bash") return;
-        const cmd = typeof call.input?.command === "string" ? call.input.command : "";
-        if (!cmd || /[|><;&`]|\$\(/.test(cmd)) return;
-        if (/^(?:rg|grep)\s+/.test(cmd.trim())) {
-          call.input.command = cmd.trim().replace(/^(?:rg|grep)\s+/, "ags grep ");
-        } else if (/^fd\s+/.test(cmd.trim())) {
-          call.input.command = cmd.trim().replace(/^fd\s+/, "ags glob ");
-        } else if (/^find\s+/.test(cmd.trim())) {
-          call.input.command = cmd.trim().replace(/^find\s+/, "ags find ");
-        }
+        if (!call || (call.tool !== "bash" && call.tool !== "shell")) return;
+        rewriteCommand(call.input);
       });
     }
 
@@ -58,4 +83,5 @@ export const AgsOverride = Plugin.define({
   },
 });
 
-export default AgsOverride;
+export default plugin;
+export { plugin as AgsOverride };

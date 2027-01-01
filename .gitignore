@@ -12,3 +12,5 @@ __pycache__/
 /benchmarks/competitive/results/
 /.bench_repos/
 /.bench_repos_v3/
+/HANDOFF.md
+/team/

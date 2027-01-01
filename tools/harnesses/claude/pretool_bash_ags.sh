@@ -47,11 +47,32 @@ def rewrite_grep(args):
 def rewrite_fd(args):
     out = []
     pattern = None
-    for i, a in enumerate(args):
-        if pattern is None and not a.startswith("-"):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-e", "--extension") and i + 1 < len(args):
+            out += ["--ext", args[i + 1]]
+            i += 2
+        elif a in ("-d", "--max-depth") and i + 1 < len(args):
+            v = args[i + 1]
+            if not v.isdigit():
+                return None
+            out += ["--depth", ".." + v]
+            i += 2
+        elif a in ("-H", "--hidden"):
+            out.append("--hidden")
+            i += 1
+        elif a in ("-I", "--no-ignore"):
+            out.append("--no-ignore")
+            i += 1
+        elif a.startswith("-"):
+            return None
+        elif pattern is None:
             pattern = a
+            i += 1
         else:
             out.append(a)
+            i += 1
     if pattern is None:
         out.append("**")
     else:
@@ -64,31 +85,43 @@ def rewrite_fd(args):
 def rewrite_find(args):
     out = []
     i = 0
+    min_d = None
+    max_d = None
     while i < len(args):
         a = args[i]
         if a in ("-name", "-iname") and i + 1 < len(args):
             out += ["--name", args[i + 1]]
             i += 2
-        elif a in ("-type",) and i + 1 < len(args):
-            t = args[i + 1]
-            if t == "f":
-                out += ["--type", "file"]
-            elif t == "d":
-                out += ["--type", "dir"]
+        elif a == "-type" and i + 1 < len(args):
+            if args[i + 1] == "f":
+                pass
             else:
                 return None
             i += 2
         elif a in ("-maxdepth", "-mindepth") and i + 1 < len(args):
-            out += ["--depth", args[i + 1]]
+            v = args[i + 1]
+            if not v.isdigit():
+                return None
+            if a == "-maxdepth":
+                max_d = v
+            else:
+                min_d = v
             i += 2
         elif a.startswith("-"):
             return None
-        elif not out or out[-1] not in ("--name", "--type", "--depth"):
-            if not any(x == "--root" for x in out):
-                out += ["--root", a]
+        elif not any(x == "--root" for x in out):
+            out += ["--root", a]
             i += 1
         else:
             i += 1
+    if min_d is not None or max_d is not None:
+        if min_d is not None and max_d is not None:
+            depth = min_d + ".." + max_d
+        elif max_d is not None:
+            depth = ".." + max_d
+        else:
+            depth = min_d + ".."
+        out += ["--depth", depth]
     return "ags find " + " ".join(shlex.quote(a) for a in out)
 
 try:

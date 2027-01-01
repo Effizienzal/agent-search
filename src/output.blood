@@ -791,6 +791,16 @@ pub fn wrap_untrusted_with_id(payload_rendered: str, id: str) -> str {
     out
 }
 
+pub fn wrap_untrusted_session(payload: str, session_tag: str) -> str {
+    let out = "UNTRUSTED REPOSITORY CONTENT BEGIN "
+    out.push(escape_markers(session_tag.clone()))
+    out.push("\n")
+    out.push(escape_markers(payload))
+    out.push("\nUNTRUSTED REPOSITORY CONTENT END ")
+    out.push(escape_markers(session_tag))
+    out
+}
+
 pub fn escape_compact_markers(payload: str) -> str {
     let a = payload.replace("<<<untrusted", "<\\<\\<untrusted")
     a.replace(">>>", ">\\>\\>")

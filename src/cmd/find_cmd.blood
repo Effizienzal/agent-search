@@ -32,14 +32,24 @@ pub struct FindCand {
     pub rel: str = ""
     pub abs: str = ""
     pub size: u64 = 0
-    pub content: str = ""
-    pub have_content: bool = false
     pub metadata: Option<FileMeta> = .None
     pub path_tokens: Set<str> = Set.new<str>()
     pub token_lines: Map<str,u64> = Map.new<str,u64>()
+    pub anchor_line: u64 = 0
+    pub anchor_line_text: str = ""
     pub content_anchor: u64 = 1
     pub content_hit: bool = false
     pub is_pred_only: bool = true
+}
+
+pub struct FindScanFilter {
+    pub exact: Set<str> = Set.new<str>()
+    pub stems: Set<str> = Set.new<str>()
+    pub mask_lo: u64 = 0
+    pub mask_hi: u64 = 0
+    pub min_len: u64 = 1
+    pub max_len: u64 = 1000000000
+    pub prefilter: Vec<regex.Matcher> = Vec.new<regex.Matcher>()
 }
 
 @derive(Copy)
@@ -270,8 +280,242 @@ fn find_tokenize(s: str, camel: bool) -> Vec<str> {
     out
 }
 
-fn find_scan_text_tokens(text: str, camel: bool, mut c: FindCand, mut vocab: Set<str>) {
-    let tmp = Vec.new<str>()
+fn find_bytes_have_nul(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn find_mask_has(filter: FindScanFilter, b: u64) -> bool {
+    let bit: u64 = 1
+    if b < 64 {
+        (filter.mask_lo & (bit << b)) != 0
+    } else if b < 128 {
+        (filter.mask_hi & (bit << (b - 64))) != 0
+    } else {
+        false
+    }
+}
+
+fn find_looks_minified_raw(rel: str, raw: [u8]) -> bool {
+    if raw.len() <= 1000 {
+        return false
+    }
+    let ext = std.text.lower(path_extension(rel))
+    if ext == "md" || ext == "mdx" || ext == "txt" || ext == "rst" || ext == "adoc"
+        || ext == "csv" || ext == "tsv" || ext == "json" || ext == "jsonl"
+        || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "log" {
+        return false
+    }
+    let nlines: u64 = 0
+    let scalars: u64 = 0
+    let line_chars: u64 = 0
+    let has_long = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == 0x0a {
+            nlines = nlines + 1
+            scalars = scalars + 1
+            if line_chars > 1000 {
+                has_long = true
+            }
+            line_chars = 0
+            i = i + 1
+        } else if c < 0x80 {
+            line_chars = line_chars + 1
+            scalars = scalars + 1
+            i = i + 1
+        } else {
+            let clen: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+            line_chars = line_chars + 1
+            scalars = scalars + 1
+            i = i + clen
+        }
+    }
+    if raw.len() > 0 && raw[raw.len() - 1] != 0x0a {
+        nlines = nlines + 1
+    }
+    if line_chars > 1000 {
+        has_long = true
+    }
+    if nlines == 0 {
+        return false
+    }
+    if scalars / nlines <= 110 {
+        return false
+    }
+    if nlines < 2 && raw.len() <= 2048 {
+        return false
+    }
+    has_long
+}
+
+fn find_scan_raw_piece(raw: [u8], start: u64, end: u64, line_no: u64, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
+    if end <= start {
+        return
+    }
+    let len = end - start
+    if len < filter.min_len || len > filter.max_len {
+        return
+    }
+    let fb = raw[start]
+    let low_fb = if fb >= 0x41 && fb <= 0x5a { fb + 32 } else { fb }
+    if low_fb < 0x80 && !find_mask_has(filter, low_fb.to_u64()) {
+        return
+    }
+    let part = raw[start..end]
+    let txt = std.text.from_utf8_slice(part) ?? ""
+    let tok = find_lower_fast(txt)
+    find_scan_record(tok, line_no, filter, mut c, mut vocab)
+}
+
+fn find_scan_raw_span(raw: [u8], start: u64, end: u64, camel: bool, line_no: u64, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
+    if !camel {
+        find_scan_raw_piece(raw, start, end, line_no, filter, mut c, mut vocab)
+        return
+    }
+    let piece_start = start
+    let i = start + 1
+    while i < end {
+        let x = raw[i]
+        if find_is_upper_byte(x) {
+            let prev = raw[i - 1]
+            let prev_lower_digit = find_is_lower_byte(prev) || find_is_digit_byte(prev)
+            let prev_upper = find_is_upper_byte(prev)
+            let next_lower = i + 1 < end && find_is_lower_byte(raw[i + 1])
+            if prev_lower_digit || (prev_upper && next_lower) {
+                if i > piece_start {
+                    find_scan_raw_piece(raw, piece_start, i, line_no, filter, mut c, mut vocab)
+                }
+                piece_start = i
+            }
+        }
+        i = i + 1
+    }
+    if piece_start < end {
+        find_scan_raw_piece(raw, piece_start, end, line_no, filter, mut c, mut vocab)
+    }
+    if piece_start != start {
+        find_scan_raw_piece(raw, start, end, line_no, filter, mut c, mut vocab)
+    }
+}
+
+fn find_scan_raw_tokens(raw: [u8], camel: bool, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
+    let line_no: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let x = raw[i]
+        if !find_is_alnum_byte(x) {
+            if i > start {
+                find_scan_raw_span(raw, start, i, camel, line_no, filter, mut c, mut vocab)
+            }
+            start = i + 1
+            if x == 0x0a {
+                line_no = line_no + 1
+            }
+        }
+        i = i + 1
+    }
+    if start < raw.len() {
+        find_scan_raw_span(raw, start, raw.len(), camel, line_no, filter, mut c, mut vocab)
+    }
+}
+
+fn find_scan_record(tok: str, line_no: u64, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
+    if !find_tok_match(tok, filter) {
+        return
+    }
+    if !c.token_lines.contains(tok) {
+        c.token_lines.insert(tok.clone(), line_no)
+        if c.anchor_line == 0 || line_no < c.anchor_line {
+            c.anchor_line = line_no
+        }
+    }
+    let _ = vocab.insert(tok.clone())
+}
+
+fn find_line_text(text: str, line_no: u64) -> str {
+    if line_no == 0 {
+        return ""
+    }
+    let b: [u8] = text
+    let cur: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0x0a {
+            if cur == line_no {
+                return text[start..i].clone()
+            }
+            cur = cur + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if cur == line_no && start <= text.len() {
+        return text[start..text.len()].clone()
+    }
+    "".clone()
+}
+
+fn find_scan_piece(text: str, start: u64, end: u64, line_no: u64, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
+    if end <= start {
+        return
+    }
+    let len = end - start
+    if len < filter.min_len || len > filter.max_len {
+        return
+    }
+    let b: [u8] = text
+    let fb = b[start]
+    let low_fb = if fb >= 0x41 && fb <= 0x5a { fb + 32 } else { fb }
+    if low_fb < 0x80 && !find_mask_has(filter, low_fb.to_u64()) {
+        return
+    }
+    let tok = find_lower_fast(text[start..end].clone())
+    find_scan_record(tok, line_no, filter, mut c, mut vocab)
+}
+
+fn find_scan_span(text: str, start: u64, end: u64, camel: bool, line_no: u64, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
+    if !camel {
+        find_scan_piece(text, start, end, line_no, filter, mut c, mut vocab)
+        return
+    }
+    let b: [u8] = text
+    let piece_start = start
+    let i = start + 1
+    while i < end {
+        let x = b[i]
+        if find_is_upper_byte(x) {
+            let prev = b[i - 1]
+            let prev_lower_digit = find_is_lower_byte(prev) || find_is_digit_byte(prev)
+            let prev_upper = find_is_upper_byte(prev)
+            let next_lower = i + 1 < end && find_is_lower_byte(b[i + 1])
+            if prev_lower_digit || (prev_upper && next_lower) {
+                if i > piece_start {
+                    find_scan_piece(text, piece_start, i, line_no, filter, mut c, mut vocab)
+                }
+                piece_start = i
+            }
+        }
+        i = i + 1
+    }
+    if piece_start < end {
+        find_scan_piece(text, piece_start, end, line_no, filter, mut c, mut vocab)
+    }
+    if piece_start != start {
+        find_scan_piece(text, start, end, line_no, filter, mut c, mut vocab)
+    }
+}
+
+fn find_scan_text_tokens(text: str, camel: bool, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
     let b: [u8] = text
     let line_no: u64 = 1
     let start: u64 = 0
@@ -280,15 +524,7 @@ fn find_scan_text_tokens(text: str, camel: bool, mut c: FindCand, mut vocab: Set
         let x = b[i]
         if !find_is_alnum_byte(x) {
             if i > start {
-                tmp.clear()
-                find_split_camel(text[start..i].clone(), camel, mut tmp)
-                for ti in 0..tmp.len() {
-                    let tok = tmp[ti]
-                    if !c.token_lines.contains(tok) {
-                        c.token_lines.insert(tok.clone(), line_no)
-                    }
-                    vocab.insert(tok.clone())
-                }
+                find_scan_span(text, start, i, camel, line_no, filter, mut c, mut vocab)
             }
             start = i + 1
             if x == 0x0a {
@@ -298,14 +534,45 @@ fn find_scan_text_tokens(text: str, camel: bool, mut c: FindCand, mut vocab: Set
         i = i + 1
     }
     if start < text.len() {
-        tmp.clear()
-        find_split_camel(text[start..text.len()].clone(), camel, mut tmp)
-        for ti in 0..tmp.len() {
-            let tok = tmp[ti]
-            if !c.token_lines.contains(tok) {
-                c.token_lines.insert(tok.clone(), line_no)
+        find_scan_span(text, start, text.len(), camel, line_no, filter, mut c, mut vocab)
+    }
+}
+
+fn find_scan_matches_tokens(text: str, camel: bool, matcher: regex.Matcher, filter: FindScanFilter, mut c: FindCand, mut vocab: Set<str>) {
+    let b: [u8] = text
+    let spans = regex.find_all(matcher, text)
+    let seen = Set.new<str>()
+    let line_no: u64 = 1
+    let line_pos: u64 = 0
+    let skip_until: u64 = 0
+    for si in 0..spans.len() {
+        let sp = spans[si]
+        let lo = sp.lo
+        let hi = sp.hi
+        if lo < skip_until {
+            continue
+        }
+        let ts: u64 = lo
+        while ts > 0 && find_is_alnum_byte(b[ts - 1]) {
+            ts = ts - 1
+        }
+        let te: u64 = hi
+        while te < b.len() && find_is_alnum_byte(b[te]) {
+            te = te + 1
+        }
+        if te > ts {
+            let piece = text[ts..te]
+            if seen.contains(piece) {
+                skip_until = te
+                continue
             }
-            vocab.insert(tok.clone())
+            let _ = seen.insert(piece.clone())
+            if lo > line_pos {
+                line_no = line_no + std.bytes.count_byte(b[line_pos..lo], 0x0a)
+                line_pos = lo
+            }
+            find_scan_span(text, ts, te, camel, line_no, filter, mut c, mut vocab)
+            skip_until = te
         }
     }
 }
@@ -444,6 +711,182 @@ fn find_stems_share(a: Vec<str>, b: Vec<str>) -> bool {
             if a[i] == b[j] {
                 return true
             }
+        }
+    }
+    false
+}
+
+fn find_filter_add_stems(word: str, mut stems: Set<str>, mut frontier: Vec<str>) {
+    let st = find_stems(word)
+    for i in 0..st.len() {
+        let x = st[i].clone()
+        if !stems.contains(x) {
+            let _ = stems.insert(x.clone())
+            frontier.push(x)
+        }
+    }
+}
+
+fn find_regex_escape(s: str) -> str {
+    let out = ""
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 0x5c || c == 0x2e || c == 0x2b || c == 0x2a || c == 0x3f
+            || c == 0x28 || c == 0x29 || c == 0x7c || c == 0x5b || c == 0x5d
+            || c == 0x7b || c == 0x7d || c == 0x5e || c == 0x24 {
+            out.push("\\")
+        }
+        out.push(s[i..i + 1].clone())
+    }
+    out
+}
+
+fn find_prefilter_add_stem(mut lits: Vec<str>, st: str) {
+    find_add_unique(mut lits, st.clone())
+    let n = st.len()
+    if st.ends_with("y") && n >= 3 {
+        find_add_unique(mut lits, st[0..n - 1].clone())
+    }
+}
+
+fn find_build_prefilter(terms: Vec<QueryTerm>) -> Vec<regex.Matcher> {
+    let out = Vec.new<regex.Matcher>()
+    let lits = Vec.new<str>()
+    for ti in 0..terms.len() {
+        let t = terms[ti].term
+        find_add_unique(mut lits, t.clone())
+        let tst = find_stems(t)
+        for k in 0..tst.len() {
+            find_prefilter_add_stem(mut lits, tst[k].clone())
+        }
+        let syns = Vec.new<str>()
+        find_synonym_variants(t, mut syns)
+        for si in 0..syns.len() {
+            let syn = syns[si]
+            find_add_unique(mut lits, syn.clone())
+            let sst = find_stems(syn)
+            for k in 0..sst.len() {
+                find_prefilter_add_stem(mut lits, sst[k].clone())
+            }
+        }
+    }
+    if lits.len() == 0 {
+        return out
+    }
+    let pat = "(?i-u)(?:"
+    for i in 0..lits.len() {
+        if i > 0 {
+            pat.push("|")
+        }
+        pat.push(find_regex_escape(lits[i]))
+    }
+    pat.push(")")
+    let compiled: Option<regex.Matcher> = try {
+        Option.Some(regex.Matcher.compile(pat, regex.CompileOptions {})?)
+    } catch {
+        _ => .None
+    }
+    if compiled is .Some(m) {
+        out.push(m)
+    }
+    out
+}
+
+fn find_query_filter(terms: Vec<QueryTerm>) -> FindScanFilter {
+    let exact = Set.new<str>()
+    let stems = Set.new<str>()
+    let frontier = Vec.new<str>()
+    for ti in 0..terms.len() {
+        let t = terms[ti].term
+        exact.insert(t.clone())
+        find_filter_add_stems(t, mut stems, mut frontier)
+        let syns = Vec.new<str>()
+        find_synonym_variants(t, mut syns)
+        for si in 0..syns.len() {
+            let syn = syns[si]
+            exact.insert(syn.clone())
+            find_filter_add_stems(syn, mut stems, mut frontier)
+        }
+    }
+    let mask_lo: u64 = 0
+    let mask_hi: u64 = 0
+    let bit: u64 = 1
+    let min_len: u64 = 1000000000
+    let max_len: u64 = 0
+    let st_items = stems.items()
+    for i in 0..st_items.len() {
+        let st = st_items[i]
+        let l = st.len()
+        if l > 0 {
+            if l < min_len { min_len = l }
+            if l > max_len { max_len = l }
+            let b0 = st.byte(0)
+            let lb0 = if b0 >= 0x41 && b0 <= 0x5a { b0 + 32 } else { b0 }
+            if lb0 < 64 { mask_lo = mask_lo | (bit << lb0.to_u64()) }
+            else if lb0 < 128 { mask_hi = mask_hi | (bit << (lb0 - 64).to_u64()) }
+        }
+    }
+    let ex_items = exact.items()
+    for i in 0..ex_items.len() {
+        let w = ex_items[i]
+        let l = w.len()
+        if l > 0 {
+            if l < min_len { min_len = l }
+            if l > max_len { max_len = l }
+            let b = w.byte(0)
+            let lb = if b >= 0x41 && b <= 0x5a { b + 32 } else { b }
+            if lb < 64 { mask_lo = mask_lo | (bit << lb.to_u64()) }
+            else if lb < 128 { mask_hi = mask_hi | (bit << (lb - 64).to_u64()) }
+        }
+    }
+    let prefilter = find_build_prefilter(terms.clone())
+    FindScanFilter { exact: exact, stems: stems, mask_lo: mask_lo, mask_hi: mask_hi, min_len: min_len, max_len: max_len + 3, prefilter: prefilter }
+}
+
+fn find_tok_match(tok: str, filter: FindScanFilter) -> bool {
+    if filter.exact.contains(tok) {
+        return true
+    }
+    let stems = filter.stems
+    let n = tok.len()
+    if n >= 2 && stems.contains(tok) {
+        return true
+    }
+    if n > 3 && tok.ends_with("ies") {
+        let base = tok[0..n - 3].clone()
+        let y = base.clone()
+        y.push("y")
+        if stems.contains(y) {
+            return true
+        }
+    }
+    if n > 2 && tok.ends_with("es") && stems.contains(tok[0..n - 2]) {
+        return true
+    }
+    if n > 1 && tok.ends_with("s") && !tok.ends_with("ss") && stems.contains(tok[0..n - 1]) {
+        return true
+    }
+    if n > 3 && tok.ends_with("ing") {
+        let base = tok[0..n - 3].clone()
+        if stems.contains(base) {
+            return true
+        }
+        let e = base.clone()
+        e.push("e")
+        if stems.contains(e) {
+            return true
+        }
+    }
+    if n > 2 && tok.ends_with("ed") {
+        let base = tok[0..n - 2].clone()
+        if stems.contains(base) {
+            return true
+        }
+        let e = base.clone()
+        e.push("e")
+        if stems.contains(e) {
+            return true
         }
     }
     false
@@ -1168,7 +1611,7 @@ fn find_render_and_emit(o: Options, m: OutputMeta, rows: Vec<FindRow>) needs { s
 
 // ------------------------------ candidate prep ------------------------------
 
-fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers: Vec<regex.Matcher>, mut warnings: Vec<str>, mut counts: SkipCounts, mut files_scanned: u64, mut vocab: Set<str>) -> Option<FindCand> needs { std.sys.Fs } {
+fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers: Vec<regex.Matcher>, mut warnings: Vec<str>, mut counts: SkipCounts, mut files_scanned: u64, filter: FindScanFilter, mut vocab: Set<str>) -> Option<FindCand> needs { std.sys.Fs } {
     let has_query = o.args.len() > 0
     let has_content_preds = o.content_filters.len() > 0
     let level = if o.level_bits == 0 { 1 } else { o.level_bits }
@@ -1202,7 +1645,61 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
     }
     files_scanned = files_scanned + 1
     let raw = sp.data.view_of()
-    let src = decode_source(raw)
+    let sens = e.sensitive || is_sensitive_path(e.rel)
+    let has_bom_or_wide = (raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf)
+        || (raw.len() >= 2 && ((raw[0] == 0xff && raw[1] == 0xfe) || (raw[0] == 0xfe && raw[1] == 0xff)))
+    let sniff_len: u64 = if raw.len() < 8192 { raw.len() } else { 8192 }
+    let fast_utf8 = has_query && !has_content_preds && !o.metadata && !has_bom_or_wide && !find_bytes_have_nul(raw[0..sniff_len])
+    if fast_utf8 {
+        let ok_str: Option<str> = try { Option.Some(std.text.from_utf8(std.bytes.Bytes.into_vec(move sp.data))?) } catch { _ => .None }
+        if ok_str is .Some(text) {
+        let c = FindCand {
+            rel: e.rel.clone(),
+            abs: e.abs.clone(),
+            size: e.size,
+            metadata: .None,
+            content_anchor: 1,
+            content_hit: false,
+            is_pred_only: false,
+        }
+        let camel = find_camel_for_rel(e.rel)
+        let ptoks = find_tokenize(e.rel, camel)
+        let path_matched = false
+        for pi in 0..ptoks.len() {
+            let t = ptoks[pi]
+            if find_tok_match(t, filter) {
+                path_matched = true
+                if !c.path_tokens.contains(t) {
+                    c.path_tokens.insert(t.clone())
+                }
+                vocab.insert(t.clone())
+            }
+        }
+        if !path_matched && filter.prefilter.len() > 0 {
+            if !regex.is_match(filter.prefilter[0], text) {
+                return .Some(c)
+            }
+        }
+        let tb: [u8] = text
+        if !o.no_ignore && find_looks_minified_raw(e.rel, tb) {
+            skip_add(mut counts, 8)
+            return .None
+        }
+        if filter.prefilter.len() > 0 {
+            find_scan_matches_tokens(text, camel, filter.prefilter[0], filter, mut c, mut vocab)
+        } else {
+            find_scan_text_tokens(text, camel, filter, mut c, mut vocab)
+        }
+        if c.anchor_line > 0 {
+            c.anchor_line_text = find_line_text(text, c.anchor_line)
+        } else if path_matched {
+            c.anchor_line_text = find_line_text(text, 1)
+        }
+        return .Some(c)
+        }
+        sp = spool_file_fast(e.abs, o.max_file_bytes, o.metadata, false)
+    }
+    let src = decode_source(sp.data.view_of())
     if need_content && src.binary {
         skip_add(mut counts, 5)
         return .None
@@ -1228,7 +1725,6 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
         content_hit = true
         content_anchor = check.anchor
     }
-    let sens = e.sensitive || is_sensitive_path(e.rel)
     let meta_opt: Option<FileMeta> = if o.metadata {
         .Some(FileMeta {
             bytes: sp.total_bytes,
@@ -1247,24 +1743,37 @@ fn find_cand_from_entry(e: WalkedEntry, o: Options, filters: Vec<str>, matchers:
         rel: e.rel.clone(),
         abs: e.abs.clone(),
         size: e.size,
-        content: if need_content { src.text.clone() } else { "".clone() },
-        have_content: need_content,
         metadata: meta_opt,
         content_anchor: content_anchor,
         content_hit: content_hit,
         is_pred_only: !has_query && !has_content_preds,
     }
-    if need_content {
+    if content_hit {
+        let lines = split_raw_lines(src.text)
+        if content_anchor >= 1 && content_anchor <= lines.len() {
+            c.anchor_line_text = strip_cr(lines[content_anchor - 1])
+        }
+    }
+    if has_query {
         let camel = find_camel_for_rel(e.rel)
         let ptoks = find_tokenize(e.rel, camel)
         for pi in 0..ptoks.len() {
             let t = ptoks[pi]
-            if !c.path_tokens.contains(t) {
-                c.path_tokens.insert(t.clone())
+            if find_tok_match(t, filter) {
+                if !c.path_tokens.contains(t) {
+                    c.path_tokens.insert(t.clone())
+                }
+                vocab.insert(t.clone())
             }
-            vocab.insert(t.clone())
         }
-        find_scan_text_tokens(src.text, camel, mut c, mut vocab)
+        if filter.prefilter.len() > 0 {
+            find_scan_matches_tokens(src.text, camel, filter.prefilter[0], filter, mut c, mut vocab)
+        } else {
+            find_scan_text_tokens(src.text, camel, filter, mut c, mut vocab)
+        }
+        if c.anchor_line > 0 {
+            c.anchor_line_text = find_line_text(src.text, c.anchor_line)
+        }
     }
     .Some(c)
 }
@@ -1290,7 +1799,7 @@ fn find_anchor_for_query(c: FindCand, terms: Vec<QueryTerm>) -> u64 {
     }
 }
 
-fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64, pred_flags: Vec<str>, include_zero: bool) -> Option<FindRow> {
+fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64, pred_flags: Vec<str>, include_zero: bool) -> Option<FindRow> needs { std.sys.Fs } {
     let has_query = terms.len() > 0
     let matched = if has_query { find_matched_count(c, terms) } else { 0 }
     let score: f64 = if has_query {
@@ -1301,21 +1810,22 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
     if has_query && matched == 0 && !include_zero {
         return .None
     }
-    let lines = split_raw_lines(c.content)
-    let line: u64 = 1
-    if has_query {
-        line = find_anchor_for_query(c, terms)
+    let line: u64 = if has_query {
+        find_anchor_for_query(c, terms)
     } else if c.content_hit {
-        line = c.content_anchor
+        c.content_anchor
+    } else {
+        1
     }
-    if line < 1 {
-        line = 1
+    let line_safe: u64 = if line < 1 { 1 } else { line }
+    let anchor_text = c.anchor_line_text.clone()
+    if !c.is_pred_only && !c.abs.is_empty() && anchor_text.is_empty() && (c.content_hit || has_query) {
+        let content = try { std.sys.Fs.read_text(c.abs.clone())? } catch { _ => "".clone() }
+        if !content.is_empty() {
+            anchor_text = find_line_text(content, line_safe)
+        }
     }
     let role = "unknown".clone()
-    let anchor_text = "".clone()
-    if c.have_content && line <= lines.len() {
-        anchor_text = strip_cr(lines[line - 1])
-    }
     if c.is_pred_only {
         role = "unknown".clone()
     } else {
@@ -1368,13 +1878,30 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
         untrusted_repo_content: false,
         metadata: c.metadata.clone(),
     }
+    .Some(row)
+}
+
+fn find_populate_snippet(mut row: FindRow, abs: str, is_pred_only: bool, o: Options) needs { std.sys.Fs } {
+    if is_pred_only || abs.is_empty() {
+        return
+    }
     let level = if o.level_bits == 0 { 1 } else { o.level_bits }
-    if level == 2 && c.have_content {
+    let line = if row.line < 1 { 1 } else { row.line }
+    let content = try { std.sys.Fs.read_text(abs)? } catch { _ => "".clone() }
+    if content.is_empty() {
+        return
+    }
+    let lines = split_raw_lines(content)
+    if lines.len() == 0 {
+        return
+    }
+    let anchor_text = if line <= lines.len() { strip_cr(lines[line - 1]) } else { "".clone() }
+    if level == 2 {
         let n = o.snippet_lines
         let start = if line > n + 1 { line - n } else { 1 }
         let end = find_min(lines.len(), line + n)
         let snip = ""
-        if lines.len() > 0 && start <= end {
+        if start <= end {
             for i in (start - 1)..end {
                 if i > start - 1 {
                     snip.push("\n")
@@ -1388,13 +1915,13 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
         row.complete_unit = .Some(false)
         row.reason = .None
         row.truncated = false
-        row.untrusted_repo_content = !snip.is_empty() && lines.len() > 0
+        row.untrusted_repo_content = !snip.is_empty()
         let sc = find_scope_range(lines, line)
         if sc.found {
             row.scope = .Some("${sc.start}-${sc.end}")
             row.scope_method = "heuristic".clone()
         }
-    } else if level == 3 && c.have_content {
+    } else if level == 3 {
         let b = find_boundary(lines, line)
         if b.verified {
             let us = b.unit_start
@@ -1435,14 +1962,13 @@ fn find_build_row(c: FindCand, o: Options, terms: Vec<QueryTerm>, num_terms: u64
             row.truncated = false
             row.untrusted_repo_content = !anchor_text.is_empty()
         }
-    } else if level <= 1 && c.have_content && !c.is_pred_only && lines.len() > 0 {
+    } else if level <= 1 {
         let sc = find_scope_range(lines, line)
         if sc.found {
             row.scope = .Some("${sc.start}-${sc.end}")
             row.scope_method = "heuristic".clone()
         }
     }
-    .Some(row)
 }
 
 fn find_cmp_row(a: FindRow, b: FindRow) -> Ordering {
@@ -1918,6 +2444,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     // Content/metadata pass.
     let cands = Vec.new<FindCand>()
     let vocab_set = Set.new<str>()
+    let scan_filter = if has_query { find_query_filter(terms.clone()) } else { FindScanFilter {} }
     for ii in 0..idxs.len() {
         if timed_out || std.perf.now_ns() >= deadline_ns {
             timed_out = true
@@ -1928,7 +2455,7 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             skip_add(mut counts, 3)
             continue
         }
-        let opt_c = find_cand_from_entry(e, o, o.content_filters, matchers, mut warnings, mut counts, mut files_scanned, mut vocab_set)
+        let opt_c = find_cand_from_entry(e, o, o.content_filters, matchers, mut warnings, mut counts, mut files_scanned, scan_filter, mut vocab_set)
         if opt_c is .Some(c) {
             cands.push(c)
         }
@@ -1972,18 +2499,32 @@ pub fn run_find(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     // Facets over the full matching set, only for completed scans.
     let facets_opt: Option<str> = if timed_out { .None } else { .Some(find_build_facets(all_rows.clone())) }
 
-    // Apply --limit after exhaustive scan.
+    // Apply --limit after exhaustive scan, then populate snippets ONLY for selected rows.
+    let cand_abs = Map.new<str,str>()
+    let cand_pred = Map.new<str,bool>()
+    for i in 0..cands.len() {
+        cand_abs.insert(cands[i].rel.clone(), cands[i].abs.clone())
+        cand_pred.insert(cands[i].rel.clone(), cands[i].is_pred_only)
+    }
     let limit_eff: u64 = o.limit ?? 0
     let selected = Vec.new<FindRow>()
     let limit_truncated = false
     if limit_eff > 0 && all_rows.len() > limit_eff {
         for i in 0..limit_eff {
-            selected.push(all_rows[i].clone())
+            let r = all_rows[i].clone()
+            let abs_p = cand_abs.lookup(r.path) ?? "".clone()
+            let pred_only = cand_pred.lookup(r.path) ?? false
+            find_populate_snippet(mut r, abs_p, pred_only, o)
+            selected.push(r)
         }
         limit_truncated = true
     } else {
         for i in 0..all_rows.len() {
-            selected.push(all_rows[i].clone())
+            let r = all_rows[i].clone()
+            let abs_p = cand_abs.lookup(r.path) ?? "".clone()
+            let pred_only = cand_pred.lookup(r.path) ?? false
+            find_populate_snippet(mut r, abs_p, pred_only, o)
+            selected.push(r)
         }
     }
     let shown = selected.len()

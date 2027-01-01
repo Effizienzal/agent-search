@@ -4,7 +4,11 @@
 set -u
 
 AGS="${AGS_BIN:-$(command -v ags 2>/dev/null || true)}"
-SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+case "$0" in
+    */*) _self_d=${0%/*} ;;
+    *) _self_d=. ;;
+esac
+SELF_DIR=$(CDPATH= cd -- "$_self_d" && pwd -P)
 NEW_PATH=
 OLD_IFS=$IFS
 IFS=:
@@ -19,7 +23,9 @@ REAL=$(PATH=$NEW_PATH command -v rg 2>/dev/null || true)
 
 # Quote one argument safely for eval-built command line.
 quote_arg() {
-    q=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+    _sed=/usr/bin/sed
+    [ -x "$_sed" ] || _sed=sed
+    q=$(printf '%s' "$1" | "$_sed" "s/'/'\\\\''/g")
     printf "'%s'" "$q"
 }
 
@@ -55,6 +61,7 @@ if [ -z "$AGS" ] || [ ! -x "$AGS" ]; then passthrough "no-ags"; fi
 
 MAPPED=
 HAVE_PATTERN=0
+HAVE_MAX_FILE_BYTES=0
 END_OPTS=0
 while [ $# -gt 0 ]; do
     a=$1
@@ -141,6 +148,20 @@ while [ $# -gt 0 ]; do
             v=$1; shift
             MAPPED="$MAPPED --per-file $(quote_arg "$v")"
             ;;
+        --max-file-bytes)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            MAPPED="$MAPPED --max-file-bytes $(quote_arg "$v")"
+            HAVE_MAX_FILE_BYTES=1
+            ;;
+        --zoom)
+            [ $# -gt 0 ] || passthrough "missing-value"
+            v=$1; shift
+            MAPPED="$MAPPED --zoom $(quote_arg "$v")"
+            ;;
+        --no-heading|--no-messages)
+            # Handled cleanly by ags grep default output.
+            ;;
         -*)
             passthrough "unrecognized-flag"
             ;;
@@ -162,5 +183,8 @@ if [ -n "${AGS_SHIM_EXTRA_ARGS:-}" ]; then
     set +f
 fi
 
+if [ "$HAVE_MAX_FILE_BYTES" = 0 ]; then
+    MAPPED="--max-file-bytes 4194304 $MAPPED"
+fi
 log_line ags "args=$*"
 eval "AGS_RG_SHIM=1 exec \"\$AGS\"$EXTRA_Q grep $MAPPED"

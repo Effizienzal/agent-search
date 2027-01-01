@@ -55,6 +55,11 @@ printf 'space needle\n' > "$FIX/space name.txt"
 printf 'quote needle\n' > "$FIX/quote'file.txt"
 printf 'dbl needle\n' > "$FIX/dbl\"file.txt"
 printf 'needle\0binary\n' > "$FIX/bin.dat"
+for i in 1 2 3 4 5 6; do printf 'line%s\n' "$i"; done > "$FIX/lines.txt"
+: > "$FIX/big.txt"
+i=1
+while [ "$i" -le 450 ]; do printf 'bigline%s\n' "$i" >> "$FIX/big.txt"; i=$((i + 1)); done
+printf 'sed alpha\n' > "$FIX/sedcopy.txt"
 cd "$FIX"
 
 # Run a shell command under a pty; output to stdout, exit code preserved.
@@ -118,9 +123,27 @@ expect_rc() {
     fi
 }
 
+expect_mode_out() {
+    _name=$1; _want=$2; _substr=$3; _cmd=$4
+    : > "$LOG"
+    _out=$(pty_run "$_cmd" 2>&1)
+    _rc=$?
+    if [ "$_rc" -eq 0 ] && grep -q "mode=$_want" "$LOG" && printf '%s' "$_out" | grep -qF -- "$_substr"; then
+        pass "$_name"
+    else
+        fail "$_name expected mode=$_want + '$_substr', rc=$_rc log=$(cat "$LOG" 2>/dev/null) out=$_out"
+    fi
+}
+
 EXP="env AGS_EXP_REWRITE=1 AGS_AGENT_CALL=1"
 RG="$SHIM_DIR/rg"
 FD="$SHIM_DIR/fd"
+SED="$SHIM_DIR/sed"
+CAT="$SHIM_DIR/cat"
+if [ ! -x "$SED" ] || [ ! -x "$CAT" ]; then
+    echo "FAIL: executable sed and cat shims are required" >&2
+    exit 2
+fi
 
 # 1-6: rg pipeline / redirect / subshell / binary.
 expect_mode "rg-pipe-wc" passthrough "$EXP '$RG' needle a.txt | wc -l"
@@ -197,9 +220,39 @@ else
     fail "fd-filenames-spaces-quotes"
 fi
 
+# 31-37: sed shim routing and passthrough.
+expect_mode_out "sed-read-range" ags "line2" "$EXP '$SED' -n '2,4p' lines.txt"
+expect_mode "sed-in-place-passthrough" passthrough "$EXP '$SED' -i.bak 's/alpha/omega/' sedcopy.txt"
+expect_mode "sed-substitute-passthrough" passthrough "$EXP '$SED' 's/line/row/' lines.txt"
+expect_mode "sed-pipe-passthrough" passthrough "$EXP '$SED' -n '2,4p' lines.txt | wc -l"
+expect_mode "sed-passthrough-env-priority" passthrough "env AGS_PASSTHROUGH=1 AGS_EXP_REWRITE=1 AGS_AGENT_CALL=1 '$SED' -n '2,4p' lines.txt"
+expect_mode "sed-reverse-range-passthrough" passthrough "$EXP '$SED' -n '4,2p' lines.txt"
+expect_mode "sed-stdout-not-tty-passthrough" passthrough "$EXP '$SED' -n '2,4p' lines.txt > '$TMP/sed.out'"
+
+# 38-45: cat shim routing and passthrough.
+expect_mode "cat-small-passthrough" passthrough "$EXP '$CAT' lines.txt"
+expect_mode "cat-large-routed-to-ags" ags "$EXP '$CAT' big.txt"
+expect_mode "cat-flag-n-passthrough" passthrough "$EXP '$CAT' -n lines.txt"
+expect_mode "cat-flag-v-passthrough" passthrough "$EXP '$CAT' -v lines.txt"
+expect_mode "cat-multi-file-passthrough" passthrough "$EXP '$CAT' lines.txt big.txt"
+expect_mode "cat-pipe-passthrough" passthrough "$EXP '$CAT' lines.txt | wc -l"
+expect_mode "cat-passthrough-env-priority" passthrough "env AGS_PASSTHROUGH=1 AGS_EXP_REWRITE=1 AGS_AGENT_CALL=1 '$CAT' big.txt"
+expect_mode "cat-stdout-not-tty-passthrough" passthrough "$EXP '$CAT' big.txt > '$TMP/cat.out'"
+
+# 46-48: non-TTY agent harness simple calls still rewrite when EXP rewrite is off.
+: > "$LOG"
+env AGS_AGENT_CALL=1 AGS_EXP_REWRITE=0 "$RG" needle a.txt > "$TMP/nt-rg.out" 2>&1
+if grep -q "mode=ags" "$LOG"; then pass "rg-agent-call-nontty-rewrite"; else fail "rg-agent-call-nontty-rewrite log=$(cat "$LOG" 2>/dev/null)"; fi
+: > "$LOG"
+env AGS_AGENT_CALL=1 AGS_EXP_REWRITE=0 "$SED" -n '2,4p' lines.txt > "$TMP/nt-sed.out" 2>&1
+if grep -q "mode=ags" "$LOG"; then pass "sed-agent-call-nontty-rewrite"; else fail "sed-agent-call-nontty-rewrite log=$(cat "$LOG" 2>/dev/null)"; fi
+: > "$LOG"
+env AGS_AGENT_CALL=1 AGS_EXP_REWRITE=0 "$CAT" big.txt > "$TMP/nt-cat.out" 2>&1
+if grep -q "mode=ags" "$LOG"; then pass "cat-agent-call-nontty-rewrite"; else fail "cat-agent-call-nontty-rewrite log=$(cat "$LOG" 2>/dev/null)"; fi
+
 TOTAL=$((PASS + FAIL))
 echo "v3 rewrite torture: $PASS/$TOTAL passed"
-if [ "$FAIL" -eq 0 ] && [ "$TOTAL" -ge 30 ]; then
+if [ "$FAIL" -eq 0 ] && [ "$TOTAL" -ge 40 ]; then
     exit 0
 fi
 exit 1

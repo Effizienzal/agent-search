@@ -18,6 +18,9 @@ pub struct GlobSeg {
     pub toks: Vec<SegTok>
     pub is_double_star: bool
     pub starts_dot: bool
+    /// 0 general, 1 literal, 2 `*`, 3 `*suffix`, 4 `prefix*`
+    pub fast_kind: u8 = 0
+    pub fast_lit: str = ""
 }
 
 pub struct GlobPattern {
@@ -128,7 +131,35 @@ fn compile_segment(raw: str) -> GlobSeg {
             i = i + d.len
         }
     }
-    GlobSeg { raw: raw.clone(), toks: toks, is_double_star: is_double_star, starts_dot: starts_dot }
+    let fast_kind: u8 = 0
+    let fast_lit = "".clone()
+    if !is_double_star {
+        if raw == "*" {
+            fast_kind = 2
+        } else if raw.len() > 1 && raw.byte(0) == 0x2a && !seg_has_meta(raw, 1, raw.len()) {
+            fast_kind = 3
+            fast_lit = raw[1..raw.len()].clone()
+        } else if raw.len() > 1 && raw.byte(raw.len() - 1) == 0x2a && !seg_has_meta(raw, 0, raw.len() - 1) {
+            fast_kind = 4
+            fast_lit = raw[0..raw.len() - 1].clone()
+        } else if !seg_has_meta(raw, 0, raw.len()) {
+            fast_kind = 1
+            fast_lit = raw.clone()
+        }
+    }
+    GlobSeg { raw: raw.clone(), toks: toks, is_double_star: is_double_star, starts_dot: starts_dot, fast_kind: fast_kind, fast_lit: fast_lit }
+}
+
+fn seg_has_meta(s: str, from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b == 0x2a || b == 0x3f || b == 0x5b || b == 0x5c || b == 0x7b || b == 0x2c || b == 0x7d || b == 0x21 {
+            return true
+        }
+        i = i + 1
+    }
+    false
 }
 
 fn class_matches(tok: SegTok, cp: u32) -> bool {
@@ -148,6 +179,18 @@ fn seg_match(seg: GlobSeg, text: str, hidden: bool) -> bool {
     if text.len() > 0 && text.byte(0) == 0x2e && !seg.starts_dot && !hidden {
         return false
     }
+    if seg.fast_kind == 1 {
+        return text == seg.fast_lit
+    }
+    if seg.fast_kind == 2 {
+        return true
+    }
+    if seg.fast_kind == 3 {
+        return text.ends_with(seg.fast_lit)
+    }
+    if seg.fast_kind == 4 {
+        return text.starts_with(seg.fast_lit)
+    }
     let cps = Vec.new<u32>()
     let i0: u64 = 0
     while i0 < text.len() {
@@ -157,6 +200,7 @@ fn seg_match(seg: GlobSeg, text: str, hidden: bool) -> bool {
     }
     let m = seg.toks.len()
     let dp = Vec.filled<bool>(m + 1, false)
+    let next = Vec.filled<bool>(m + 1, false)
     dp[0] = true
     for j in 1..=m {
         if seg.toks[j - 1].kind == 2 {
@@ -165,7 +209,9 @@ fn seg_match(seg: GlobSeg, text: str, hidden: bool) -> bool {
     }
     for k in 0..cps.len() {
         let cp = cps[k]
-        let next = Vec.filled<bool>(m + 1, false)
+        for j in 0..=m {
+            next[j] = false
+        }
         for j in 1..=m {
             let tk = seg.toks[j - 1]
             if tk.kind == 2 {
@@ -353,9 +399,12 @@ fn match_segments(segs: Vec<GlobSeg>, parts: Vec<str>, hidden: bool) -> bool {
             dp[j] = dp[j - 1]
         }
     }
+    let next = Vec.filled<bool>(m + 1, false)
     for pi in 0..parts.len() {
         let part = parts[pi]
-        let next = Vec.filled<bool>(m + 1, false)
+        for j in 0..=m {
+            next[j] = false
+        }
         for j in 1..=m {
             let sg = segs[j - 1]
             if sg.is_double_star {
@@ -385,6 +434,40 @@ pub fn glob_matches(pat: GlobPattern, rel: str, is_dir: bool, opts: GlobOptions)
     } else {
         if pat.segs.len() == 0 {
             return false
+        }
+        if pat.segs.len() == 1 && !pat.segs[0].is_double_star {
+            let last_slash: i64 = -1
+            let li: u64 = 0
+            while li < rel.len() {
+                if rel.byte(li) == 0x2f {
+                    last_slash = li.to_i64()
+                }
+                li = li + 1
+            }
+            if last_slash < 0 {
+                return seg_match(pat.segs[0], rel, opts.hidden)
+            }
+            let slash_at = last_slash.to_u64()
+            if slash_at + 1 >= rel.len() {
+                let parts = split_path(rel)
+                let base = parts[parts.len() - 1]
+                return seg_match(pat.segs[0], base, opts.hidden)
+            }
+            if !opts.hidden {
+                let seg_start: u64 = 0
+                let si: u64 = 0
+                while si <= slash_at {
+                    if rel.byte(si) == 0x2f {
+                        if si > seg_start && rel.byte(seg_start) == 0x2e {
+                            return false
+                        }
+                        seg_start = si + 1
+                    }
+                    si = si + 1
+                }
+            }
+            let base = rel[slash_at + 1..rel.len()]
+            return seg_match(pat.segs[0], base, opts.hidden)
         }
         let parts = split_path(rel)
         if parts.len() > 1 && !opts.hidden {

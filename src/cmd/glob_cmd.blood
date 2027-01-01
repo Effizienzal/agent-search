@@ -345,6 +345,51 @@ fn glob_dir_hist_line(paths: Vec<GlobRow>, sizes: Vec<u64>) -> str {
         out.push("${hist[hi].path}(${hist[hi].files} files, ~${hist[hi].bytes / 4} tok)")
     }
     out.push(" | total_est_tokens=${total_bytes / 4}\n")
+    // Top-level directory bytes summary + top-5 largest files for instant repo sizing.
+    let top_map = Map.new<str,u64>()
+    let top_keys = Vec.new<str>()
+    let top_idx = Vec.new<u64>()
+    for i in 0..paths.len() {
+        if i >= sizes.len() {
+            break
+        }
+        let p = paths[i].path
+        let sl = p.find("/") catch { std.NotFound { .. } => p.len() }
+        let td = if sl < p.len() { "${p[0..sl]}/" } else { "./".clone() }
+        if !top_map.contains(td.clone()) {
+            top_keys.push(td.clone())
+        }
+        let cur_b = top_map.lookup(td.clone()) ?? 0
+        top_map.insert(td, cur_b + sizes[i])
+        top_idx.push(i)
+    }
+    let td_rows = Vec.new<GlobDirHist>()
+    for ki in 0..top_keys.len() {
+        let k = top_keys[ki]
+        let b = top_map.lookup(k.clone()) ?? 0
+        td_rows.push(GlobDirHist { path: k.clone(), files: 0, bytes: b })
+    }
+    td_rows.sort_by { (a, b) -> Ordering => if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { std.text.cmp(a.path, b.path) } }
+    let td_n = if td_rows.len() > 5 { 5 } else { td_rows.len() }
+    if td_n > 0 {
+        out.push("# top_dirs_by_bytes: ")
+        for di in 0..td_n {
+            if di > 0 { out.push(", ") }
+            out.push("${td_rows[di].path}(${td_rows[di].bytes}B)")
+        }
+        out.push("\n")
+    }
+    top_idx.sort_by { (a, b) -> Ordering => if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { std.text.cmp(paths[a].path, paths[b].path) } }
+    let ln = if top_idx.len() > 5 { 5 } else { top_idx.len() }
+    if ln > 0 {
+        out.push("# largest: ")
+        for li in 0..ln {
+            if li > 0 { out.push(", ") }
+            let ii = top_idx[li]
+            out.push("${paths[ii].path}(${sizes[ii]}B)")
+        }
+        out.push(" | total_bytes=${total_bytes}\n")
+    }
     out
 }
 
@@ -626,7 +671,9 @@ pub fn run_glob(move o: Options, root: str) -> u8 needs { std.sys.Fs, std.sys.St
             graph_cliffs_json = gc_cliff_json(g.clone(), wid.clone(), acc, if lg.stale_off { lg.stale } else { 0 }, false)
         }
     }
-    let st = WalkState { exclude_sensitive: false }
+    let fmt_pre = opts.format ?? "tsv"
+    let skip_stat = !opts.metadata && !opts.tree_summary && (opts.sort ?? "path") != "size" && (opts.sort ?? "path") != "mtime" && (fmt_pre != "text" || opts.raw)
+    let st = WalkState { exclude_sensitive: false, skip_file_stat: skip_stat }
     walk_tree(root, opts, mut st)
     let counts_base = st.counts
     let fmt = opts.format ?? "tsv"

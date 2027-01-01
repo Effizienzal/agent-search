@@ -26,6 +26,26 @@ pub fn spool_file(path: str, spool_cap: u64) -> SpoolOutcome needs { std.sys.Fs 
 /// Like `spool_file`, but callers that do not need the content hash or EOL
 /// line counts can skip BLAKE3 hashing and byte-by-byte LF/CRLF scanning.
 pub fn spool_file_fast(path: str, spool_cap: u64, need_hash: bool, need_eol: bool) -> SpoolOutcome needs { std.sys.Fs } {
+    let len_res: Option<u64> = try { Option.Some(std.sys.Fs.stat(path)?.len) } catch { _ => .None }
+    let st_len = len_res ?? 0
+    let cap0 = if st_len < spool_cap { st_len } else { spool_cap }
+    let data_cap = if cap0 < 64 { 64 } else { cap0 + 1 }
+    let chunk_cap0 = if st_len + 1 > 4096 { st_len + 1 } else { 4096 }
+    let chunk_cap = if chunk_cap0 > 65536 { 65536 } else { chunk_cap0 }
+    let data = std.bytes.Bytes.with_capacity(data_cap)
+    let fast_cand = !need_hash && !need_eol && st_len <= spool_cap && st_len <= 65536
+    let chunk = if fast_cand {
+        std.bytes.Bytes.new()
+    } else {
+        std.bytes.Bytes.with_capacity(chunk_cap)
+    }
+    spool_file_into(path, spool_cap, need_hash, need_eol, move data, move chunk)
+}
+
+/// Stream one file into caller-owned buffers (cleared on entry, reused across calls).
+pub fn spool_file_into(path: str, spool_cap: u64, need_hash: bool, need_eol: bool, move data: std.bytes.Bytes, move chunk: std.bytes.Bytes) -> SpoolOutcome needs { std.sys.Fs } {
+    data.clear()
+    chunk.clear()
     let fd_res: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, .Read)?) } catch {
         e => {
             let out = SpoolOutcome { ok: false }
@@ -52,9 +72,51 @@ pub fn spool_file_fast(path: str, spool_cap: u64, need_hash: bool, need_eol: boo
         std.sys.Fs.close_quiet(move fd)
         return SpoolOutcome { ok: false, special: true, stat: st }
     }
-    let h = std.hash.Blake3.new()
-    let data = std.bytes.Bytes.with_capacity(if spool_cap < 65536 { spool_cap } else { 65536 })
-    let chunk = std.bytes.Bytes.with_capacity(65536)
+    if !need_hash && !need_eol && st.len > spool_cap {
+        std.sys.Fs.close_quiet(move fd)
+        return SpoolOutcome { ok: true, overflow: true, total_bytes: st.len, stat: st }
+    }
+    if !need_hash && !need_eol && st.len <= spool_cap {
+        let total_f: u64 = 0
+        let overflow_f = false
+        let read_failed_f = false
+        loop {
+            let n: Option<u64> = try { Option.Some(std.sys.Fs.read_some(fd, mut data)?) } catch { _ => .None }
+            if n is .None {
+                read_failed_f = true
+                break
+            }
+            let got = n ?? 0
+            if got == 0 {
+                break
+            }
+            total_f = total_f + got
+            if data.len() > spool_cap {
+                overflow_f = true
+                break
+            }
+            if data.len() == st.len {
+                break
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if read_failed_f {
+            return SpoolOutcome { ok: false, stat: st, total_bytes: total_f }
+        }
+        return SpoolOutcome {
+            ok: true,
+            data: move data,
+            total_bytes: total_f,
+            overflow: overflow_f,
+            hash: "",
+            lf_count: 0,
+            crlf_count: 0,
+            last_byte: 0,
+            has_bytes: false,
+            stat: st,
+        }
+    }
+    let h: Option<std.hash.Blake3> = if need_hash { Option.Some(std.hash.Blake3.new()) } else { .None }
     let total: u64 = 0
     let overflow = false
     let read_failed = false
@@ -76,7 +138,11 @@ pub fn spool_file_fast(path: str, spool_cap: u64, need_hash: bool, need_eol: boo
         }
         let view = chunk.view_of()
         if need_hash {
-            h.update(view)
+            if h is .Some(hv) {
+                let hc = hv
+                hc.update(view)
+                h = Option.Some(hc)
+            }
         }
         if need_eol {
             for k in 0..view.len() {
@@ -112,13 +178,15 @@ pub fn spool_file_fast(path: str, spool_cap: u64, need_hash: bool, need_eol: boo
     }
     let hash = ""
     if need_hash {
-        let digest = h.finish()
-        hash.push("b3:")
-        hash.push(bytes_hex(digest))
+        if h is .Some(hv) {
+            let digest = hv.finish()
+            hash.push("b3:")
+            hash.push(bytes_hex(digest))
+        }
     }
     SpoolOutcome {
         ok: true,
-        data: data,
+        data: move data,
         total_bytes: total,
         overflow: overflow,
         hash: hash,
@@ -144,11 +212,6 @@ pub fn write_spill_file(cache_dir: str, cmd: str, fmt: str, content: str, nonce:
         let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp".clone()
         std.path.join(tmp_base, "ags-spill")
     }
-    let dir_ok = true
-    try { std.sys.Fs.make_dir_all(base.clone())? } catch { _ => dir_ok = false }
-    if !dir_ok {
-        return SpillResult { ok: false, warning: .Some("spill_failed:write_error".clone()) }
-    }
     let ext = if fmt == "jsonl" {
         "jsonl".clone()
     } else if fmt == "tsv" {
@@ -157,8 +220,7 @@ pub fn write_spill_file(cache_dir: str, cmd: str, fmt: str, content: str, nonce:
         "txt".clone()
     }
     let file_name = "${cmd}-${nonce}.${ext}"
-    let final_path = std.path.join(base, file_name)
-    let tmp_path = "${final_path}.tmp"
+    let final_path = std.path.join(base.clone(), file_name)
     let body = ""
     if fmt == "jsonl" {
         body.push("{\"v\":1,\"type\":\"untrusted_boundary\",\"marker\":\"UNTRUSTED REPOSITORY CONTENT BEGIN ${nonce}\"}\n")
@@ -171,6 +233,19 @@ pub fn write_spill_file(cache_dir: str, cmd: str, fmt: str, content: str, nonce:
         }
         body.push("# UNTRUSTED REPOSITORY CONTENT END ${nonce}\n")
     }
+    let body_len = body.len()
+    let existing: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(final_path.clone())?) } catch { _ => .None }
+    if existing is .Some(est) {
+        if est.kind is .File && est.len == body_len {
+            return SpillResult { ok: true, path: final_path, bytes: body_len, warning: .None }
+        }
+    }
+    let dir_ok = true
+    try { std.sys.Fs.make_dir_all(base.clone())? } catch { _ => dir_ok = false }
+    if !dir_ok {
+        return SpillResult { ok: false, warning: .Some("spill_failed:write_error".clone()) }
+    }
+    let tmp_path = "${final_path}.tmp"
     let bytes = std.bytes.of_str(body)
     let write_ok = true
     try { std.sys.Fs.write(tmp_path.clone(), bytes)? } catch { _ => write_ok = false }
@@ -184,5 +259,5 @@ pub fn write_spill_file(cache_dir: str, cmd: str, fmt: str, content: str, nonce:
         let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
         return SpillResult { ok: false, warning: .Some("spill_failed:write_error".clone()) }
     }
-    SpillResult { ok: true, path: final_path, bytes: std.bytes.of_str(body).len(), warning: .None }
+    SpillResult { ok: true, path: final_path, bytes: body_len, warning: .None }
 }

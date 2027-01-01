@@ -21,7 +21,7 @@ Host: `macOS 27.3.1` (`Darwin arm64`)
 
 ## 2. Canonical Build, Test, Verify & Bench Commands
 
-All commands below were executed from a fresh `git clone` of the repository (note: the local dev working tree contains an untracked, `.gitignore`-d symlink `docs/AGENTS.md -> ../AGENTS.md` which causes `blood check` to error with `docs/AGENTS.md: is a symbolic link, and a load reads only a package's own regular files`; fresh clones do not contain `docs/` and pass cleanly).
+All commands below were executed from a fresh `git clone` of the repository (note: the local dev working tree contains an untracked, `.gitignore`-d symlink `docs/AGENTS.md -> ../AGENTS.md` which causes `blood check` to error with `docs/AGENTS.md: is a symbolic link, and a load reads only a package's own regular files`; fresh clones do not contain `docs/` and pass cleanly; resolved 2027-01-01: symlinks removed from `docs/`).
 
 | Stage | Command | Result |
 | :--- | :--- | :--- |
