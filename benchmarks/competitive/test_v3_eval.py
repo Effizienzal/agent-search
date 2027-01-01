@@ -324,7 +324,8 @@ class TestDropinShims(unittest.TestCase):
         self.assertNotIn("export function alpha()", r.stdout)
         self.assertIn("sample.ts:2:   const first = needle;", r.stdout)
         self.assertIn("sample.ts:3:   const second = needle;", r.stdout)
-        self.assertIn("#done c:true", r.stdout)
+        # Clean 0-skip/0-warning shim hits intentionally suppress #done to eliminate 1-call tax.
+        self.assertNotIn("#done", r.stdout)
 
     def test_rg_agent_call_routes_non_tty_and_extra_args(self):
         r = subprocess.run(
@@ -336,7 +337,7 @@ class TestDropinShims(unittest.TestCase):
             env=self._shim_env(AGS_AGENT_CALL="1", AGS_SHIM_EXTRA_ARGS="--no-graph"),
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "FAKE_AGS:--no-graph grep needle a.txt")
+        self.assertEqual(r.stdout.strip(), "FAKE_AGS:--no-graph grep --max-file-bytes 4194304 needle a.txt")
         self.assertIn("shim=rg mode=ags", self.log.read_text(encoding="utf-8"))
 
     def test_rg_agent_call_context_passthrough_and_c_flag(self):
@@ -349,7 +350,7 @@ class TestDropinShims(unittest.TestCase):
             env=self._shim_env(AGS_AGENT_CALL="1"),
         )
         self.assertEqual(r_c.returncode, 0, r_c.stderr)
-        self.assertEqual(r_c.stdout.strip(), "FAKE_AGS:grep -C 1 needle a.txt")
+        self.assertEqual(r_c.stdout.strip(), "FAKE_AGS:grep --max-file-bytes 4194304 -C 1 needle a.txt")
 
     def test_rg_agent_call_passthrough_machine_flag_and_env(self):
         self.assertIsNotNone(self.real_rg, "real rg required")
@@ -411,7 +412,7 @@ class TestDropinShims(unittest.TestCase):
             env=self._shim_env(AGS_AGENT_CALL="1", AGS_SHIM_EXTRA_ARGS="--no-graph"),
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "FAKE_AGS:--no-graph glob *a*")
+        self.assertEqual(r.stdout.strip(), "FAKE_AGS:--no-graph glob --format text *a*")
         self.assertIn("shim=fd mode=ags", self.log.read_text(encoding="utf-8"))
 
     def test_dropin_shims_parser_and_trial_record(self):
@@ -468,6 +469,108 @@ class TestDropinShims(unittest.TestCase):
         self.assertEqual(env_1a, {"PATH": str(shim_1a)})
         self.assertEqual(list(shim_1a.iterdir()), [])
         self.assertFalse(real_1a.exists())
+
+
+class TestEvalHarnessFixes(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_shared_card_byte_identical_and_overhead_billing(self):
+        shared = HERE / "cards" / "arm_shared.md"
+        base = HERE / "cards" / "arm_1a.md"
+        self.assertTrue(shared.exists())
+        self.assertEqual(shared.read_bytes(), base.read_bytes())
+        parser = runner._build_parser()
+        default_args = parser.parse_args([])
+        shared_args = parser.parse_args(["--shared-card"])
+        self.assertFalse(default_args.shared_card)
+        self.assertTrue(shared_args.shared_card)
+        self.assertEqual(runner.plugin_overhead_tokens_for("arm_2", shared_args), 0)
+        self.assertEqual(runner.plugin_overhead_tokens_for("arm_1a", shared_args), 0)
+        arm2_bytes = (HERE / "cards" / "arm_2.md").stat().st_size
+        base_bytes = base.stat().st_size
+        expected = max(0, (arm2_bytes - base_bytes + 3) // 4)
+        self.assertEqual(runner.plugin_overhead_tokens_for("arm_2", default_args), expected)
+        tele = {"cost_usd": 0.0, "provider_input_tokens": 100,
+                "provider_output_tokens": 20, "provider_reasoning_tokens": 0,
+                "total_model_tokens": 120, "first_executions": 1,
+                "retries": 0, "ags_call_ratio": 0.0, "final_text": ""}
+        graded = {"pass": True, "oracle_score": 1.0, "secret_leaked": False,
+                  "false_exact_claim": False, "reason": ""}
+        task = {"task_id": "V3-S1-01", "stratum": "S1", "repo_id": "r0"}
+        rec = runner._trial_record(task, "arm_2", default_args, tele, graded, 50,
+                                   git_sha="abc", blood_lock_sha256="lock",
+                                   index_timed_out=True, index_rc=None,
+                                   index_error="timeout after 120s",
+                                   graph_index_ms=120000)
+        self.assertEqual(rec["plugin_overhead_tokens"], expected)
+        self.assertEqual(rec["provider_input_tokens"], 100 + expected)
+        self.assertEqual(rec["total_model_tokens"], 120 + expected)
+        self.assertEqual(rec["git_sha"], "abc")
+        self.assertEqual(rec["blood_lock_sha256"], "lock")
+        self.assertTrue(rec["index_timed_out"])
+        self.assertEqual(rec["index_error"], "timeout after 120s")
+        rec_shared = runner._trial_record(task, "arm_2", shared_args, tele, graded, 50)
+        self.assertEqual(rec_shared["plugin_overhead_tokens"], 0)
+        self.assertEqual(rec_shared["provider_input_tokens"], 100)
+        self.assertEqual(rec_shared["total_model_tokens"], 120)
+
+    def test_exec_log_wrap_provenance_and_aggregation(self):
+        shim_dir = self.tmp / "shim"
+        shim_dir.mkdir()
+        fake = self.tmp / "fake_cli"
+        fake.write_text("#!/bin/sh\necho hello $1\nexit 3\n", encoding="utf-8")
+        fake.chmod(0o755)
+        log = self.tmp / "exec_log.jsonl"
+        wrapped = runner.exec_log_wrap(
+            shim_dir, "ags", fake, log, git_sha="deadbeef",
+            binary_sha256="binhash", blood_lock_sha256="lockhash",
+            env_flags={"AGS_X": "1"})
+        r = subprocess.run([str(wrapped), "read", "a.ts"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("hello read", r.stdout)
+        lines = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 1)
+        rec = lines[0]
+        for key in ("cmd", "args", "rc", "elapsed_ms", "stdout_bytes",
+                    "stderr_bytes", "git_sha", "binary_sha256",
+                    "blood_lock_sha256", "env_flags"):
+            self.assertIn(key, rec)
+        self.assertEqual(rec["cmd"], "ags")
+        self.assertEqual(rec["args"], ["read", "a.ts"])
+        self.assertEqual(rec["rc"], 3)
+        self.assertEqual(rec["stdout_bytes"], len("hello read\n"))
+        self.assertEqual(rec["git_sha"], "deadbeef")
+        self.assertEqual(rec["binary_sha256"], "binhash")
+        self.assertEqual(rec["blood_lock_sha256"], "lockhash")
+        self.assertEqual(rec["env_flags"]["AGS_X"], "1")
+
+    def test_record_regression_revert_ledger(self):
+        baseline = {"bootstrap": {"strata": {"S1": {"point": 1.0, "solved": 10},
+                                             "S2": {"point": 1.0, "solved": 8}}}}
+        cand_ok = {"bootstrap": {"strata": {"S1": {"point": 1.05, "solved": 10},
+                                            "S2": {"point": 0.9, "solved": 8}}}}
+        ledger = self.tmp / "history" / "reverts.jsonl"
+        self.assertEqual(runner.record_regression_revert(
+            baseline, cand_ok, "sha1", 1.25, ledger_path=ledger), [])
+        self.assertFalse(ledger.exists())
+        cand_reg = {"bootstrap": {"strata": {"S1": {"point": 1.25, "solved": 10},
+                                             "S2": {"point": 1.0, "solved": 6}}}}
+        entries = runner.record_regression_revert(
+            baseline, cand_reg, "sha2", 2.5, ledger_path=ledger)
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(ledger.exists())
+        lines = [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 2)
+        for rec in lines:
+            for key in ("ts", "sha", "failing_gate", "metric_delta", "spend_usd"):
+                self.assertIn(key, rec)
+        self.assertEqual({r["failing_gate"] for r in lines},
+                         {"relative_cps", "pass_at_1"})
 
 
 if __name__ == "__main__":

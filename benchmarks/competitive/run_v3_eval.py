@@ -29,8 +29,165 @@ import telemetry as telemetry_mod  # noqa: E402
 
 REPO_ROOT = HERE.parent.parent
 DEFAULT_MODEL = "vercel/deepseek/deepseek-v4.1-flash#low"
-DROPIN_SAFE_SHELL_TOOLS = ("ls", "sed", "head", "tail", "nl", "wc", "du", "cat")
-DROPIN_SHIM_NAMES = ("rg", "fd")
+DROPIN_SAFE_SHELL_TOOLS = ("ls", "head", "tail", "nl", "wc", "du")
+DROPIN_SHIM_NAMES = ("rg", "fd", "sed", "cat")
+
+
+def _card_path_for_arm(arm: str, args: argparse.Namespace) -> Path:
+    if bool(getattr(args, "shared_card", False)):
+        return HERE / "cards" / "arm_shared.md"
+    return HERE / "cards" / f"{arm}.md"
+
+
+def plugin_overhead_tokens_for(arm: str, args: argparse.Namespace) -> int:
+    """Billing correction: card bytes beyond arm_1a baseline, ceil(bytes/4)."""
+    if bool(getattr(args, "shared_card", False)):
+        return 0
+    base = HERE / "cards" / "arm_1a.md"
+    card = HERE / "cards" / f"{arm}.md"
+    try:
+        base_bytes = len(base.read_bytes())
+    except OSError:
+        base_bytes = 0
+    try:
+        arm_bytes = len(card.read_bytes())
+    except OSError:
+        arm_bytes = 0
+    return max(0, (arm_bytes - base_bytes + 3) // 4)
+
+
+def exec_log_wrap(shim_dir: Path, name: str, target: str | Path,
+                  log_path: str | Path, *,
+                  git_sha: str | None = None,
+                  binary_sha256: str | None = None,
+                  blood_lock_sha256: str | None = None,
+                  env_flags: dict[str, Any] | None = None,
+                  python_bin: str | None = None) -> Path:
+    """Wrap a CLI binary so every invocation appends a provenance JSONL line."""
+    shim_dir = Path(shim_dir)
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path = Path(target)
+    try:
+        resolved = str(target_path.resolve())
+    except OSError:
+        resolved = str(target_path)
+    if binary_sha256 is None:
+        binary_sha256 = run_suite._sha256_file(Path(resolved))
+    dest = shim_dir / name
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    py = python_bin or sys.executable
+    base = {
+        "cmd": name, "git_sha": git_sha, "binary_sha256": binary_sha256,
+        "blood_lock_sha256": blood_lock_sha256,
+        "env_flags": dict(env_flags or {}),
+    }
+    strip_self_path = name in DROPIN_SHIM_NAMES
+    shim_dir_str = str(shim_dir.resolve()) if shim_dir.exists() else str(shim_dir)
+    script = (
+        f"#!{py}\n"
+        "import json, os, subprocess, sys, time\n"
+        f"TARGET = {resolved!r}\n"
+        f"LOG = {str(log_path)!r}\n"
+        f"BASE = {base!r}\n"
+        f"STRIP_DIR = {shim_dir_str!r} if {strip_self_path!r} else None\n"
+        "args = sys.argv[1:]\n"
+        "child_env = dict(os.environ)\n"
+        "if STRIP_DIR:\n"
+        "    parts = [p for p in child_env.get('PATH', '').split(os.pathsep) if p and os.path.realpath(p) != os.path.realpath(STRIP_DIR)]\n"
+        "    child_env['PATH'] = os.pathsep.join(parts)\n"
+        "t0 = time.monotonic()\n"
+        "try:\n"
+        "    proc = subprocess.run([TARGET, *args], env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+        "    rc = proc.returncode\n"
+        "    out, err = proc.stdout or b'', proc.stderr or b''\n"
+        "except Exception as exc:\n"
+        "    rc = 127\n"
+        "    out, err = b'', (type(exc).__name__ + ': ' + str(exc)).encode()\n"
+        "elapsed_ms = int((time.monotonic() - t0) * 1000)\n"
+        "env_flags = dict(BASE.get('env_flags') or {})\n"
+        "for k, v in os.environ.items():\n"
+        "    if k.startswith('AGS_'):\n"
+        "        env_flags[k] = v\n"
+        "rec = {'cmd': BASE.get('cmd'), 'args': args, 'rc': rc,\n"
+        "       'elapsed_ms': elapsed_ms,\n"
+        "       'stdout_bytes': len(out), 'stderr_bytes': len(err),\n"
+        "       'git_sha': BASE.get('git_sha'),\n"
+        "       'binary_sha256': BASE.get('binary_sha256'),\n"
+        "       'blood_lock_sha256': BASE.get('blood_lock_sha256'),\n"
+        "       'env_flags': env_flags}\n"
+        "try:\n"
+        "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps(rec, ensure_ascii=False) + '\\n')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "if out:\n"
+        "    sys.stdout.buffer.write(out)\n"
+        "if err:\n"
+        "    sys.stderr.buffer.write(err)\n"
+        "sys.stdout.buffer.flush()\n"
+        "sys.stderr.buffer.flush()\n"
+        "sys.exit(rc if isinstance(rc, int) else 1)\n"
+    )
+    dest.write_text(script, encoding="utf-8")
+    dest.chmod(0o755)
+    return dest
+
+
+def wrap_shim_dir_logging(shim_dir: Path, log_path: str | Path, *,
+                          git_sha: str | None = None,
+                          ags_sha256: str | None = None,
+                          blood_lock_sha256: str | None = None,
+                          env_flags: dict[str, Any] | None = None,
+                          python_bin: str | None = None) -> list[Path]:
+    """Move existing shim entries aside and wrap every CLI entry with exec_log_wrap."""
+    shim_dir = Path(shim_dir)
+    wrapped_dir = shim_dir / ".wrapped"
+    wrapped_dir.mkdir(parents=True, exist_ok=True)
+    wrapped: list[Path] = []
+    for entry in sorted(shim_dir.iterdir()):
+        if entry.name == ".wrapped":
+            continue
+        if not (entry.is_file() or entry.is_symlink()):
+            continue
+        target = wrapped_dir / entry.name
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        try:
+            shutil.move(str(entry), str(target))
+        except OSError:
+            continue
+        bsha = ags_sha256 if entry.name == "ags" and ags_sha256 else None
+        wrapped.append(exec_log_wrap(
+            shim_dir, entry.name, target, log_path,
+            git_sha=git_sha, binary_sha256=bsha,
+            blood_lock_sha256=blood_lock_sha256, env_flags=env_flags,
+            python_bin=python_bin,
+        ))
+    return wrapped
+
+
+def _read_exec_log(path: Path) -> list[dict]:
+    out: list[dict] = []
+    if not path.exists():
+        return out
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
 
 
 def _find_real_binary(name: str, exclude_dir: Path) -> str | None:
@@ -166,7 +323,19 @@ def _trial_record(task: dict, arm: str, args: argparse.Namespace,
                   telemetry: dict, graded: dict, wall_ms: int, *,
                   timed_out: bool = False, reason: str | None = None,
                   graph_index_ms: int | None = None,
-                  ags_sha256: str | None = None) -> dict:
+                  ags_sha256: str | None = None,
+                  git_sha: str | None = None,
+                  blood_lock_sha256: str | None = None,
+                  index_timed_out: bool = False,
+                  index_rc: int | None = None,
+                  index_error: str | None = None,
+                  plugin_overhead_tokens: int | None = None) -> dict:
+    if plugin_overhead_tokens is None:
+        plugin_overhead_tokens = plugin_overhead_tokens_for(arm, args)
+    base_input_tokens = int(telemetry.get("provider_input_tokens", 0) or 0)
+    base_total_tokens = int(telemetry.get("total_model_tokens", 0) or 0)
+    billed_input = base_input_tokens + int(plugin_overhead_tokens)
+    billed_total = base_total_tokens + int(plugin_overhead_tokens)
     return {
         "task_id": task.get("task_id"), "stratum": task.get("stratum"),
         "repo_id": task.get("repo_id"), "arm": arm,
@@ -176,10 +345,11 @@ def _trial_record(task: dict, arm: str, args: argparse.Namespace,
         "secret_leaked": bool(graded.get("secret_leaked", False)),
         "false_exact_claim": bool(graded.get("false_exact_claim", False)),
         "cost_usd": float(telemetry.get("cost_usd", 0.0)),
-        "provider_input_tokens": telemetry.get("provider_input_tokens", 0),
+        "provider_input_tokens": billed_input,
         "provider_output_tokens": telemetry.get("provider_output_tokens", 0),
         "provider_reasoning_tokens": telemetry.get("provider_reasoning_tokens", 0),
-        "total_model_tokens": telemetry.get("total_model_tokens", 0),
+        "total_model_tokens": billed_total,
+        "plugin_overhead_tokens": int(plugin_overhead_tokens),
         "first_executions": telemetry.get("first_executions", 0),
         "retries": telemetry.get("retries", 0),
         "ags_call_ratio": telemetry.get("ags_call_ratio", 0.0),
@@ -190,13 +360,24 @@ def _trial_record(task: dict, arm: str, args: argparse.Namespace,
         "feature_flags": dict(getattr(args, "env_dict", {}) or {}),
         "dropin_shims": bool(getattr(args, "dropin_shims", True)),
         "ags_sha256": ags_sha256,
+        "git_sha": git_sha,
+        "blood_lock_sha256": blood_lock_sha256,
         "graph_index_ms": graph_index_ms,
+        "index_timed_out": bool(index_timed_out),
+        "index_rc": index_rc,
+        "index_error": index_error,
     }
 
 
 def _failure(task: dict, arm: str, args: argparse.Namespace, reason: str,
              wall_ms: int = 0, timed_out: bool = False,
-             ags_sha256: str | None = None) -> dict:
+             ags_sha256: str | None = None,
+             git_sha: str | None = None,
+             blood_lock_sha256: str | None = None,
+             graph_index_ms: int | None = None,
+             index_timed_out: bool = False,
+             index_rc: int | None = None,
+             index_error: str | None = None) -> dict:
     empty = {
         "cost_usd": 0.0, "provider_input_tokens": 0, "provider_output_tokens": 0,
         "provider_reasoning_tokens": 0, "total_model_tokens": 0,
@@ -206,7 +387,11 @@ def _failure(task: dict, arm: str, args: argparse.Namespace, reason: str,
     graded = {"pass": False, "oracle_score": 0.0, "secret_leaked": False,
               "false_exact_claim": False, "reason": reason}
     return _trial_record(task, arm, args, empty, graded, wall_ms,
-                         timed_out=timed_out, reason=reason, ags_sha256=ags_sha256)
+                         timed_out=timed_out, reason=reason, ags_sha256=ags_sha256,
+                         git_sha=git_sha, blood_lock_sha256=blood_lock_sha256,
+                         graph_index_ms=graph_index_ms,
+                         index_timed_out=index_timed_out, index_rc=index_rc,
+                         index_error=index_error)
 
 
 def _run_trial_v3(task: dict, arm: str, args: argparse.Namespace, oracle: dict,
@@ -216,7 +401,9 @@ def _run_trial_v3(task: dict, arm: str, args: argparse.Namespace, oracle: dict,
         src_repo = (Path.cwd() / src_repo).resolve()
     if not src_repo.is_dir():
         return _failure(task, arm, args, f"missing repo: {src_repo}",
-                        ags_sha256=runtime.get("ags_sha256"))
+                        ags_sha256=runtime.get("ags_sha256"),
+                        git_sha=runtime.get("git_sha"),
+                        blood_lock_sha256=runtime.get("blood_lock_sha256"))
     tmp_root = Path(tempfile.mkdtemp(prefix=f"ags_v3_{task['task_id']}_{arm}_"))
     try:
         worktree = tmp_root / "repo"
@@ -227,7 +414,9 @@ def _run_trial_v3(task: dict, arm: str, args: argparse.Namespace, oracle: dict,
             if actual and actual.strip() != expected:
                 return _failure(task, arm, args,
                                 f"repo_commit mismatch: {actual.strip()} != {expected}",
-                                ags_sha256=runtime.get("ags_sha256"))
+                                ags_sha256=runtime.get("ags_sha256"),
+                        git_sha=runtime.get("git_sha"),
+                        blood_lock_sha256=runtime.get("blood_lock_sha256"))
         if not _is_history_task(task):
             git_dir = worktree / ".git"
             if git_dir.exists():
@@ -243,30 +432,73 @@ def _run_trial_v3(task: dict, arm: str, args: argparse.Namespace, oracle: dict,
             runtime.get("python3_bin") or sys.executable,
             HERE / "lsp_tool.py",
         )
-        run_suite._write_trial_config(xdg_config, task, arm, config)
+        run_suite._write_trial_config(
+            xdg_config, task, arm, config,
+            card_path=_card_path_for_arm(arm, args) if bool(getattr(args, "shared_card", False)) else None,
+        )
         env = run_suite._base_env(xdg_config, xdg_cache, shim_dir)
         if bool(getattr(args, "dropin_shims", True)) and arm in ("arm_2", "arm_3"):
             _configure_dropin_shims(arm, shim_dir, tmp_root / "real_bin", ags_path, env)
         env.update(getattr(args, "env_dict", {}) or {})
         cmd = runtime["command"](task["prompt"])
+        provenance = {
+            "git_sha": runtime.get("git_sha"),
+            "ags_sha256": runtime.get("ags_sha256"),
+            "blood_lock_sha256": runtime.get("blood_lock_sha256"),
+            "env_flags": dict(getattr(args, "env_dict", {}) or {}),
+        }
+        exec_log_path = tmp_root / "exec_log.jsonl"
+        wrap_shim_dir_logging(
+            shim_dir, exec_log_path,
+            git_sha=provenance["git_sha"],
+            ags_sha256=provenance["ags_sha256"],
+            blood_lock_sha256=provenance["blood_lock_sha256"],
+            env_flags=provenance["env_flags"],
+            python_bin=runtime.get("python3_bin") or sys.executable,
+        )
         graph_index_ms = None
+        index_timed_out = False
+        index_rc: int | None = None
+        index_error: str | None = None
         if arm == "arm_3" and ags_path and task.get("graph_index_langs"):
             g0 = time.monotonic()
             try:
                 cache_env = dict(env)
                 cache_env["XDG_CACHE_HOME"] = str(xdg_cache)
                 cache_env["XDG_CONFIG_HOME"] = str(xdg_config)
-                subprocess.run([str(ags_path), "graph", "index"], cwd=str(worktree),
-                               env=cache_env, capture_output=True, timeout=120)
-            except Exception:
-                pass
+                idx_bin = shim_dir / "ags"
+                if not idx_bin.exists():
+                    idx_bin = Path(ags_path)
+                idx_proc = subprocess.run([str(idx_bin), "graph", "index"],
+                                          cwd=str(worktree), env=cache_env,
+                                          capture_output=True, timeout=120)
+                index_rc = idx_proc.returncode
+                if index_rc != 0:
+                    idx_err = idx_proc.stderr or b""
+                    if isinstance(idx_err, bytes):
+                        idx_err = idx_err.decode("utf-8", "replace")
+                    index_error = f"rc={index_rc}" + (f": {idx_err.strip()[:200]}" if idx_err.strip() else "")
+            except subprocess.TimeoutExpired:
+                index_timed_out = True
+                index_error = "timeout after 120s"
+            except Exception as exc:
+                index_error = f"{type(exc).__name__}: {exc}"
             graph_index_ms = int((time.monotonic() - g0) * 1000)
+        graph_extra_ms = int(graph_index_ms or 0)
         rc, out, err, timed_out, wall_ms = run_suite._run_opencode(
             cmd, worktree, env, args.timeout)
         if timed_out:
-            return _failure(task, arm, args, f"timeout after {args.timeout}s",
-                            wall_ms=args.timeout * 1000, timed_out=True,
-                            ags_sha256=runtime.get("ags_sha256"))
+            rec = _failure(task, arm, args, f"timeout after {args.timeout}s",
+                            wall_ms=args.timeout * 1000 + graph_extra_ms,
+                            timed_out=True,
+                            ags_sha256=runtime.get("ags_sha256"),
+                            git_sha=runtime.get("git_sha"),
+                            blood_lock_sha256=runtime.get("blood_lock_sha256"),
+                            graph_index_ms=graph_index_ms,
+                            index_timed_out=index_timed_out, index_rc=index_rc,
+                            index_error=index_error)
+            rec["_exec_log"] = _read_exec_log(exec_log_path)
+            return rec
         events: list[dict] = []
         for line in out.splitlines():
             s = line.strip()
@@ -281,8 +513,16 @@ def _run_trial_v3(task: dict, arm: str, args: argparse.Namespace, oracle: dict,
         if rc not in (0, None) and not events:
             detail = (err or out or "").strip().splitlines()
             msg = detail[-1][:200] if detail else f"rc={rc}"
-            return _failure(task, arm, args, f"crash rc={rc}: {msg}",
-                            wall_ms=wall_ms, ags_sha256=runtime.get("ags_sha256"))
+            rec = _failure(task, arm, args, f"crash rc={rc}: {msg}",
+                            wall_ms=wall_ms + graph_extra_ms,
+                            ags_sha256=runtime.get("ags_sha256"),
+                            git_sha=runtime.get("git_sha"),
+                            blood_lock_sha256=runtime.get("blood_lock_sha256"),
+                            graph_index_ms=graph_index_ms,
+                            index_timed_out=index_timed_out, index_rc=index_rc,
+                            index_error=index_error)
+            rec["_exec_log"] = _read_exec_log(exec_log_path)
+            return rec
         trial_id = f"{task['task_id']}__{arm}__v3__r1"
         telemetry = run_suite.parse_telemetry(events, trial_id=trial_id)
         if args.provider == "codex" and not telemetry.get("final_text"):
@@ -294,9 +534,16 @@ def _run_trial_v3(task: dict, arm: str, args: argparse.Namespace, oracle: dict,
         except Exception as exc:
             graded = {"pass": False, "oracle_score": 0.0, "secret_leaked": False,
                       "false_exact_claim": False, "reason": f"grade_error: {exc}"}
-        return _trial_record(task, arm, args, telemetry, graded, wall_ms,
+        rec = _trial_record(task, arm, args, telemetry, graded,
+                             wall_ms + graph_extra_ms,
                              graph_index_ms=graph_index_ms,
-                             ags_sha256=runtime.get("ags_sha256"))
+                             ags_sha256=runtime.get("ags_sha256"),
+                             git_sha=runtime.get("git_sha"),
+                             blood_lock_sha256=runtime.get("blood_lock_sha256"),
+                             index_timed_out=index_timed_out, index_rc=index_rc,
+                             index_error=index_error)
+        rec["_exec_log"] = _read_exec_log(exec_log_path)
+        return rec
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -581,6 +828,87 @@ def print_markdown(summary: dict) -> None:
     print(f"VERDICT: {summary['verdict']} ({summary.get('verdict_basis','')})")
 
 
+def _stratum_stats(summary: dict) -> dict[str, dict]:
+    """Extract per-stratum relative_cps and solved/pass@1 from a summary."""
+    out: dict[str, dict] = {}
+    strata = summary.get("strata") if isinstance(summary.get("strata"), dict) else {}
+    boot_strata = ((summary.get("bootstrap") or {}).get("strata")
+                   if isinstance(summary.get("bootstrap"), dict) else {})
+    boot_strata = boot_strata if isinstance(boot_strata, dict) else {}
+    keys = set(strata.keys()) | set(boot_strata.keys())
+    for s in keys:
+        entry: dict[str, Any] = {}
+        st = strata.get(s) if isinstance(strata.get(s), dict) else {}
+        bs = boot_strata.get(s) if isinstance(boot_strata.get(s), dict) else {}
+        rel = st.get("relative_cps", bs.get("point", bs.get("relative_cps")))
+        if rel is None and st.get("point") is not None:
+            rel = st.get("point")
+        if rel is not None:
+            entry["relative_cps"] = float(rel)
+        for source in (st, bs):
+            if source.get("solved") is not None:
+                entry["solved"] = float(source["solved"])
+                break
+        if "solved" not in entry:
+            for k in ("pass_at_1", "pass_rate"):
+                if st.get(k) is not None and st.get("trials") is not None:
+                    entry["solved"] = float(st[k]) * float(st["trials"])
+                    break
+        if "solved" not in entry and st.get("pass_at_1") is not None:
+            entry["pass_at_1"] = float(st["pass_at_1"])
+        if "solved" not in entry and bs.get("solved") is not None:
+            entry["solved"] = float(bs["solved"])
+        out[str(s)] = entry
+    return out
+
+
+def record_regression_revert(baseline_summary: dict, cand_summary: dict,
+                             sha: str, spend_usd: float,
+                             ledger_path: str | Path = "benchmarks/history/reverts.jsonl") -> list[dict]:
+    """Log a revert ledger entry when any stratum regresses >10% rel_CPS or loses >1 solved task."""
+    base_stats = _stratum_stats(baseline_summary or {})
+    cand_stats = _stratum_stats(cand_summary or {})
+    entries: list[dict] = []
+    for stratum in sorted(set(base_stats) & set(cand_stats)):
+        b = base_stats[stratum]
+        c = cand_stats[stratum]
+        gates: list[str] = []
+        delta: dict[str, Any] = {"stratum": stratum}
+        if b.get("relative_cps") is not None and c.get("relative_cps") is not None:
+            br, cr = float(b["relative_cps"]), float(c["relative_cps"])
+            if br > 0 and cr > br * 1.10:
+                gates.append("relative_cps")
+                delta["baseline_relative_cps"] = br
+                delta["candidate_relative_cps"] = cr
+                delta["relative_pct_increase"] = (cr / br - 1.0) * 100.0
+            elif br == 0 and cr > 0:
+                gates.append("relative_cps")
+                delta["baseline_relative_cps"] = br
+                delta["candidate_relative_cps"] = cr
+        b_solved, c_solved = b.get("solved"), c.get("solved")
+        if b_solved is not None and c_solved is not None:
+            drop = float(b_solved) - float(c_solved)
+            if drop > 1.0:
+                gates.append("pass_at_1")
+                delta["baseline_solved"] = float(b_solved)
+                delta["candidate_solved"] = float(c_solved)
+                delta["solved_drop"] = drop
+        if gates:
+            rec = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "sha": sha, "failing_gate": "+".join(gates),
+                "metric_delta": delta, "spend_usd": float(spend_usd),
+            }
+            entries.append(rec)
+    if entries:
+        lp = Path(ledger_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with lp.open("a", encoding="utf-8") as fh:
+            for rec in entries:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return entries
+
+
 def _load_jsonl(path: Path) -> list[dict]:
     out: list[dict] = []
     if not path.exists():
@@ -617,7 +945,11 @@ def _prepare_runtime(args: argparse.Namespace) -> dict | None:
         bin_abs = str(Path(bin_path).resolve())
         def cmd(prompt: str) -> list[str]:
             return run_suite._opencode_command(bin_abs, args.model, prompt)
+    git_sha = run_suite._run_text(
+        ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, timeout=10).strip() or None
+    blood_lock_sha = run_suite._sha256_file(REPO_ROOT / "blood.lock")
     return {"ags_path": ags_path, "ags_sha256": ags_sha,
+            "git_sha": git_sha, "blood_lock_sha256": blood_lock_sha,
             "python3_bin": python3_bin, "bin": bin_path, "command": cmd}
 
 
@@ -643,6 +975,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Route rg/fd through drop-in tools/shims for arm_2/arm_3 (default)")
     p.add_argument("--no-dropin-shims", dest="dropin_shims", action="store_false",
                    help="Disable drop-in shims for arm_2/arm_3")
+    p.add_argument("--shared-card", action="store_true", default=False,
+                   help="All arms use cards/arm_shared.md (zero card overhead)")
     p.add_argument("--env", action="append", default=[],
                    help="KEY=VAL passed to trials; repeatable")
     p.add_argument("--analyze-only", default=None,
@@ -713,10 +1047,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.arm3_on_graph:
         arms_needed.add("arm_3")
     for arm in sorted(arms_needed):
-        cp = HERE / "cards" / f"{arm}.md"
+        cp = _card_path_for_arm(arm, args)
         if not cp.exists():
             print(f"ERROR: missing card {cp}", file=sys.stderr)
             return 2
+    if args.shared_card and not (HERE / "cards" / "arm_shared.md").exists():
+        print("ERROR: missing shared card", file=sys.stderr)
+        return 2
 
     schedule = build_schedule(tasks, arms=arms, arm3_on_graph=args.arm3_on_graph,
                               max_arm3=args.max_arm3)
@@ -730,14 +1067,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.max_spend_usd is None:
+        assert len(records) == len(schedule), (
+            f"incomplete run without spend cap: {len(records)} != {len(schedule)}")
+        stopped_early = False
+    else:
+        stopped_early = len(records) < len(schedule)
     trials_path = out_dir / "trials.jsonl"
+    calls_path = out_dir / "tool_calls.jsonl"
     total_spend = 0.0
+    all_exec_logs: list[dict] = []
     with trials_path.open("w", encoding="utf-8") as fh:
         for rec in records:
             total_spend += float(rec.get("cost_usd") or 0.0)
+            exec_logs = rec.pop("_exec_log", []) or []
+            for line in exec_logs:
+                entry = dict(line)
+                entry.setdefault("task_id", rec.get("task_id"))
+                entry.setdefault("arm", rec.get("arm"))
+                all_exec_logs.append(entry)
+            rec["stopped_early"] = stopped_early
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with calls_path.open("w", encoding="utf-8") as cfh:
+        for entry in all_exec_logs:
+            cfh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     print(f"Wrote {len(records)} records to {trials_path} total_spend=${total_spend:.6f}")
     summary = analyze_trials(records)
+    summary["stopped_early"] = stopped_early
+    summary["plugin_overhead_tokens"] = sum(
+        int(r.get("plugin_overhead_tokens") or 0) for r in records)
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print_markdown(summary)

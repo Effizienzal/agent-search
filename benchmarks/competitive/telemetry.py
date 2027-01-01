@@ -363,6 +363,12 @@ def extract_tool_calls(events: list[dict[str, Any]], trial_id: str) -> list[dict
         exit_code = _detect_exit_code(state, part, ev, status, output, stderr)
         truncated, trunc_trigger = _detect_truncation(output, stderr, state)
         error_tax = _classify_error(norm_tool, args_flags, status, exit_code, output, stderr, truncated)
+        combined_out = f"{stderr}\n{output}" if stderr else output
+        timed_out = bool(
+            status.lower() in ("timeout", "timed_out")
+            or error_tax in ("TIMEOUT", "PARSE_TIMEOUT")
+            or re.search(r"\b(?:timed out|timeout expired|timeout after)\b", combined_out, re.IGNORECASE)
+        )
         latency_ms = _extract_latency_ms(state, part, ev)
         rss_mb = _extract_rss_mb(state, part, ev)
 
@@ -373,6 +379,7 @@ def extract_tool_calls(events: list[dict[str, Any]], trial_id: str) -> list[dict
             "raw_tool": raw_tool,
             "args_flags": args_flags,
             "exit_code": exit_code,
+            "timed_out": timed_out,
             "latency_ms": latency_ms,
             "stdout_bytes": len(output.encode("utf-8", errors="replace")),
             "stderr_bytes": len(stderr.encode("utf-8", errors="replace")),
@@ -411,6 +418,8 @@ def extract_tool_calls(events: list[dict[str, Any]], trial_id: str) -> list[dict
 
     def _is_defective(r: dict[str, Any]) -> bool:
         if r["exit_code"] is not None and r["exit_code"] != 0:
+            return True
+        if r.get("timed_out"):
             return True
         if r["truncated"]:
             return True
@@ -460,6 +469,7 @@ def public_call_record(rec: dict[str, Any]) -> dict[str, Any]:
         "tool": rec["tool"],
         "args_flags": rec["args_flags"],
         "exit_code": rec["exit_code"],
+        "timed_out": bool(rec.get("timed_out", False)),
         "latency_ms": rec["latency_ms"],
         "stdout_bytes": rec["stdout_bytes"],
         "stderr_bytes": rec["stderr_bytes"],

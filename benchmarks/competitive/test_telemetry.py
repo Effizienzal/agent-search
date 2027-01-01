@@ -278,5 +278,49 @@ class TestV2SchemaAndExcessDecomposition(unittest.TestCase):
         self.assertEqual(rep["proposed_unit_order"][0], "Unit 2 (Output caps)")
 
 
+class TestUniformExitCodeAndTimeout(unittest.TestCase):
+    def test_uniform_exit_code_retry_symmetry(self) -> None:
+        """arm_1a shell nonzero and arm_2 ags nonzero are retried symmetrically by exit code."""
+        arm1a_events = [
+            _tool_event("c1", "shell", {"command": "rg missing src/"},
+                         "", exit_code=1, stderr=""),
+            _step_finish(300, 30),
+            _tool_event("c2", "shell", {"command": "rg missing src/lib/"},
+                         "src/lib/a.ts:1:hit", exit_code=0),
+            _step_finish(300, 30),
+        ]
+        arm2_events = [
+            _tool_event("c1", "shell", {"command": "ags grep missing src"},
+                         "no matches", exit_code=1),
+            _step_finish(300, 30),
+            _tool_event("c2", "shell", {"command": "ags grep missing src -F"},
+                         "@src/lib/a.ts:1\n=hit\n#done tr:false", exit_code=0),
+            _step_finish(300, 30),
+        ]
+        t1 = run_suite.parse_telemetry(arm1a_events, trial_id="T1__arm_1a__r1")
+        t2 = run_suite.parse_telemetry(arm2_events, trial_id="T1__arm_2__r1")
+        self.assertEqual(t1["retries"], 1)
+        self.assertEqual(t2["retries"], 1)
+        self.assertEqual(t1["exit_code_retries"], 1)
+        self.assertEqual(t2["exit_code_retries"], 1)
+        self.assertEqual(t1["timeout_retries"], 0)
+        self.assertEqual(t2["timeout_retries"], 0)
+
+    def test_timeout_counted_and_defective(self) -> None:
+        events = [
+            _tool_event("c1", "shell", {"command": "ags grep slow src"},
+                         "", status="error", exit_code=1,
+                         stderr="timed out after 120s"),
+            _step_finish(300, 30),
+            _tool_event("c2", "shell", {"command": "ags grep slow src -F"},
+                         "@src/a.ts:1\n=x\n#done", exit_code=0),
+            _step_finish(300, 30),
+        ]
+        tel = run_suite.parse_telemetry(events, trial_id="T1__arm_2__r1")
+        self.assertTrue(tel["call_records"][0]["timed_out"])
+        self.assertEqual(tel["timeout_retries"], 1)
+        self.assertEqual(tel["retries"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

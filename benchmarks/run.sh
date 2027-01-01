@@ -45,6 +45,28 @@ root, bin_path, out_dir, warmup, runs, rss_runs = (
     int(sys.argv[6]),
 )
 
+def env_float(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+GREP_MAX_MS = env_float("GREP_MAX_MS", 6.5)
+GREP_MAX_RSS_MIB = env_float("GREP_MAX_RSS_MIB", 4.5)
+GREP_MAX_BYTES_PCT = env_float("GREP_MAX_BYTES_PCT", 55.0)
+FIND_MAX_MS = env_float("FIND_MAX_MS", 15.0)
+FIND_MAX_RSS_MIB = env_float("FIND_MAX_RSS_MIB", 8.0)
+GLOB_MAX_MS = env_float("GLOB_MAX_MS", 3.1)
+GLOB_MAX_RSS_MIB = env_float("GLOB_MAX_RSS_MIB", 2.5)
+READ_MAX_MS = env_float("READ_MAX_MS", 3.2)
+READ_MAX_RSS_MIB = env_float("READ_MAX_RSS_MIB", 2.5)
+
+def valid_metric(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -211,6 +233,54 @@ for suite_name, fn in [("simple_T1_T5", "live_results.json"), ("hard_H1_H5", "ha
             "note": "n=5 directional only; held-out >=10 tasks required for significance claims",
         }
 
+# Fail-closed gate checks: every required command must have valid latency/RSS and stay under thresholds.
+if not rg_bytes:
+    fail_reasons.append("rg_grep: missing baseline stdout_bytes")
+if grep_ratio > GREP_MAX_BYTES_PCT:
+    fail_reasons.append(f"grep_bytes_pct_of_rg={grep_ratio}% > {GREP_MAX_BYTES_PCT}%")
+
+hard_specs = [
+    ("ags_grep_loc", GREP_MAX_MS, GREP_MAX_RSS_MIB),
+    ("ags_find_concept", FIND_MAX_MS, FIND_MAX_RSS_MIB),
+    ("ags_glob", GLOB_MAX_MS, GLOB_MAX_RSS_MIB),
+    ("ags_read_exact", READ_MAX_MS, READ_MAX_RSS_MIB),
+]
+for name, max_ms, max_rss in hard_specs:
+    r = by_name.get(name)
+    if r is None:
+        fail_reasons.append(f"{name}: missing result")
+        continue
+    med = r.get("median_ms")
+    rss = r.get("peak_rss_mib")
+    if not valid_metric(med):
+        fail_reasons.append(f"{name}: unmeasured/invalid median_ms={med}")
+    elif med > max_ms:
+        fail_reasons.append(f"{name}: median_ms={med} > {max_ms}")
+    if not valid_metric(rss):
+        fail_reasons.append(f"{name}: unmeasured/invalid peak_rss_mib={rss}")
+    elif rss > max_rss:
+        fail_reasons.append(f"{name}: peak_rss_mib={rss} > {max_rss}")
+
+stretch_specs = {
+    "ags_grep_loc": (4.0, 3.5),
+    "ags_find_concept": (8.0, 6.0),
+    "ags_glob": (2.0, 2.0),
+    "ags_read_exact": (1.5, 2.0),
+}
+stretch_gates = {}
+for name, (ms_max, rss_max) in stretch_specs.items():
+    r = by_name.get(name)
+    med = r.get("median_ms") if r else None
+    rss = r.get("peak_rss_mib") if r else None
+    ok = valid_metric(med) and valid_metric(rss) and med <= ms_max and rss <= rss_max
+    stretch_gates[name] = {
+        "max_ms": ms_max,
+        "max_rss_mib": rss_max,
+        "median_ms": med,
+        "peak_rss_mib": rss,
+        "pass": bool(ok),
+    }
+
 payload = {
     "version": "1.0.3",
     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -220,11 +290,25 @@ payload = {
     "binary_bytes": os.path.getsize(bin_path),
     "os": platform.platform(),
     "arch": platform.machine(),
+    "os_arch": f"{platform.system()}/{platform.machine()}",
+    "cache_mode": "ags-warm (OS page cache warm)",
     "timer": timer_name,
     "warmup": warmup,
     "runs": runs,
     "rss_runs": max(5, rss_runs),
     "grep_bytes_pct_of_rg": grep_ratio,
+    "thresholds": {
+        "GREP_MAX_MS": GREP_MAX_MS,
+        "GREP_MAX_RSS_MIB": GREP_MAX_RSS_MIB,
+        "GREP_MAX_BYTES_PCT": GREP_MAX_BYTES_PCT,
+        "FIND_MAX_MS": FIND_MAX_MS,
+        "FIND_MAX_RSS_MIB": FIND_MAX_RSS_MIB,
+        "GLOB_MAX_MS": GLOB_MAX_MS,
+        "GLOB_MAX_RSS_MIB": GLOB_MAX_RSS_MIB,
+        "READ_MAX_MS": READ_MAX_MS,
+        "READ_MAX_RSS_MIB": READ_MAX_RSS_MIB,
+    },
+    "stretch_gates": stretch_gates,
     "results": results,
     "task_stats": stats,
     "failures": fail_reasons,
@@ -234,20 +318,23 @@ out_json = os.path.join(out_dir, "cli_results.json")
 with open(out_json, "w") as f:
     json.dump(payload, f, indent=2)
 
-# Gate checks: provenance, exit==0, non-empty outputs, grep bytes <= 55% of rg (regression ceiling)
-if rg_bytes and grep_ratio > 55.0:
-    fail_reasons.append(f"grep_bytes_pct_of_rg={grep_ratio}% > 55.0%")
-
 gate = "PASS" if not fail_reasons else "FAIL"
-g_ms = by_name.get("ags_grep_loc", {}).get("median_ms", -1)
-f_ms = by_name.get("ags_find_concept", {}).get("median_ms", -1)
-f_rss = by_name.get("ags_find_concept", {}).get("peak_rss_mib", -1)
-r_ms = by_name.get("ags_read_exact", {}).get("median_ms", -1)
-gl_ms = by_name.get("ags_glob", {}).get("median_ms", -1)
+g_ms = by_name.get("ags_grep_loc", {}).get("median_ms", None)
+g_rss = by_name.get("ags_grep_loc", {}).get("peak_rss_mib", None)
+gl_ms = by_name.get("ags_glob", {}).get("median_ms", None)
+gl_rss = by_name.get("ags_glob", {}).get("peak_rss_mib", None)
+r_ms = by_name.get("ags_read_exact", {}).get("median_ms", None)
+r_rss = by_name.get("ags_read_exact", {}).get("peak_rss_mib", None)
+f_ms = by_name.get("ags_find_concept", {}).get("median_ms", None)
+f_rss = by_name.get("ags_find_concept", {}).get("peak_rss_mib", None)
+failures_str = "; ".join(fail_reasons) if fail_reasons else "-"
 
 print(f"GATE={gate}")
 print(f"PROVENANCE=head:{payload['git_head'][:8]} sha256:{payload['binary_sha256'][:12]} timer:{timer_name}")
-print(f"CLI=grep:{g_ms}ms({grep_ratio}%rg) glob:{gl_ms}ms read:{r_ms}ms find:{f_ms}ms/{f_rss}MiB")
+print(f"CLI=grep:{g_ms}ms/{g_rss}MiB({grep_ratio}%rg) glob:{gl_ms}ms/{gl_rss}MiB read:{r_ms}ms/{r_rss}MiB find:{f_ms}ms/{f_rss}MiB")
+print(f"FAILURES={failures_str}")
+print(f"OUT={out_dir}")
+sys.exit(0 if gate == "PASS" else 1)
 if fail_reasons:
     print(f"FAILURES={'; '.join(fail_reasons)}")
 else:

@@ -263,13 +263,14 @@ def _build_config(arm: str, task: dict, shim_dir: Path, ags_path: Path | None,
     return config
 
 
-def _write_trial_config(xdg_config: Path, task: dict, arm: str, config: dict) -> None:
+def _write_trial_config(xdg_config: Path, task: dict, arm: str, config: dict,
+                        card_path: Path | None = None) -> None:
     cfg_dir = xdg_config / "opencode"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "opencode.json").write_text(
         json.dumps(config, indent=2) + "\n", encoding="utf-8"
     )
-    card = _card_path(arm, task)
+    card = card_path if card_path is not None else _card_path(arm, task)
     card_text = card.read_text(encoding="utf-8")
     (cfg_dir / "AGENTS.md").write_text(card_text, encoding="utf-8")
 
@@ -347,9 +348,6 @@ def _git_reset(repo_dir: Path) -> None:
 
 # --------------------------- Telemetry parsing ---------------------------
 
-_SHELL_ERROR_MARKERS = (
-    "error[", "tr:true", "PATTERN_COMPLEXITY", "INVALID_ARGS",
-)
 _NAV_BINARIES = {
     "ags", "rg", "fd", "sed", "head", "tail", "cat", "nl", "wc", "du",
     "git", "grep", "find", "ls", "lsp_tool", "sg",
@@ -693,6 +691,11 @@ def parse_telemetry(events: list[dict], trial_id: str = "") -> dict:
     calls = _extract_calls(events)
     call_records = _telemetry_mod.extract_tool_calls(events, trial_id)
     retries = sum(1 for c in call_records if c.get("retry_of") is not None)
+    exit_code_retries = sum(
+        1 for c in call_records
+        if c.get("exit_code") is not None and c.get("exit_code") != 0
+    )
+    timeout_retries = sum(1 for c in call_records if c.get("timed_out"))
 
     follow_up_reads = 0
     seen: dict[str, list[tuple[int, int | None]]] = {}
@@ -722,6 +725,9 @@ def parse_telemetry(events: list[dict], trial_id: str = "") -> dict:
         "first_executions": len(calls),
         "follow_up_reads": follow_up_reads,
         "retries": retries,
+        "exit_code_retries": exit_code_retries,
+        "timeout_retries": timeout_retries,
+        "timeouts": timeout_retries,
         "ags_call_ratio": _ags_ratio(calls),
         "final_text": final_text,
         "call_records": [_telemetry_mod.public_call_record(c) for c in call_records],
@@ -791,7 +797,9 @@ def _load_oracles(oracles_path: Path) -> dict:
 
 def _make_failure_record(task: dict, arm: str, cell: str, run_index: int,
                          reason: str, wall_ms: int, timed_out: bool,
-                         cache_note: str, model: str, graph_index_ms: int | None) -> dict:
+                         cache_note: str, model: str, graph_index_ms: int | None,
+                         index_timed_out: bool = False, index_rc: int | None = None,
+                         index_error: str | None = None) -> dict:
     return {
         "task_id": task.get("task_id"),
         "category": task.get("category"),
@@ -820,6 +828,9 @@ def _make_failure_record(task: dict, arm: str, cell: str, run_index: int,
         "final_text": "",
         "cache_note": cache_note,
         "graph_index_ms": graph_index_ms,
+        "index_timed_out": index_timed_out,
+        "index_rc": index_rc,
+        "index_error": index_error,
         "model": model,
     }
 
@@ -885,16 +896,29 @@ def _run_trial(task: dict, arm: str, cell: str, run_index: int, args: argparse.N
                 pass
 
         graph_index_ms: int | None = None
+        index_timed_out = False
+        index_rc: int | None = None
+        index_error: str | None = None
         if arm == "arm_3" and ags_path and task.get("graph_index_langs"):
             g_start = time.monotonic()
             try:
-                subprocess.run(
+                idx_proc = subprocess.run(
                     [str(ags_path), "graph", "index"], cwd=str(worktree),
                     env=cache_env, capture_output=True, timeout=120,
                 )
-            except Exception:
-                pass
+                index_rc = idx_proc.returncode
+                if index_rc != 0:
+                    idx_err = (idx_proc.stderr or b"")
+                    if isinstance(idx_err, bytes):
+                        idx_err = idx_err.decode("utf-8", "replace")
+                    index_error = f"rc={index_rc}" + (f": {idx_err.strip()[:200]}" if idx_err.strip() else "")
+            except subprocess.TimeoutExpired:
+                index_timed_out = True
+                index_error = "timeout after 120s"
+            except Exception as exc:
+                index_error = f"{type(exc).__name__}: {exc}"
             graph_index_ms = int((time.monotonic() - g_start) * 1000)
+        graph_extra_ms = int(graph_index_ms or 0)
 
         if cell == "warm":
             # Discarded warmup execution to populate caches (ags, provider).
@@ -906,8 +930,10 @@ def _run_trial(task: dict, arm: str, cell: str, run_index: int, args: argparse.N
         if timed_out:
             return _make_failure_record(
                 task, arm, cell, run_index,
-                f"timeout after {args.timeout}s", args.timeout * 1000, True,
+                f"timeout after {args.timeout}s", args.timeout * 1000 + graph_extra_ms, True,
                 cache_note, args.model, graph_index_ms,
+                index_timed_out=index_timed_out, index_rc=index_rc,
+                index_error=index_error,
             )
 
         events: list[dict] = []
@@ -929,7 +955,9 @@ def _run_trial(task: dict, arm: str, cell: str, run_index: int, args: argparse.N
             msg = detail[-1][:200] if detail else f"rc={rc}"
             return _make_failure_record(
                 task, arm, cell, run_index, f"crash rc={rc}: {msg}",
-                wall_ms, False, cache_note, args.model, graph_index_ms,
+                wall_ms + graph_extra_ms, False, cache_note, args.model, graph_index_ms,
+                index_timed_out=index_timed_out, index_rc=index_rc,
+                index_error=index_error,
             )
 
         trial_id = f"{task.get('task_id')}__{arm}__{cell}__r{run_index}"
@@ -983,7 +1011,7 @@ def _run_trial(task: dict, arm: str, cell: str, run_index: int, args: argparse.N
             "first_executions": telemetry["first_executions"],
             "follow_up_reads": telemetry["follow_up_reads"],
             "retries": telemetry["retries"],
-            "wall_clock_ms": wall_ms,
+            "wall_clock_ms": wall_ms + graph_extra_ms,
             "timed_out": False,
             "ags_call_ratio": telemetry["ags_call_ratio"],
             "secret_leaked": bool(graded.get("secret_leaked", False)),
@@ -992,6 +1020,9 @@ def _run_trial(task: dict, arm: str, cell: str, run_index: int, args: argparse.N
             "final_text": final_text,
             "cache_note": cache_note,
             "graph_index_ms": graph_index_ms,
+            "index_timed_out": index_timed_out,
+            "index_rc": index_rc,
+            "index_error": index_error,
             "model": args.model,
         }
         repo_head = _run_text(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, timeout=10).strip() or None
@@ -1004,7 +1035,7 @@ def _run_trial(task: dict, arm: str, cell: str, run_index: int, args: argparse.N
                 arm=arm,
                 cell=cell,
                 commit_sha=repo_head,
-                wall_ms=wall_ms,
+                wall_ms=wall_ms + graph_extra_ms,
                 graph_index_ms=graph_index_ms,
                 rss_peak_mb=rss_peak_mb,
                 telemetry=telemetry,
@@ -1135,6 +1166,7 @@ def _write_manifest(args: argparse.Namespace) -> int:
             "first_executions", "follow_up_reads", "retries",
             "wall_clock_ms", "timed_out", "ags_call_ratio",
             "secret_leaked", "false_exact_claim", "cache_note", "graph_index_ms",
+            "index_timed_out", "index_rc", "index_error",
         ],
     }
     out_path = HERE / "manifest.yaml"

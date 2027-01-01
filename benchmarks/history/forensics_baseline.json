@@ -1,0 +1,370 @@
+{
+  "dataset": {
+    "feature_names": [
+      "log_in_per_call",
+      "out_ratio",
+      "ret_rate",
+      "ags_call_ratio",
+      "is_ags",
+      "is_shim",
+      "has_graph",
+      "log_ms_per_call",
+      "is_s4",
+      "is_s3",
+      "is_s2",
+      "is_s6"
+    ],
+    "label_definitions": {
+      "Y_loop": "retries >= 2 or calls > 2.0 * median_arm1a(task)",
+      "Y_stop": "not pass and calls <= 4",
+      "Y_waste": "total_model_tokens > 2.0 * median_arm1a(task)",
+      "leakage_free": 1
+    },
+    "label_prevalence": {
+      "Y_loop": {
+        "positive": 281,
+        "rate": 0.269674,
+        "total": 1042
+      },
+      "Y_stop": {
+        "positive": 90,
+        "rate": 0.086372,
+        "total": 1042
+      },
+      "Y_waste": {
+        "positive": 226,
+        "rate": 0.216891,
+        "total": 1042
+      }
+    },
+    "labels": [
+      "Y_waste",
+      "Y_loop",
+      "Y_stop"
+    ],
+    "n_records_loaded": 1097,
+    "n_records_usable": 1042
+  },
+  "external_base_rate": {
+    "counts": {
+      "ags_call": 950,
+      "events": 1190,
+      "nonzero_exit": 169
+    },
+    "joined_to_trials": false,
+    "mean_elapsed_ms": 16.757,
+    "nonzero_exit_rate": 0.177895,
+    "note": "external base-rate check only; never joined to trial records",
+    "source": "/Users/effizienzal/.local/share/agent-search/usage.jsonl"
+  },
+  "generated_at": "2027-01-01T10:25:36.788609+00:00",
+  "models": {
+    "decision_tree": {
+      "max_depth": 3,
+      "min_samples_leaf": 5
+    },
+    "logistic_l1": {
+      "epochs": 60,
+      "l1": 0.02,
+      "lr": 0.5
+    }
+  },
+  "provenance": {
+    "trial_records": "benchmarks/competitive/results/**/trials.jsonl only",
+    "usage_joined": false
+  },
+  "results_root": "/Users/effizienzal/Documents/Projects/agent-search/benchmarks/competitive/results",
+  "schema": "forensics-baseline-1.0",
+  "sources": [
+    "trials.jsonl",
+    "unit1_slice/trials.jsonl",
+    "unit1_slice_v2/trials.jsonl",
+    "unit6_gate/trials.jsonl",
+    "v31_canary_glm/trials.jsonl",
+    "v31_canary_glm_real/trials.jsonl",
+    "v31_canary_gpt54nano/trials.jsonl",
+    "v31_canary_gpt54nano_real/trials.jsonl",
+    "v31_holdout_deepseek_real/trials.jsonl",
+    "v32_canary_glm/trials.jsonl",
+    "v32_canary_gpt54nano/trials.jsonl",
+    "v32_holdout_deepseek/trials.jsonl",
+    "v3_ablation_core/trials.jsonl",
+    "v3_ablation_v2/trials.jsonl",
+    "v3_canary_antigravity_helium_med/trials.jsonl",
+    "v3_canary_codex/trials.jsonl",
+    "v3_canary_codex2/trials.jsonl",
+    "v3_canary_codex_luna6_high/trials.jsonl",
+    "v3_canary_dsfree/trials.jsonl",
+    "v3_canary_free/trials.jsonl",
+    "v3_canary_freeai/trials.jsonl",
+    "v3_canary_glm/trials.jsonl",
+    "v3_canary_gpt54nano/trials.jsonl",
+    "v3_canary_nemotron/trials.jsonl",
+    "v3_exp_delta/trials.jsonl",
+    "v3_exp_prefetch/trials.jsonl",
+    "v3_exp_slice/trials.jsonl",
+    "v3_exp_slice_prefetch/trials.jsonl",
+    "v3_holdout_deepseek/trials.jsonl"
+  ],
+  "splits": {
+    "cross_model": {
+      "Y_loop": {
+        "active_features": [
+          "log_in_per_call",
+          "out_ratio",
+          "ags_call_ratio",
+          "is_ags",
+          "is_shim",
+          "has_graph",
+          "log_ms_per_call",
+          "is_s4",
+          "is_s3",
+          "is_s2",
+          "is_s6"
+        ],
+        "decision_tree_depth3_auc": 0.580808,
+        "logistic_coefficients": {
+          "ags_call_ratio": 0.271889,
+          "has_graph": 0.03897,
+          "is_ags": 0.304408,
+          "is_s2": 0.0,
+          "is_s3": 0.0,
+          "is_s4": 0.0,
+          "is_s6": -0.094345,
+          "is_shim": 0.047541,
+          "log_in_per_call": -0.129969,
+          "log_ms_per_call": -0.732775,
+          "out_ratio": 0.208643
+        },
+        "logistic_l1_auc": 0.832323,
+        "n_test": 48,
+        "n_train": 994,
+        "naive_input_tokens_auc": 0.676768,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 15,
+        "train_positive": 266
+      },
+      "Y_stop": {
+        "active_features": [
+          "log_in_per_call",
+          "out_ratio",
+          "ret_rate",
+          "ags_call_ratio",
+          "is_ags",
+          "is_shim",
+          "has_graph",
+          "log_ms_per_call",
+          "is_s4",
+          "is_s3",
+          "is_s2",
+          "is_s6"
+        ],
+        "decision_tree_depth3_auc": 0.633102,
+        "logistic_coefficients": {
+          "ags_call_ratio": 0.116843,
+          "has_graph": 0.0,
+          "is_ags": 0.0,
+          "is_s2": 0.04919,
+          "is_s3": -0.020309,
+          "is_s4": 0.211567,
+          "is_s6": -0.014501,
+          "is_shim": 0.338889,
+          "log_in_per_call": 0.0,
+          "log_ms_per_call": 0.359076,
+          "out_ratio": 0.0,
+          "ret_rate": 0.0
+        },
+        "logistic_l1_auc": 0.574074,
+        "n_test": 48,
+        "n_train": 994,
+        "naive_input_tokens_auc": 0.511574,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 12,
+        "train_positive": 78
+      },
+      "Y_waste": {
+        "active_features": [
+          "out_ratio",
+          "ret_rate",
+          "ags_call_ratio",
+          "is_ags",
+          "is_shim",
+          "has_graph",
+          "log_ms_per_call",
+          "is_s4",
+          "is_s3",
+          "is_s2",
+          "is_s6"
+        ],
+        "decision_tree_depth3_auc": 0.664247,
+        "logistic_coefficients": {
+          "ags_call_ratio": 0.176126,
+          "has_graph": 0.181568,
+          "is_ags": 0.39341,
+          "is_s2": -0.205441,
+          "is_s3": 0.305721,
+          "is_s4": -0.073687,
+          "is_s6": -0.186131,
+          "is_shim": 0.0,
+          "log_ms_per_call": 0.0,
+          "out_ratio": -0.392489,
+          "ret_rate": 0.062605
+        },
+        "logistic_l1_auc": 0.69147,
+        "n_test": 48,
+        "n_train": 994,
+        "naive_input_tokens_auc": 0.976407,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 19,
+        "train_positive": 207
+      }
+    },
+    "leave_one_repo_out": {
+      "Y_loop": {
+        "decision_tree_depth3_auc": 0.764805,
+        "logistic_l1_auc": 0.819568,
+        "n_folds": 32,
+        "n_test": 456,
+        "n_train": 14136,
+        "naive_input_tokens_auc": 0.736487,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 136,
+        "train_positive": 4216
+      },
+      "Y_stop": {
+        "decision_tree_depth3_auc": 0.648075,
+        "logistic_l1_auc": 0.717031,
+        "n_folds": 32,
+        "n_test": 456,
+        "n_train": 14136,
+        "naive_input_tokens_auc": 0.361228,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 83,
+        "train_positive": 2573
+      },
+      "Y_waste": {
+        "decision_tree_depth3_auc": 0.723233,
+        "logistic_l1_auc": 0.703373,
+        "n_folds": 32,
+        "n_test": 456,
+        "n_train": 14136,
+        "naive_input_tokens_auc": 0.936055,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 112,
+        "train_positive": 3472
+      }
+    },
+    "temporal": {
+      "Y_loop": {
+        "active_features": [
+          "log_in_per_call",
+          "out_ratio",
+          "ags_call_ratio",
+          "is_ags",
+          "is_shim",
+          "has_graph",
+          "log_ms_per_call",
+          "is_s4",
+          "is_s3",
+          "is_s2",
+          "is_s6"
+        ],
+        "decision_tree_depth3_auc": 0.717913,
+        "logistic_coefficients": {
+          "ags_call_ratio": 0.217282,
+          "has_graph": 0.0,
+          "is_ags": 0.332793,
+          "is_s2": 0.0,
+          "is_s3": 0.0,
+          "is_s4": 0.0,
+          "is_s6": -0.033678,
+          "is_shim": 0.0,
+          "log_in_per_call": -0.096346,
+          "log_ms_per_call": -0.72407,
+          "out_ratio": 0.139975
+        },
+        "logistic_l1_auc": 0.822173,
+        "n_test": 276,
+        "n_train": 766,
+        "naive_input_tokens_auc": 0.741071,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 84,
+        "train_positive": 197
+      },
+      "Y_stop": {
+        "active_features": [
+          "log_in_per_call",
+          "out_ratio",
+          "ret_rate",
+          "ags_call_ratio",
+          "is_ags",
+          "is_shim",
+          "has_graph",
+          "log_ms_per_call",
+          "is_s4",
+          "is_s3",
+          "is_s2",
+          "is_s6"
+        ],
+        "decision_tree_depth3_auc": 0.667508,
+        "logistic_coefficients": {
+          "ags_call_ratio": 0.022787,
+          "has_graph": 0.0,
+          "is_ags": 0.0,
+          "is_s2": 0.169693,
+          "is_s3": 0.0,
+          "is_s4": 0.166115,
+          "is_s6": 0.0,
+          "is_shim": 0.0,
+          "log_in_per_call": 0.01435,
+          "log_ms_per_call": 0.13967,
+          "out_ratio": 0.0,
+          "ret_rate": 0.0
+        },
+        "logistic_l1_auc": 0.707122,
+        "n_test": 276,
+        "n_train": 766,
+        "naive_input_tokens_auc": 0.391012,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 57,
+        "train_positive": 33
+      },
+      "Y_waste": {
+        "active_features": [
+          "out_ratio",
+          "ret_rate",
+          "ags_call_ratio",
+          "is_ags",
+          "is_shim",
+          "has_graph",
+          "log_ms_per_call",
+          "is_s4",
+          "is_s3",
+          "is_s2",
+          "is_s6"
+        ],
+        "decision_tree_depth3_auc": 0.861158,
+        "logistic_coefficients": {
+          "ags_call_ratio": 0.044772,
+          "has_graph": 0.151735,
+          "is_ags": 0.343956,
+          "is_s2": -0.040733,
+          "is_s3": 0.121966,
+          "is_s4": 0.0,
+          "is_s6": -0.080104,
+          "is_shim": 0.0,
+          "log_ms_per_call": 0.0,
+          "out_ratio": -0.573504,
+          "ret_rate": 0.124454
+        },
+        "logistic_l1_auc": 0.882448,
+        "n_test": 276,
+        "n_train": 766,
+        "naive_input_tokens_auc": 0.877994,
+        "naive_stdout_bytes_auc": 0.5,
+        "test_positive": 73,
+        "train_positive": 153
+      }
+    }
+  }
+}
